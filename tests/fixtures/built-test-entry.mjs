@@ -183,17 +183,28 @@ async function proofRoutes(request, env, ctx) {
     const email = url.searchParams.get('email');
     const db = env.MERCHANT_DB;
     if (request.method === 'POST') {
-      // Rewrite the row already stored at sign-in, including empty network columns from the original session table.
-      const agedAt = Date.now() - 2 * 86_400_000;
-      await db.prepare(`UPDATE session SET updatedAt = ?, expiresAt = ?, ipAddress = NULL, userAgent = NULL
-        WHERE userId = (SELECT id FROM "user" WHERE email = ?)`)
-        .bind(new Date(agedAt).toISOString(), new Date(agedAt + 7 * 86_400_000).toISOString(), email).run();
+      if (url.searchParams.get('mode') === 'expire') {
+        // Past expiry: updated 8d ago, expired 1d ago, so the cookie is expired on read.
+        const expiredAt = new Date(Date.now() - 86_400_000).toISOString();
+        const updatedAt = new Date(Date.now() - 8 * 86_400_000).toISOString();
+        await db.prepare(`UPDATE session SET updatedAt = ?, expiresAt = ?, ipAddress = NULL, userAgent = NULL
+          WHERE userId = (SELECT id FROM "user" WHERE email = ?)`)
+          .bind(updatedAt, expiredAt, email).run();
+      } else {
+        // Rewrite the row already stored at sign-in, including empty network columns from the original session table.
+        const agedAt = Date.now() - 2 * 86_400_000;
+        await db.prepare(`UPDATE session SET updatedAt = ?, expiresAt = ?, ipAddress = NULL, userAgent = NULL
+          WHERE userId = (SELECT id FROM "user" WHERE email = ?)`)
+          .bind(new Date(agedAt).toISOString(), new Date(agedAt + 7 * 86_400_000).toISOString(), email).run();
+      }
     } else if (request.method !== 'GET') {
       return json(405, { error: 'method_not_allowed' });
     }
     const session = await db.prepare('SELECT id, expiresAt FROM session WHERE userId = (SELECT id FROM "user" WHERE email = ?)')
       .bind(email).first();
-    return json(200, { id: session?.id ?? null, expiresAt: session?.expiresAt ?? null });
+    const countRow = await db.prepare('SELECT COUNT(*) AS cnt FROM session WHERE userId = (SELECT id FROM "user" WHERE email = ?)')
+      .bind(email).first();
+    return json(200, { id: session?.id ?? null, expiresAt: session?.expiresAt ?? null, count: Number(countRow?.cnt ?? 0) });
   }
 
   if (request.method === 'POST' && url.pathname === '/__proof/expire-verification') {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import test from 'node:test';
-import { accountForm, request, signup, startMerchantTestRuntime, stopRuntime } from './helpers/merchant-harness.mjs';
+import { accountForm, cookieHeader, request, signup, startMerchantTestRuntime, stopRuntime } from './helpers/merchant-harness.mjs';
 
 // Browser forms send Accept: text/html and come back to the account page with a message.
 const browserForm = (runtime, jar, path, values) => request(runtime, jar, path, {
@@ -187,6 +187,123 @@ test('account pages send the rolling session cookie before the browser expiry', 
     const anonymous = await request(runtime, jar, '/account/sites');
     assert.equal(anonymous.status, 303);
     assert.deepEqual(sessionCookies(anonymous), []);
+  } finally {
+    await stopRuntime(runtime);
+  }
+});
+
+test('expired session cookie never renews on account pages', async t => {
+  const runtime = await startMerchantTestRuntime();
+  try {
+    const email = 'expired-rejection@example.test';
+    const { jar } = await signup(runtime, email);
+    const expiryPath = `/__proof/session-expiry?email=${encodeURIComponent(email)}`;
+    const sessionRow = async (method = 'GET', mode = '') => {
+      const path = mode ? `${expiryPath}&${mode}` : expiryPath;
+      const response = await request(runtime, new Map(), path, { method });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const sessionCookies = response => response.headers.getSetCookie()
+      .filter(cookie => /^[^=]*\.session_token=/.test(cookie))
+      .map(cookie => ({ maxAge: Number(/;\s*Max-Age=(\d+)/i.exec(cookie)?.[1]), httpOnly: /;\s*HttpOnly\b/i.test(cookie) }));
+    const assertRejection = async (lane, path, method) => {
+      const before = await sessionRow();
+      // Expired rows are pruned by Better Auth on first read, so later lanes may start from a deleted row.
+      const wasExpired = before.expiresAt !== null && Date.parse(before.expiresAt) < Date.now() - 3_600_000;
+      const wasDeleted = before.expiresAt === null && before.id === null;
+      assert.ok(wasExpired || wasDeleted, `${lane} starts expired or deleted`);
+      const response = await request(runtime, jar, path, { method, redirect: 'manual' });
+      const cookies = sessionCookies(response);
+      const after = await sessionRow();
+      t.diagnostic(`${lane}: HTTP ${response.status}; Location=${response.headers.get('location')}; D1 ${before.expiresAt} → ${after.expiresAt}; session Set-Cookie ${JSON.stringify(cookies)}`);
+      assert.notEqual(response.status, 200, `${lane} must not return protected content`);
+      assert.ok(response.status === 303 || response.status === 302, `${lane} redirects to sign-in`);
+      assert.ok(String(response.headers.get('location') ?? '').includes('/account/sign-in'), `${lane} redirects to sign-in`);
+      assert.ok(!String(response.headers.get('location') ?? '').includes('organization_required'), `${lane} must not grant facility access`);
+      assert.deepEqual(cookies, [], `${lane} must not emit a renewal Max-Age=604800 cookie`);
+      // Better Auth either prunes the expired row or leaves it expired; both are rejection, never extension.
+      if (wasDeleted) {
+        assert.equal(after.expiresAt, null, `${lane} stays deleted`);
+        assert.equal(after.id, null, `${lane} stays deleted`);
+        assert.equal(after.count, 0, `${lane} keeps session count 0`);
+      } else {
+        const pruned = after.expiresAt === null && after.id === null && after.count === 0;
+        const unchanged = after.expiresAt === before.expiresAt && after.id === before.id;
+        assert.ok(pruned || unchanged, `${lane} must not extend D1 expiry (pruned or unchanged)`);
+        assert.ok(after.expiresAt === null || Date.parse(after.expiresAt) <= Date.parse(before.expiresAt), `${lane} never extends D1`);
+      }
+      if (method !== 'HEAD') {
+        const text = await response.text();
+        assert.doesNotMatch(text, /Your stores|Signed in as/i, `${lane} leaks no protected content`);
+      } else {
+        await response.body?.cancel();
+      }
+    };
+
+    await sessionRow('POST', 'mode=expire');
+    const expiredInitial = await sessionRow();
+    assert.ok(Date.parse(expiredInitial.expiresAt) < Date.now() - 3_600_000);
+    await assertRejection('expired GET /account/sites', '/account/sites', 'GET');
+    await assertRejection('expired HEAD /account/sites', '/account/sites', 'HEAD');
+    await assertRejection('expired GET /account', '/account', 'GET');
+  } finally {
+    await stopRuntime(runtime);
+  }
+});
+
+test('retained cookie after logout never renews on account pages', async t => {
+  const runtime = await startMerchantTestRuntime();
+  try {
+    const email = 'revoked-replay@example.test';
+    const { jar } = await signup(runtime, email);
+    const expiryPath = `/__proof/session-expiry?email=${encodeURIComponent(email)}`;
+    const sessionRow = async (method = 'GET') => {
+      const response = await request(runtime, new Map(), expiryPath, { method });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const sessionCookies = response => response.headers.getSetCookie()
+      .filter(cookie => /^[^=]*\.session_token=/.test(cookie))
+      .map(cookie => ({ maxAge: Number(/;\s*Max-Age=(\d+)/i.exec(cookie)?.[1]), httpOnly: /;\s*HttpOnly\b/i.test(cookie) }));
+    const retained = new Map(jar);
+    const retainedHeader = cookieHeader(retained);
+    assert.ok(retainedHeader.includes('.session_token='), 'retained cookie captures the signed token');
+    // Logout with the live jar clears the cookie and deletes the D1 row.
+    const logout = await request(runtime, jar, '/account/logout', { method: 'POST' });
+    t.diagnostic(`logout: HTTP ${logout.status}; Set-Cookie ${JSON.stringify(sessionCookies(logout))}; retainedBytes=${retainedHeader.length}`);
+    assert.equal(logout.status, 303);
+    assert.deepEqual(sessionCookies(logout), [{ maxAge: 0, httpOnly: true }]);
+    const afterLogout = await sessionRow();
+    assert.equal(afterLogout.expiresAt, null);
+    assert.equal(afterLogout.id, null);
+    assert.equal(afterLogout.count, 0);
+
+    const assertReplayRejection = async (lane, path, method) => {
+      const replayJar = new Map(retained);
+      assert.ok(cookieHeader(replayJar).length > 0);
+      const before = await sessionRow();
+      const response = await request(runtime, replayJar, path, { method, redirect: 'manual' });
+      const cookies = sessionCookies(response);
+      const after = await sessionRow();
+      t.diagnostic(`${lane}: HTTP ${response.status}; Location=${response.headers.get('location')}; D1 id=${after.id} count=${after.count}; session Set-Cookie ${JSON.stringify(cookies)}`);
+      assert.notEqual(response.status, 200, `${lane} must not return protected content`);
+      assert.ok(response.status === 303 || response.status === 302, `${lane} redirects to sign-in`);
+      assert.ok(String(response.headers.get('location') ?? '').includes('/account/sign-in'), `${lane} redirects to sign-in`);
+      assert.deepEqual(cookies, [], `${lane} must not emit renewal`);
+      assert.equal(after.count, 0, `${lane} D1 remains empty`);
+      assert.equal(after.expiresAt, null, `${lane} D1 remains deleted`);
+      if (method !== 'HEAD') {
+        const text = await response.text();
+        assert.doesNotMatch(text, /Your stores|Signed in as/i, `${lane} leaks no protected content`);
+      } else {
+        await response.body?.cancel();
+      }
+    };
+
+    await assertReplayRejection('replay GET /account/sites', '/account/sites', 'GET');
+    await assertReplayRejection('replay HEAD /account/sites', '/account/sites', 'HEAD');
+    await assertReplayRejection('replay GET /account', '/account', 'GET');
   } finally {
     await stopRuntime(runtime);
   }

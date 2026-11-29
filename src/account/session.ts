@@ -29,10 +29,12 @@ export async function resolveLogin(
     query: { disableRefresh: !forwardCookies },
     returnHeaders: true,
   });
-  forwardCookies?.(headers.getSetCookie());
+  // Reject expired, revoked, or disabled sessions before forwarding any renewal cookie.
+  // Forwarding only after auth is proven prevents a retained cookie from regaining validity.
   if (!result?.user?.id) return null;
   const account = await loadMerchantAccountByUserId(db, result.user.id);
   if (!account || account.disabled) return null;
+  forwardCookies?.(headers.getSetCookie());
   return { userId: result.user.id, email: result.user.email, sessionId: result.session.id };
 }
 

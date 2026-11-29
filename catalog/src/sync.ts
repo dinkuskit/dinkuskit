@@ -26,12 +26,24 @@ export type StoreSnapshot = {
   row_generation?: number | null;
 };
 type SeqRow = { refresh_seq: number; accepted_seq: number; generation: number };
-/** True when the durable ordering table exists; pre-0004 databases without it keep the old gates. */
-async function hasSeqTable(db: D1Database): Promise<boolean> {
+/**
+ * True only when migration 0004 is fully applied: the durable ordering table
+ * with its ordering columns, and both ordering columns on the store row.
+ * A database holding migrations 0001-0003 only (or a partly applied 0004)
+ * reports false, and every statement on that path uses the pre-0004 schema:
+ * no statement names the ordering table or its columns.
+ */
+async function hasRefreshOrder(db: D1Database): Promise<boolean> {
   try {
-    const row = await db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_store_seq'`)
+    const table = await db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_store_seq'`)
       .first<{ name: string }>();
-    return row !== null;
+    if (table === null) return false;
+    const storeColumns = await db.prepare('PRAGMA table_info(catalog_store)').all<{ name: string }>();
+    const storeNames = (storeColumns.results ?? []).map(column => column.name);
+    if (!storeNames.includes('refresh_seq') || !storeNames.includes('accepted_seq')) return false;
+    const seqColumns = await db.prepare('PRAGMA table_info(catalog_store_seq)').all<{ name: string }>();
+    const seqNames = (seqColumns.results ?? []).map(column => column.name);
+    return seqNames.includes('refresh_seq') && seqNames.includes('accepted_seq') && seqNames.includes('generation');
   } catch {
     return false;
   }
@@ -50,8 +62,14 @@ async function sha256(text: string): Promise<string> {
   return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** The store row as the in-flight read saw it, before the fetch replied. */
-async function readSnapshot(db: D1Database, siteId: string): Promise<StoreSnapshot | null> {
+/** The store row as the in-flight read saw it, before the fetch replied. On a pre-0004 database the read names only pre-0004 columns. */
+async function readSnapshot(db: D1Database, siteId: string, ordered?: boolean): Promise<StoreSnapshot | null> {
+  const hasOrder = ordered ?? await hasRefreshOrder(db);
+  if (!hasOrder) {
+    const row = await db.prepare('SELECT feed_hash, validated_at FROM catalog_store WHERE site_id = ?')
+      .bind(siteId).first<{ feed_hash: string | null; validated_at: number | null }>();
+    return row ? { feed_hash: row.feed_hash, validated_at: row.validated_at, accepted_seq: null, refresh_seq: null } : null;
+  }
   const row = await db.prepare('SELECT feed_hash, validated_at, COALESCE(accepted_seq, 0) AS accepted_seq, COALESCE(refresh_seq, 0) AS refresh_seq FROM catalog_store WHERE site_id = ?')
     .bind(siteId).first<StoreSnapshot>();
   return row ?? null;
@@ -66,8 +84,10 @@ async function readSnapshot(db: D1Database, siteId: string): Promise<StoreSnapsh
  * null), below the first claimed token, so its next refresh is accepted
  * exactly as before. Claiming touches neither `validated_at` nor `feed_hash`,
  * so freshness and the baseline are unchanged.
- * When `catalog_store_seq` exists, that never-deleted table is the only
- * statement that allocates `{refresh_seq, generation}`. The accepted snapshot
+ * When migration 0004 is applied, that never-deleted table is the only
+ * statement that allocates `{refresh_seq, generation}`. Before 0004 lands,
+ * no token is claimed and no statement names the ordering table or columns;
+ * the older baseline gate orders the writes instead. The accepted snapshot
  * is read, not inserted: a first claim must not leave `validated_at` null,
  * or a concurrent `expireStale` would delete it and advance the generation
  * under the in-flight read. The token returned is the one this statement
@@ -75,13 +95,13 @@ async function readSnapshot(db: D1Database, siteId: string): Promise<StoreSnapsh
  * snapshot row.
  */
 async function claimRefreshStart(db: D1Database, store: ListedStore): Promise<(StoreSnapshot & { refresh_seq: number; row_generation: number }) | null> {
-  if (await hasSeqTable(db)) {
+  if (await hasRefreshOrder(db)) {
     const seq = await db.prepare(`INSERT INTO catalog_store_seq (site_id, refresh_seq, accepted_seq, generation) VALUES (?, 1, 0, 0)
       ON CONFLICT(site_id) DO UPDATE SET refresh_seq = COALESCE(catalog_store_seq.refresh_seq, 0) + 1
       RETURNING refresh_seq, accepted_seq, generation`)
       .bind(store.siteId).first<SeqRow>();
     if (!seq) return null;
-    const row = await readSnapshot(db, store.siteId);
+    const row = await readSnapshot(db, store.siteId, true);
     return {
       feed_hash: row?.feed_hash ?? null,
       validated_at: row?.validated_at ?? null,
@@ -90,14 +110,17 @@ async function claimRefreshStart(db: D1Database, store: ListedStore): Promise<(S
       row_generation: seq.generation,
     };
   }
-  const row = await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, refresh_seq)
-    VALUES (?, ?, ?, 1)
-    ON CONFLICT(site_id) DO UPDATE SET refresh_seq = COALESCE(catalog_store.refresh_seq, 0) + 1
-    RETURNING feed_hash, validated_at, COALESCE(accepted_seq, 0) AS accepted_seq, refresh_seq`)
-    .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname)
-    .first<StoreSnapshot & { refresh_seq: number }>();
-  if (!row) return null;
-  return { ...row, row_generation: 0 };
+  // Pre-0004: no token exists and no row is written here. The baseline is the
+  // stored row when one is held, else empty; token 0 keeps every later write
+  // on the pre-0004 gates, and claiming leaves no placeholder to expire.
+  const row = await readSnapshot(db, store.siteId, false);
+  return {
+    feed_hash: row?.feed_hash ?? null,
+    validated_at: row?.validated_at ?? null,
+    accepted_seq: null,
+    refresh_seq: 0,
+    row_generation: 0,
+  };
 }
 
 /**
@@ -127,9 +150,12 @@ export async function storeFeed(
   // The start token this refresh claimed, when the baseline carries one.
   // Pre-0004 rows read back as 0 here only on stored rows, never as a claim:
   // claimRefreshStart is the sole writer of baseline tokens and starts at 1.
-  const startSeq: number | null = guarded && typeof baseline?.refresh_seq === 'number' && baseline.refresh_seq > 0 ? baseline.refresh_seq : null;
+  let startSeq: number | null = guarded && typeof baseline?.refresh_seq === 'number' && baseline.refresh_seq > 0 ? baseline.refresh_seq : null;
   const startGeneration: number | null = guarded && typeof baseline?.row_generation === 'number' ? baseline.row_generation : null;
-  const seqPresent = startSeq !== null ? await hasSeqTable(db) : false;
+  const seqPresent = startSeq !== null ? await hasRefreshOrder(db) : false;
+  // A baseline carrying a token on a pre-0004 database still writes with the
+  // pre-0004 gates only; the token means nothing until migration 0004 lands.
+  if (startSeq !== null && !seqPresent) startSeq = null;
   const useGen = startSeq !== null && startGeneration !== null && seqPresent;
   // A refresh from a row lifetime that has since been deleted never commits:
   // it must not recreate the row, restore products, or move validated_at.
@@ -262,7 +288,7 @@ export async function removeStore(db: D1Database, siteId: string): Promise<void>
     db.prepare('DELETE FROM catalog_offer WHERE site_id = ?').bind(siteId),
     db.prepare('DELETE FROM catalog_store WHERE site_id = ?').bind(siteId),
   ];
-  if (await hasSeqTable(db)) {
+  if (await hasRefreshOrder(db)) {
     statements.push(db.prepare(`INSERT INTO catalog_store_seq (site_id, refresh_seq, accepted_seq, generation) VALUES (?, 0, 0, 1)
       ON CONFLICT(site_id) DO UPDATE SET generation = COALESCE(catalog_store_seq.generation, 0) + 1`).bind(siteId));
   }
@@ -303,11 +329,12 @@ export async function expireStale(db: D1Database, now: number, meaning?: Meaning
 export async function refreshStore(db: D1Database, store: ListedStore, fetcher: typeof fetch, now: number, timeoutMs = FEED_TIMEOUT_MS): Promise<RefreshResult> {
   const claimed = await claimRefreshStart(db, store);
   const baseline: StoreSnapshot | null = claimed ?? await readSnapshot(db, store.siteId);
-  const startSeq: number | null = claimed && claimed.refresh_seq > 0 ? claimed.refresh_seq : null;
+  let startSeq: number | null = claimed && claimed.refresh_seq > 0 ? claimed.refresh_seq : null;
   const startGeneration: number | null = claimed && typeof claimed.row_generation === 'number' ? claimed.row_generation : null;
   const baselineHash: string | null = baseline?.feed_hash ?? null;
   const baselineValidated: number | null = baseline?.validated_at ?? null;
-  const seqPresent = startSeq !== null ? await hasSeqTable(db) : false;
+  const seqPresent = startSeq !== null ? await hasRefreshOrder(db) : false;
+  if (startSeq !== null && !seqPresent) startSeq = null;
   const useGen = startSeq !== null && startGeneration !== null && seqPresent;
   const fail = async (error: string): Promise<RefreshResult> => {
     // A failure records why without becoming the accepted snapshot: it sets

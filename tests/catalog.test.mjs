@@ -8,7 +8,7 @@ import { listListedStores } from '../catalog/src/listing.ts';
 import { handleRpc } from '../catalog/src/mcp.ts';
 import { VECTOR_DIMENSIONS, fuseRanks, workersAiEmbedder } from '../catalog/src/meaning.ts';
 import { matchExpression } from '../catalog/src/search.ts';
-import { expireStale, recheckStores, refreshCatalog, refreshStore, removeStore } from '../catalog/src/sync.ts';
+import { expireStale, recheckStores, refreshCatalog, refreshStore, removeStore, storeFeed } from '../catalog/src/sync.ts';
 import { handleRequest } from '../catalog/src/worker.ts';
 import { categoryText, parseCategories } from '../catalog/scripts/seed-categories.mjs';
 
@@ -35,6 +35,13 @@ async function catalogDb() {
   const sqlite = new Database(':memory:');
   for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql', '0004_refresh_order.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
   return d1(sqlite);
+}
+
+/** A catalog database as it stands before migration 0004: migrations 0001-0003 only. */
+async function catalogDbPre0004() {
+  const sqlite = new Database(':memory:');
+  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
+  return { db: d1(sqlite), sqlite };
 }
 
 const usd = (minor) => ({ currency: 'USD', minor: String(minor), formatted: `$${(minor / 100).toFixed(2)} USD` });
@@ -850,6 +857,81 @@ test('a store row stored before the refresh-order columns upgrades in place', as
   const upgradedSeq = await db.prepare('SELECT refresh_seq, accepted_seq FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
   assert.equal(upgradedSeq.refresh_seq, 3, 'the durable counter advanced with every post-upgrade refresh');
   assert.equal(upgradedSeq.accepted_seq, 3, 'the durable accepted token followed the store row');
+});
+test('a database holding only migrations 0001-0003 still refreshes, answers, clears and rechecks', async () => {
+  const { db, sqlite } = await catalogDbPre0004();
+  const storeColumns = () => sqlite.prepare('PRAGMA table_info(catalog_store)').all().map(column => column.name);
+  const seqTables = () => sqlite.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_store_seq'`).all();
+  assert.deepEqual(storeColumns().includes('refresh_seq'), false, 'the pre-0004 store row has no ordering columns');
+  assert.deepEqual(storeColumns().includes('accepted_seq'), false);
+  assert.deepEqual(seqTables(), [], 'the pre-0004 database has no ordering table');
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, last_error FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const populated = alphaFeed();
+
+  // The timer path on a first read: no store row exists yet.
+  const first = await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.deepEqual(first.map(result => [result.outcome, result.products]), [['updated', 3]], 'the first timed refresh lands without the ordering schema');
+  assert.equal(await count(), 3);
+  assert.equal((await snapshot()).validated_at, 1000);
+  clock = 1000;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat' })).products.length, 1, 'search reads the stored snapshot and offers');
+
+  // The unchanged path advances the read time on pre-0004 columns only.
+  const unchanged = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1100);
+  assert.equal(unchanged.outcome, 'unchanged');
+  assert.equal((await snapshot()).validated_at, 1100);
+
+  // A failed read records why and keeps the last good products.
+  const failed = await refreshStore(db, stores[0], fetcher({}), 1200);
+  assert.deepEqual([failed.outcome, failed.error], ['failed', 'feed_status_503']);
+  assert.equal((await snapshot()).last_error, 'feed_status_503');
+  assert.equal((await snapshot()).validated_at, 1100, 'the failed read does not count as fresh');
+  assert.equal(await count(), 3);
+
+  // The product-detail recheck reads the store again once it is due.
+  const changed = alphaFeed();
+  changed.products[0].price = usd(2600);
+  await recheckStores(db, [stores[0]], ['site-alpha'], fetcher({ [ALPHA]: changed }), 1300);
+  assert.equal((await snapshot()).validated_at, 1300, 'the due detail recheck refreshed the store');
+  assert.equal(await count(), 3);
+  clock = 1300;
+  const hats = await call(db, 'search_catalog', { query: 'wool hat' });
+  assert.deepEqual(hats.products[0].variants.map(variant => variant.price.amount), [2600], 'the rechecked price is the one answered with');
+
+  // An empty feed clears the store, and a later populated feed restores it.
+  const cleared = await refreshStore(db, stores[0], fetcher({ [ALPHA]: feedFor(ALPHA, 'Alpha Outfitters', []) }), 1400);
+  assert.deepEqual([cleared.outcome, cleared.products], ['updated', 0]);
+  assert.equal(await count(), 0, 'the empty feed cleared the offers');
+  assert.equal((await snapshot()).validated_at, 1400);
+  clock = 1400;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0);
+  const restored = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1500);
+  assert.deepEqual([restored.outcome, restored.products], ['updated', 3]);
+  assert.equal(await count(), 3);
+
+  // Expiry and removal run without the ordering table, and the store returns.
+  assert.deepEqual(await expireStale(db, 1500 + 601), ['site-alpha']);
+  assert.equal(await snapshot(), null);
+  assert.equal(await count(), 0);
+  const back = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 2200);
+  assert.deepEqual([back.outcome, back.products], ['updated', 3], 'a refresh after deletion rebuilds the store');
+
+  // A baseline carrying ordering fields still writes with pre-0004 SQL only.
+  const held = await snapshot();
+  const parsed = parseAgentCatalogFeed(alphaFeed(), ALPHA);
+  const direct = await storeFeed(db, stores[0], parsed, 'direct-pre-0004-hash', 2300, {
+    feed_hash: held.feed_hash, validated_at: held.validated_at, refresh_seq: 99, accepted_seq: 99, row_generation: 3,
+  });
+  assert.equal(direct, 3, 'a token-carrying baseline degrades to the pre-0004 gate instead of naming missing columns');
+  assert.equal((await snapshot()).feed_hash, 'direct-pre-0004-hash');
+  assert.equal(await count(), 3);
+
+  assert.deepEqual(storeColumns().includes('refresh_seq'), false, 'the schema stayed pre-0004 through every path');
+  assert.deepEqual(seqTables(), [], 'no ordering table was created or needed');
 });
 test('a held refresh from a deleted store row never commits over the recreated row', async () => {
   const db = await catalogDb();

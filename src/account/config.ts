@@ -51,6 +51,8 @@ export const KEYED_PLUGINS: readonly KeyedPlugin[] = ['commerce', 'payments', 's
 export type RegisteredStoreService = {
   clientId: string;
   service: StoreService;
+  /** Exact HTTPS origin this installation is registered for, if any. A match then requires this exact origin, not any caller-supplied site origin. */
+  exactOrigin?: string;
   callbackPath: string;
   proofPath: string;
   audience: string;
@@ -93,7 +95,9 @@ export function isRegisteredClient(clientId: unknown, service: unknown): boolean
 /** The installation whose exact callback on this origin is `callbackUri`, or null. */
 export function registeredInstallation(clientId: unknown, service: unknown, siteOrigin: string, callbackUri: unknown): RegisteredStoreService | null {
   return REGISTERED_STORE_SERVICES.find(item =>
-    item.clientId === clientId && item.service === service && `${siteOrigin}${item.callbackPath}` === callbackUri) ?? null;
+    item.clientId === clientId && item.service === service
+    && (item.exactOrigin === undefined || item.exactOrigin === siteOrigin)
+    && `${siteOrigin}${item.callbackPath}` === callbackUri) ?? null;
 }
 /**
  * Passes a store key is traded for at /api/store-passes. Payments is on for a store

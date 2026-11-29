@@ -8,6 +8,9 @@ type StartAccountValue = BlockValue & {
   signed_in_text?: string;
   stores_label?: string;
   account_label?: string;
+  // Optional so a live block saved before the sandbox existed keeps showing
+  // only its original account actions until an editor fills this in.
+  sandbox_label?: string;
 };
 
 interface Props { value: StartAccountValue; signedInAs: string | null }
@@ -17,12 +20,12 @@ const { value, signedInAs } = Astro.props;
   {signedInAs ? (
     <>
       <p>{value.signed_in_text} <strong>{signedInAs}</strong></p>
-      <p class="start-actions"><a class="start-button" href="/account/sites">{value.stores_label}</a><a href="/account">{value.account_label}</a><a href="/sandbox">Simulate a Dinkus Run</a></p>
+      <p class="start-actions"><a class="start-button" href="/account/sites">{value.stores_label}</a><a href="/account">{value.account_label}</a>{value.sandbox_label && <a href="/sandbox">{value.sandbox_label}</a>}</p>
     </>
   ) : (
     <>
       <p>{value.signed_out_text}</p>
-      <p class="start-actions"><a class="start-button" href="/account/signup">{value.create_label}</a><a href="/account/sign-in">{value.sign_in_label}</a><a href="/sandbox">Simulate a Dinkus Run</a></p>
+      <p class="start-actions"><a class="start-button" href="/account/signup">{value.create_label}</a><a href="/account/sign-in">{value.sign_in_label}</a>{value.sandbox_label && <a href="/sandbox">{value.sandbox_label}</a>}</p>
     </>
   )}
 </section>

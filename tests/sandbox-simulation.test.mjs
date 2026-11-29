@@ -23,6 +23,8 @@ const sandboxPageSource = readFileSync(new URL('../src/pages/sandbox.astro', imp
 const simulatorSource = readFileSync(new URL('../src/components/SandboxSimulator.astro', import.meta.url), 'utf8');
 const yourStoresSource = readFileSync(new URL('../src/components/account/YourStores.astro', import.meta.url), 'utf8');
 const startAccountSource = readFileSync(new URL('../src/components/StartAccount.astro', import.meta.url), 'utf8');
+const contentPageSource = readFileSync(new URL('../src/components/ContentPage.astro', import.meta.url), 'utf8');
+const seed = JSON.parse(readFileSync(new URL('../seed/seed.json', import.meta.url), 'utf8'));
 
 // Minimal DOM stand-in so the component's own inline script runs unmodified
 // (minus its TypeScript annotations) against the waiting-state markup.
@@ -386,8 +388,6 @@ test('reset source keeps the labelled heading and ships a real restart button', 
 
 test('sandbox surface exposes the plan, trace, gate, and reset without live wiring', () => {
   assert.match(sandboxPageSource, /export const prerender = false;/, 'sandbox route must opt out of prerender');
-  assert.match(sandboxPageSource, /from '\.\.\/layouts\/Site\.astro'/, 'sandbox route renders inside Site');
-  assert.match(sandboxPageSource, /Simulate a Dinkus Run/);
   assert.match(simulatorSource, /Plan Surface/);
   assert.match(simulatorSource, /Trace Panel/);
   assert.match(simulatorSource, /WAITING_FOR_HUMAN/);
@@ -397,4 +397,68 @@ test('sandbox surface exposes the plan, trace, gate, and reset without live wiri
   assert.doesNotMatch(simulatorSource, /fetch\(/, 'gate demo must not call the network');
   assert.match(yourStoresSource, /href="\/sandbox"/, 'empty store state links to the sandbox');
   assert.match(startAccountSource, /href="\/sandbox"/, 'start account block links to the sandbox');
+});
+
+test('/sandbox surrounding content loads through the CMS native-block path, simulator stays in code', () => {
+  // The route is a thin CMS page like /start: it only runs the simulation and
+  // hands it to ContentPage, which loads pages entry "sandbox" from EmDash.
+  assert.match(sandboxPageSource, /from '\.\.\/components\/ContentPage\.astro'/, 'sandbox route renders through ContentPage');
+  assert.match(sandboxPageSource, /<ContentPage slug="sandbox" sandbox=\{\{ scenario, simulation \}\} \/>/);
+  assert.doesNotMatch(sandboxPageSource, /<Site|<h1|class="lead"|Back to getting started|First use/, 'route hardcodes no title, introduction or navigation');
+  assert.match(contentPageSource, /getEmDashEntry\('pages', Astro\.props\.slug\)/, 'ContentPage loads the CMS page entry');
+  assert.match(contentPageSource, /block\._type === 'sandbox_simulator'/, 'ContentPage segments the sandbox native block');
+  assert.match(contentPageSource, /<SandboxSimulator value=\{segment\.block\} scenario=\{Astro\.props\.sandbox\.scenario\} simulation=\{Astro\.props\.sandbox\.simulation\} \/>/, 'the block value and the code-run simulation meet in SandboxSimulator');
+  assert.match(simulatorSource, /value\?\.storefront_label/, 'scenario picker labels come from the block');
+  assert.match(simulatorSource, /value\?\.books_blurb/, 'scenario blurbs come from the block');
+  assert.match(simulatorSource, /aria-label=\{value\.nav_label\}/, 'scenario navigation label comes from the block');
+  assert.match(simulatorSource, /value\?\.back_href/, 'back link comes from the block');
+
+  // Seed carries the same page a fresh database (or pages:import) installs.
+  const blockType = seed.blockTypes.find((type) => type.slug === 'sandbox_simulator');
+  assert.ok(blockType, 'seed defines the sandbox_simulator block type');
+  const fieldSlugs = blockType.versions[0].fields.map((field) => field.slug);
+  for (const slug of ['nav_label', 'storefront_label', 'storefront_blurb', 'books_label', 'books_blurb', 'inventory_label', 'inventory_blurb', 'back_label', 'back_href']) {
+    assert.ok(fieldSlugs.includes(slug), `sandbox_simulator has field ${slug}`);
+  }
+  const layoutField = seed.collections.find((c) => c.slug === 'pages').fields.find((f) => f.slug === 'layout');
+  assert.ok(layoutField.validation.allowedTypes.includes('sandbox_simulator'), 'pages layout allows the sandbox block');
+
+  const sandboxPage = seed.content.pages.find((page) => page.slug === 'sandbox');
+  assert.ok(sandboxPage, 'seed has the sandbox page');
+  assert.equal(sandboxPage.status, 'published');
+  assert.equal(sandboxPage.data.title, 'Simulate a Dinkus Run');
+  assert.match(sandboxPage.data.description, /disposable test data/, 'CMS description is the page introduction');
+  const block = sandboxPage.data.layout.find((entry) => entry._type === 'sandbox_simulator');
+  assert.ok(block, 'sandbox page layout contains the simulator block');
+  assert.equal(block.nav_label, 'Simulation scenarios');
+  assert.equal(block.back_href, '/start');
+  // Seeded scenario copy matches the engine scenarios the picker links to.
+  assert.equal(block.storefront_label, SCENARIOS[0].title);
+  assert.equal(block.storefront_blurb, SCENARIOS[0].blurb);
+  assert.equal(block.books_label, SCENARIOS[1].title);
+  assert.equal(block.books_blurb, SCENARIOS[1].blurb);
+  assert.equal(block.inventory_label, SCENARIOS[2].title);
+  assert.equal(block.inventory_blurb, SCENARIOS[2].blurb);
+});
+
+test('Start page account actions keep their original CMS-managed intent, sandbox link included', () => {
+  // The original account actions render first from the block, exactly as
+  // before; the sandbox link is an extra CMS-managed label, never hardcoded.
+  assert.doesNotMatch(startAccountSource, /<a href="\/sandbox">Simulate a Dinkus Run<\/a>/, 'sandbox link label is not hardcoded outside CMS ownership');
+  assert.match(startAccountSource, /value\.sandbox_label && <a href="\/sandbox">\{value\.sandbox_label\}<\/a>/, 'sandbox link renders only when the block supplies its label');
+  assert.match(startAccountSource, /<a class="start-button" href="\/account\/sites">\{value\.stores_label\}<\/a><a href="\/account">\{value\.account_label\}<\/a>/, 'signed-in actions keep their original order');
+  assert.match(startAccountSource, /<a class="start-button" href="\/account\/signup">\{value\.create_label\}<\/a><a href="\/account\/sign-in">\{value\.sign_in_label\}<\/a>/, 'signed-out actions keep their original order');
+
+  const startAccountType = seed.blockTypes.find((type) => type.slug === 'start_account');
+  const sandboxField = startAccountType.versions[0].fields.find((field) => field.slug === 'sandbox_label');
+  assert.ok(sandboxField, 'seed adds sandbox_label to the start_account block type');
+  assert.ok(!sandboxField.required, 'sandbox_label stays optional so existing live blocks remain valid');
+
+  const startPage = seed.content.pages.find((page) => page.slug === 'start');
+  const accountBlock = startPage.data.layout.find((entry) => entry._type === 'start_account');
+  assert.equal(accountBlock.create_label, 'Create account');
+  assert.equal(accountBlock.sign_in_label, 'Sign in');
+  assert.equal(accountBlock.stores_label, 'Your stores');
+  assert.equal(accountBlock.account_label, 'Your account');
+  assert.equal(accountBlock.sandbox_label, 'Simulate a Dinkus Run', 'the seeded Start page supplies the sandbox link through its CMS block');
 });

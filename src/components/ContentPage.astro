@@ -7,20 +7,24 @@ import PluginRow from './PluginRow.astro';
 import StartAccount from './StartAccount.astro';
 import StartChecklist from './StartChecklist.astro';
 import StartSteps from './StartSteps.astro';
+import SandboxSimulator from './SandboxSimulator.astro';
+import type { AnySimulation, ScenarioId } from '../sandbox/dinkus-run.ts';
 import { safeHttpUrl } from '../../scripts/lib/safe-http-url.mjs';
 
-interface Props { slug: string; signedInAs?: string | null }
+interface Props { slug: string; signedInAs?: string | null; sandbox?: { scenario: ScenarioId; simulation: AnySimulation } }
 const { entry } = await getEmDashEntry('pages', Astro.props.slug);
 const page = entry?.data as { title?: string; description?: string; action_label?: string; action_href?: string; layout?: BlockValue[] } | undefined;
 if (!page) Astro.response.status = 503;
 
 // Consecutive checklist steps share one numbered list; the account block needs
-// who is signed in, which only the page knows. Everything else is native blocks.
-type Segment = { kind: 'blocks' | 'steps'; blocks: BlockValue[] } | { kind: 'account'; block: BlockValue };
+// who is signed in and the sandbox block needs the simulation, which only the
+// page knows. Everything else is native blocks.
+type Segment = { kind: 'blocks' | 'steps'; blocks: BlockValue[] } | { kind: 'account'; block: BlockValue } | { kind: 'sandbox'; block: BlockValue };
 const segments: Segment[] = [];
 for (const block of page?.layout ?? []) {
   const last = segments.at(-1);
   if (block._type === 'start_account') segments.push({ kind: 'account', block });
+  else if (block._type === 'sandbox_simulator') segments.push({ kind: 'sandbox', block });
   else if (block._type === 'start_step') last?.kind === 'steps' ? last.blocks.push(block) : segments.push({ kind: 'steps', blocks: [block] });
   else last?.kind === 'blocks' ? last.blocks.push(block) : segments.push({ kind: 'blocks', blocks: [block] });
 }
@@ -47,6 +51,8 @@ const action = {
       <div class="page-sections" data-native-blocks>
         {segments.map(segment => segment.kind === 'account'
           ? <StartAccount value={segment.block} signedInAs={Astro.props.signedInAs ?? null} />
+          : segment.kind === 'sandbox'
+            ? Astro.props.sandbox && <SandboxSimulator value={segment.block} scenario={Astro.props.sandbox.scenario} simulation={Astro.props.sandbox.simulation} />
           : segment.kind === 'steps'
             ? <StartSteps steps={segment.blocks} />
             : <Blocks value={segment.blocks} components={{ text_section: TextSection, start_checklist: StartChecklist, plugin_row: PluginRow }} />)}

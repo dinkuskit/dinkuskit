@@ -113,6 +113,11 @@
               "label": "Account link",
               "type": "string",
               "required": true
+            },
+            {
+              "slug": "sandbox_label",
+              "label": "Sandbox simulation link",
+              "type": "string"
             }
           ]
         }
@@ -239,6 +244,79 @@
           ]
         }
       ]
+    },
+    {
+      "slug": "sandbox_simulator",
+      "label": "Sandbox simulator",
+      "category": "Sandbox page",
+      "description": "The scenario picker and disposable simulator. Code draws the simulation; editors own these labels.",
+      "currentVersion": 1,
+      "versions": [
+        {
+          "version": 1,
+          "fields": [
+            {
+              "slug": "eyebrow",
+              "label": "Eyebrow",
+              "type": "string"
+            },
+            {
+              "slug": "nav_label",
+              "label": "Scenario navigation label",
+              "type": "string",
+              "required": true
+            },
+            {
+              "slug": "storefront_label",
+              "label": "Storefront scenario link",
+              "type": "string",
+              "required": true
+            },
+            {
+              "slug": "storefront_blurb",
+              "label": "Storefront scenario description",
+              "type": "text",
+              "required": true
+            },
+            {
+              "slug": "books_label",
+              "label": "Books scenario link",
+              "type": "string",
+              "required": true
+            },
+            {
+              "slug": "books_blurb",
+              "label": "Books scenario description",
+              "type": "text",
+              "required": true
+            },
+            {
+              "slug": "inventory_label",
+              "label": "Inventory scenario link",
+              "type": "string",
+              "required": true
+            },
+            {
+              "slug": "inventory_blurb",
+              "label": "Inventory scenario description",
+              "type": "text",
+              "required": true
+            },
+            {
+              "slug": "back_label",
+              "label": "Back link label",
+              "type": "string",
+              "required": true
+            },
+            {
+              "slug": "back_href",
+              "label": "Back link URL",
+              "type": "string",
+              "required": true
+            }
+          ]
+        }
+      ]
     }
   ],
   "collections": [
@@ -282,7 +360,8 @@
               "start_account",
               "start_checklist",
               "start_step",
-              "plugin_row"
+              "plugin_row",
+              "sandbox_simulator"
             ],
             "maxItems": 20
           }
@@ -579,7 +658,8 @@
               "sign_in_label": "Sign in",
               "signed_in_text": "Signed in as",
               "stores_label": "Your stores",
-              "account_label": "Your account"
+              "account_label": "Your account",
+              "sandbox_label": "Simulate a Dinkus Run"
             },
             {
               "_type": "start_checklist",
@@ -631,6 +711,32 @@
               "link_label": "Back to the playground",
               "second_link_href": "https://dinkuskit.com/getting-started",
               "second_link_label": "How it works"
+            }
+          ]
+        }
+      },
+      {
+        "id": "sandbox",
+        "slug": "sandbox",
+        "status": "published",
+        "data": {
+          "title": "Simulate a Dinkus Run",
+          "description": "One click plays a full Dinkus run with disposable test data. Nothing touches your live stores, your processor, or your carrier accounts.",
+          "layout": [
+            {
+              "_type": "sandbox_simulator",
+              "_version": 1,
+              "_key": "sandbox-0",
+              "eyebrow": "First use = first win",
+              "nav_label": "Simulation scenarios",
+              "storefront_label": "Storefront triad",
+              "storefront_blurb": "Customer order, test payment capture, and a voided test shipping label across Commerce, Payments, and Ship.",
+              "books_label": "Books reconciliation",
+              "books_blurb": "Settlement window, supervised draft categorization, and a deterministic pass/fail balance check at the human gate.",
+              "inventory_label": "Inventory and payables",
+              "inventory_blurb": "Stock reservation and a sandboxed payable intent with explicit conservation invariants.",
+              "back_label": "Back to getting started",
+              "back_href": "/start"
             }
           ]
         }

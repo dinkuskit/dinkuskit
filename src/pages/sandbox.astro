@@ -1,28 +1,16 @@
 ---
-import Site from '../layouts/Site.astro';
-import SandboxSimulator from '../components/SandboxSimulator.astro';
-import { SCENARIOS, parseScenario, simulateScenario } from '../sandbox/dinkus-run.ts';
+import ContentPage from '../components/ContentPage.astro';
+import { parseScenario, simulateScenario } from '../sandbox/dinkus-run.ts';
 
-// The sandbox twin is fully disposable and in-memory; it always renders on
-// demand so no build step ever needs live stores or credentials.
+// Its words live in the CMS (pages entry "sandbox"): the title, introduction
+// and scenario picker are the sandbox_simulator native block, and this page
+// only runs the disposable in-memory simulation the block draws around. It
+// always renders on demand so no build step ever needs live stores or
+// credentials.
 export const prerender = false;
 Astro.response.headers.set('cache-control', 'private, no-store');
 
 const scenario = parseScenario(Astro.url.searchParams.get('scenario'));
 const simulation = simulateScenario(scenario);
 ---
-<Site title="Simulate a Dinkus Run" description="A disposable zero-risk sandbox that plays one full Dinkus run with test data only, before you connect anything live.">
-  <div class="content-page">
-    <div class="intro">
-      <p class="eyebrow">First use = first win</p>
-      <h1>Simulate a Dinkus Run</h1>
-      <p class="lead">One click plays a full Dinkus run with disposable test data. Nothing touches your live stores, your processor, or your carrier accounts.</p>
-      <nav aria-label="Simulation scenarios">
-        {SCENARIOS.map(item => <a href={`/sandbox?scenario=${item.id}`} aria-current={item.id === scenario ? 'page' : undefined}>{item.title}</a>)}
-      </nav>
-      <p>{SCENARIOS.find(item => item.id === scenario)?.blurb}</p>
-      <p><a href="/start">Back to getting started</a></p>
-    </div>
-    <SandboxSimulator simulation={simulation} />
-  </div>
-</Site>
+<ContentPage slug="sandbox" sandbox={{ scenario, simulation }} />

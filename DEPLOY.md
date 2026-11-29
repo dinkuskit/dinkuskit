@@ -394,6 +394,28 @@ rerun prints "Kept existing" and leaves edited wording alone. Leave
 is published, `/start` answers HTTP 503 "Content is not available yet". After
 that its words, steps and their order are edited in the admin like any page.
 
+## Load the Sandbox page (existing website database, once)
+
+`/sandbox` ("Simulate a Dinkus Run") is the `pages` entry `sandbox`: its
+title, introduction and scenario picker are the Sandbox simulator block, and
+code only runs the disposable simulation that block draws around. The Start
+page's optional sandbox link is the `sandbox_label` on its Account buttons
+block. A database that finished setup before the page existed gets both
+once, right after the deploy that carries the `/sandbox` code:
+
+```sh
+export CF_ACCESS_TOKEN="$(cloudflared access login https://dinkuskit.com/_emdash/admin >/dev/null && cloudflared access token -app=https://dinkuskit.com/_emdash/admin)"
+npm run pages:import -- --url https://dinkuskit.com --page sandbox --publish
+npm run pages:sync -- --url https://dinkuskit.com
+unset CF_ACCESS_TOKEN
+```
+
+The first command adds the block type and page as with Start above. The
+second adds the optional `sandbox_label` field to the existing Account
+buttons block type and syncs the seed's Start page wording, refusing while
+an unpublished admin draft is waiting. Until the page is published,
+`/sandbox` answers HTTP 503 "Content is not available yet".
+
 ## Add a footer link (existing website database)
 
 Footer columns are the EmDash menus `footer-get-started`, `footer-plugins`

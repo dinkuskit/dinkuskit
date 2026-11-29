@@ -3,12 +3,9 @@ import Site from '../../layouts/Site.astro';
 import CheatSheet from '../../components/CheatSheet.astro';
 import FoolishAssumptions from '../../components/FoolishAssumptions.astro';
 import MarginCallout from '../../components/MarginCallout.astro';
-import { VOLUMES, getVolume } from '../../volumes.ts';
+import { getVolume } from '../../volumes.ts';
 
-export const prerender = true;
-export function getStaticPaths() {
-  return VOLUMES.map(volume => ({ params: { slug: volume.slug } }));
-}
+export const prerender = false;
 const volume = getVolume(Astro.params.slug ?? '');
 if (!volume) return Astro.redirect('/volumes', 302);
 const available = volume.availability === 'available';

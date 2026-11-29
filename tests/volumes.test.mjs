@@ -95,7 +95,7 @@ test('the pages and components render the required blocks from the shared data',
   assert.ok(index.includes('UMBRELLA_POSITIONING.headline') && index.includes('UMBRELLA_POSITIONING.subhead'), 'index: umbrella positioning renders');
   assert.ok(index.includes('volumePath(volume)') && index.includes('volume.statusLine'), 'index: every volume card shows its status line');
   assert.ok(overview.includes('<CheatSheet volume={volume}'), 'overview: the cheat sheet renders');
-  assert.ok(overview.includes('getStaticPaths') && overview.includes('prerender = true'), 'overview: one static route per volume');
+  assert.ok(overview.includes('prerender = false') && overview.includes('getVolume('), 'overview: server-rendered route per volume');
   assert.ok(cheatSheet.includes('60-Second Dinkus Cheat Sheet'), 'cheat sheet: the inside-cover title');
   assert.ok(cheatSheet.includes("'3 steps to get live'") && cheatSheet.includes("'3 steps when this volume ships (not available yet)'"), 'cheat sheet: planned volumes never say get live');
   for (const label of ['What it solves on its own', 'What unlocks with a second volume', 'What stays human-gated']) {

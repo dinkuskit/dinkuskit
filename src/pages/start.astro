@@ -1,5 +1,6 @@
 ---
 import ContentPage from '../components/ContentPage.astro';
+import FoolishAssumptions from '../components/FoolishAssumptions.astro';
 import { getMerchantEnv } from '../account/bindings.ts';
 import { createMerchantRuntime } from '../account/auth.ts';
 import { resolveLogin } from '../account/session.ts';
@@ -19,4 +20,4 @@ if (Astro.request.headers.get('cookie')) {
   }
 }
 ---
-<ContentPage slug="start" signedInAs={signedInAs} />
+<ContentPage slug="start" signedInAs={signedInAs}><FoolishAssumptions slot="after-intro" /></ContentPage>

@@ -61,6 +61,7 @@ The smoke expectations refer to the original starter content. If you edit that c
 - [Product charter](docs/CHARTER.md)
 - [Getting started](docs/getting-started.md)
 - [Documentation drafts and local preview](docs/documentation-authoring.md)
+- [Modular volumes positioning and authoring](docs/modular-volumes.md)
 - [Optional DinkusGuide pilot and controlled UI proof](docs/dinkusguide-pilot.md)
 - [Hosted runtime candidate runbook](docs/hosted-runtime-candidate.md)
 - [Authentication research](docs/authentication-research.md)

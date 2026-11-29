@@ -22,6 +22,21 @@ DinkusKit adds commerce to an existing EmDash site. Your store's EmDash admin re
 
 The owner journey finishes with a published product, a provider-confirmed TEST payment, and the matching order in Commerce **Orders**. Test success does not establish live-selling readiness.
 
+## Chapter 0: Foolish Assumptions
+
+DinkusKit is a Single-Operator Business OS: enterprise business tools, zero enterprise bloat — so easy a Dinkus could do it. Every guide is written as if these are true:
+
+- You have no DevOps team, and you do not need one: each plugin runs on your own EmDash site and is managed from its admin.
+- You install only the single plugin you need today. Each [volume](https://dinkuskit.com/volumes) works on its own; pairing two unlocks more, and nothing forces the whole set on you.
+- Supervised agents start read-only. An agent you choose can look and draft, but it stops at a human confirmation gate before anything moves money, stock, or locks a period.
+- You are the operator and the approver. When a step spends money, changes stock, or closes books, the book stops and waits for you.
+
+Three margin marks repeat across the volumes and these docs. **\*\*\* DINKUS SHORTCUT** is the 80/20 default to ship immediately. **\*\*\* UNDER THE HOOD** is optional depth on the invariant underneath. **\*\*\* HUMAN GATE** is a stop: a named operator confirms before money, stock, or a locked period changes, and agents never cross it alone.
+
+> **\*\*\* DINKUS SHORTCUT — Start with one plugin.** Pick the pain you have today — selling, getting paid, or shipping — and install that one. A second plugin is a later, smaller decision.
+
+> **\*\*\* HUMAN GATE — TEST first, live on your word.** A TEST order proves the path, not live readiness. A person chooses live mode; nothing flips a store live by itself.
+
 ## Understand the pieces
 
 - [Commerce](/docs/reference/commerce) owns the catalog, prices, checkout and orders. Products are managed on the site's own **Content > Products** pages, through a **Dinkus Commerce** panel. A storefront still needs to render Commerce's public contracts.

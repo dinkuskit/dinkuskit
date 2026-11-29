@@ -1,4 +1,5 @@
 import type { DocArticle } from './docs/catalog.ts';
+import { VOLUME_PATHS } from './volumes.ts';
 
 function isoDate(value: Date | string): string {
   return value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
@@ -123,6 +124,9 @@ export function seoTitle(title: string, pathname = '/'): string {
   }
   if (normalized.startsWith('/docs/')) {
     return `${clean} · ${SITE_NAME} Docs`;
+  }
+  if (normalized === '/volumes' || normalized.startsWith('/volumes/')) {
+    return `${clean} · ${SITE_NAME} — Single-Operator Business OS`;
   }
   return `${clean} · ${SITE_NAME}`;
 }
@@ -262,7 +266,7 @@ function escapeXml(value: string): string {
 }
 
 export function sitemapXml(docs: readonly DocArticle[] = []): string {
-  const entries: Array<{ loc: string; lastmod?: string }> = CORE_PUBLIC_PATHS.map(path => ({
+  const entries: Array<{ loc: string; lastmod?: string }> = [...CORE_PUBLIC_PATHS, ...VOLUME_PATHS].map(path => ({
     loc: canonicalUrl(path),
   }));
   const seen = new Set(entries.map(item => item.loc));

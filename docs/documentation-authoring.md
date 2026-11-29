@@ -124,7 +124,7 @@ npm run dev:docs
 
 `npm run dev:docs` runs a documentation-only Node preview with its own SQLite EmDash database under `.grilltrack/work/docs-preview/`. Open `http://127.0.0.1:4321/_emdash/api/setup/dev-bypass?redirect=/docs` once to load the seed and sign in as a local admin; drafts then show with a "Draft for review." notice and noindex/no-store headers, and the admin at `/_emdash/admin` can publish them. `npm run dev` previews the full Cloudflare site the same way.
 
-- `npm run test:docs`: selection, sections, URLs, Markdown, search, llms.txt, the docs MCP, Portable Text conversion, and the seed's collection and thirteen drafts.
+- `npm run test:docs`: selection, sections, URLs, Markdown, search, llms.txt, the docs MCP, Portable Text conversion, the seed's collection and thirteen drafts, and the modular volumes format (`tests/volumes.test.mjs`: Chapter 0 "Foolish Assumptions", the per-volume 60-Second Cheat Sheets, `***` margin callouts, availability truth, and internal links — see `docs/modular-volumes.md`).
 - `npm run test:docs-routes`: in the preview, loads the drafts, reloads them with the import script, publishes one through the EmDash API, then checks development and a production build of the same database: only the published article is served.
 - `npm run test:smoke`: on the production workerd build, the seed creates the collection with thirteen unpublished entries and none is served.
 

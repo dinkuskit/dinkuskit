@@ -89,6 +89,109 @@ test('account page: next step, business name, staff list and plain messages', as
   }
 });
 
+test('account pages send the rolling session cookie before the browser expiry', async t => {
+  const runtime = await startMerchantTestRuntime();
+  try {
+    const email = 'rolling-session@example.test';
+    const { jar } = await signup(runtime, email);
+    const expiryPath = `/__proof/session-expiry?email=${encodeURIComponent(email)}`;
+    const sessionRow = async (method = 'GET') => {
+      const response = await request(runtime, new Map(), expiryPath, { method });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    // Report cookie attributes, not signed cookie values, even on failure.
+    const sessionCookies = response => response.headers.getSetCookie()
+      .filter(cookie => /^[^=]*\.session_token=/.test(cookie))
+      .map(cookie => ({ maxAge: Number(/;\s*Max-Age=(\d+)/i.exec(cookie)?.[1]), httpOnly: /;\s*HttpOnly\b/i.test(cookie) }));
+    const expectRotation = (response, expiresBefore, expiresAfter, lane) => {
+      const cookies = sessionCookies(response);
+      t.diagnostic(`${lane}: HTTP ${response.status}; D1 expiry ${expiresBefore} → ${expiresAfter}; session Set-Cookie ${JSON.stringify(cookies)}`);
+      assert.equal(response.status, 200);
+      assert.ok(Date.parse(expiresAfter) - Date.parse(expiresBefore) > 86_400_000, `${lane} extends the stored expiry`);
+      assert.deepEqual(cookies, [{ maxAge: 604800, httpOnly: true }], `${lane} returns one renewed session cookie on that response`);
+    };
+
+    const created = await sessionRow();
+    const fresh = await request(runtime, jar, '/account/sites');
+    assert.equal(fresh.status, 200);
+    assert.deepEqual(sessionCookies(fresh), [], 'a fresh session does not churn the cookie');
+    assert.match(await fresh.text(), /Your stores/);
+    const stillFresh = await sessionRow();
+    assert.equal(stillFresh.expiresAt, created.expiresAt, 'a fresh session does not extend D1');
+    assert.equal(stillFresh.id, created.id);
+
+    const aged = await sessionRow('POST');
+    assert.equal(aged.id, created.id, 'an already stored session row is what gets aged');
+    assert.ok(Date.parse(created.expiresAt) - Date.parse(aged.expiresAt) > 86_400_000);
+    const sites = await request(runtime, jar, '/account/sites');
+    const renewed = await sessionRow();
+    expectRotation(sites, aged.expiresAt, renewed.expiresAt, 'Your stores GET');
+    assert.equal(renewed.id, created.id, 'renewal keeps the stored session row');
+    assert.match(sites.headers.get('cache-control') ?? '', /private.*no-store/);
+    assert.equal(sites.headers.get('x-robots-tag'), 'noindex, nofollow');
+    assert.match(await sites.text(), /Your stores/);
+    const quiet = await request(runtime, jar, '/account/sites');
+    assert.deepEqual(sessionCookies(quiet), [], 'no cookie churn before update age');
+    assert.equal((await sessionRow()).expiresAt, renewed.expiresAt, 'a second visit does not extend D1 again');
+    await quiet.body?.cancel();
+
+    const headBefore = await sessionRow('POST');
+    const head = await request(runtime, jar, '/account/sites', { method: 'HEAD' });
+    const headAfter = await sessionRow();
+    expectRotation(head, headBefore.expiresAt, headAfter.expiresAt, 'Your stores HEAD');
+    assert.equal(headAfter.id, created.id);
+    assert.match(head.headers.get('cache-control') ?? '', /private.*no-store/);
+    assert.equal(head.headers.get('x-robots-tag'), 'noindex, nofollow');
+    await head.body?.cancel();
+
+    const accountBefore = await sessionRow('POST');
+    const account = await request(runtime, jar, '/account');
+    const accountAfter = await sessionRow();
+    expectRotation(account, accountBefore.expiresAt, accountAfter.expiresAt, 'account GET');
+    assert.match(await account.text(), /Signed in as rolling-session@example\.test/);
+
+    const held = await sessionRow('POST');
+    const posted = await request(runtime, jar, '/account', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'action=noop',
+    });
+    assert.equal(posted.status, 303);
+    assert.deepEqual(sessionCookies(posted), [], 'an account POST does not renew the cookie');
+    const start = await request(runtime, jar, '/start');
+    assert.equal(start.status, 200);
+    assert.deepEqual(sessionCookies(start), [], 'the start page does not renew the cookie');
+    await start.body?.cancel();
+    const organizations = await request(runtime, jar, '/api/account/organizations');
+    assert.equal(organizations.status, 200);
+    assert.deepEqual(sessionCookies(organizations), [], 'an account API read does not renew the cookie');
+    await organizations.body?.cancel();
+    const jwks = await request(runtime, jar, '/account/.well-known/jwks.json');
+    assert.equal(jwks.status, 200);
+    assert.equal(jwks.headers.get('cache-control'), 'public, max-age=60');
+    assert.equal(jwks.headers.has('set-cookie'), false);
+    await jwks.body?.cancel();
+    assert.equal((await sessionRow()).expiresAt, held.expiresAt, 'internal reads leave the aged D1 expiry intact');
+
+    const api = await request(runtime, jar, '/api/auth/get-session');
+    const apiAfter = await sessionRow();
+    expectRotation(api, held.expiresAt, apiAfter.expiresAt, 'Better Auth HTTP');
+    await api.body?.cancel();
+
+    await sessionRow('POST');
+    const logout = await request(runtime, jar, '/account/logout', { method: 'POST' });
+    assert.equal(logout.status, 303);
+    assert.deepEqual(sessionCookies(logout), [{ maxAge: 0, httpOnly: true }], 'logout only clears the session cookie');
+    assert.equal((await sessionRow()).expiresAt, null, 'logout still revokes the D1 session');
+    const anonymous = await request(runtime, jar, '/account/sites');
+    assert.equal(anonymous.status, 303);
+    assert.deepEqual(sessionCookies(anonymous), []);
+  } finally {
+    await stopRuntime(runtime);
+  }
+});
+
 test('a store with nothing left on leaves Your stores for the archive', async () => {
   const runtime = await startMerchantTestRuntime();
   const owner = new Map();

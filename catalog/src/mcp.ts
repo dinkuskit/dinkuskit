@@ -163,7 +163,8 @@ async function lookupTool(db: D1Database, catalog: Json) {
   }
   const filters = readFilters(catalog);
   // Like Shopify, only what a shopper can buy now unless the agent asks for sold-out items too.
-  const found = await lookupCatalog(db, ids, filters.available);
+  // Price filters (inclusive, minor units) narrow returned variants with AND logic, matching search_catalog.
+  const found = await lookupCatalog(db, ids, filters.available, filters.priceMin, filters.priceMax);
   const messages = [...filters.messages, ...found.notFound.map(id => message('info', 'not_found', id))];
   return { ucp: envelope(LOOKUP_CAPABILITY), products: found.products, ...(messages.length ? { messages } : {}) };
 }

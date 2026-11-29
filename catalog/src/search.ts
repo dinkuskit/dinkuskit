@@ -122,8 +122,15 @@ export async function resolveUpid(db: D1Database, id: string): Promise<string | 
 
 export type LookupOutput = { products: UcpProduct[]; notFound: string[] };
 
-/** Products for universal product ids, variant ids, or a listed store's product page address. */
-export async function lookupCatalog(db: D1Database, ids: string[], available: boolean): Promise<LookupOutput> {
+/**
+ * Products for universal product ids, variant ids, or a listed store's product page address.
+ * When `priceMin`/`priceMax` are given (inclusive, in minor units), only variants
+ * within [priceMin, priceMax] are returned. This matches `searchCatalog`'s price
+ * filter semantics: the filter narrows returned products and variants with AND logic.
+ * If a product URL's all variants are filtered out, or an exact variant is filtered
+ * out, the id is reported as not found (existing lookup not-found contract).
+ */
+export async function lookupCatalog(db: D1Database, ids: string[], available: boolean, priceMin?: number, priceMax?: number): Promise<LookupOutput> {
   const wanted = new Map<string, { id: string; match: 'exact' | 'featured' }[]>(), notFound: string[] = [], order: string[] = [];
   const note = (upid: string, id: string, match: 'exact' | 'featured') => {
     if (!wanted.has(upid)) { wanted.set(upid, []); order.push(upid); }
@@ -136,7 +143,7 @@ export async function lookupCatalog(db: D1Database, ids: string[], available: bo
   const grouped = await rowsForUpids(db, order);
   const products: UcpProduct[] = [];
   for (const upid of order) {
-    const product = toProduct(grouped.get(upid) ?? [], available);
+    const product = toProduct(grouped.get(upid) ?? [], available, priceMin, priceMax);
     const inputs = wanted.get(upid) ?? [];
     if (!product) { notFound.push(...inputs.map(input => input.id)); continue; }
     const exact = new Set(inputs.filter(input => input.match === 'exact').map(input => input.id));

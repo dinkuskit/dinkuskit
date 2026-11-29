@@ -226,6 +226,59 @@ test('availability-filtered lookup accounts for each exact variant, not its buya
   assert.deepEqual(otherSeller.messages, [{ type: 'info', code: 'not_found', content: betaHat.id }]);
 });
 
+test('lookup_catalog honors inclusive price filters like search_catalog', async () => {
+  const db = await catalogDb(); clock = 1000;
+  const alpha = alphaFeed();
+  // Normalize the featured product to exactly 1400 so the boundary examples in the
+  // issue are exercised literally (1400 in range, 1399 out of range).
+  alpha.products[0].price = usd(1400);
+  const beta = betaFeed();
+  // Keep the shared GTIN product at the same price so the family lookup does not
+  // pull in a second seller at a different price and mask the filter.
+  beta.products[0].price = usd(1400);
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: alpha, [BETA]: beta }), 1000);
+
+  // 1. Product URL with max 1399 on a 1400 item -> products [], not_found.
+  const byUrl = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/hat`], filters: { price: { max: 1399 } } });
+  assert.deepEqual(byUrl.products, [], 'a 1400 variant above max 1399 is not returned');
+  assert.ok((byUrl.messages ?? []).some(m => m.code === 'not_found' && m.content === `${ALPHA}/products/hat`), 'lookup by URL reports not_found when all variants are filtered');
+
+  // 2. Exact variant id with max 1399 -> products [], not_found.
+  const unfiltered = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/hat`] });
+  const variantId = unfiltered.products[0].variants[0].id;
+  const byVariant = await call(db, 'lookup_catalog', { ids: [variantId], filters: { price: { max: 1399 } } });
+  assert.deepEqual(byVariant.products, [], 'an exact variant filtered by max is not returned');
+  assert.deepEqual(byVariant.messages, [{ type: 'info', code: 'not_found', content: variantId }]);
+
+  // 3. Inclusive boundary min == max == 1400 returns the 1400 variant.
+  const inclusive = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/hat`], filters: { price: { min: 1400, max: 1400 } } });
+  assert.equal(inclusive.products.length, 1, 'min=1400 max=1400 is inclusive and returns the product');
+  assert.ok(inclusive.products[0].variants.some(v => v.price.amount === 1400), 'the returned variant is 1400');
+  const inclusiveVariant = await call(db, 'lookup_catalog', { ids: [variantId], filters: { price: { min: 1400, max: 1400 } } });
+  assert.equal(inclusiveVariant.products.length, 1, 'exact variant at the inclusive boundary is returned');
+  assert.equal(inclusiveVariant.products[0].variants[0].id, variantId);
+  assert.equal(inclusiveVariant.messages, undefined);
+
+  // 4. Multi-variant product returns ONLY in-range variants (tee: 1800 and 2000).
+  const teeAll = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/tee`] });
+  assert.deepEqual(teeAll.products[0].variants.map(v => v.price.amount).sort((a, b) => a - b), [1800, 2000], 'unfiltered tee has both buyable variants');
+  const narrowed = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/tee`], filters: { price: { min: 1800, max: 1800 } } });
+  assert.equal(narrowed.products.length, 1);
+  assert.deepEqual(narrowed.products[0].variants.map(v => v.price.amount), [1800], 'only the 1800 variant is in range; 2000 is omitted');
+  const noBelow = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/tee`], filters: { price: { min: 2000 } } });
+  assert.deepEqual(noBelow.products[0].variants.map(v => v.price.amount), [2000], 'below-min variants are omitted');
+  const noAbove = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/tee`], filters: { price: { max: 1800 } } });
+  assert.deepEqual(noAbove.products[0].variants.map(v => v.price.amount), [1800], 'above-max variants are omitted');
+
+  // 5. Without filters.price, lookup is unchanged (returns all buyable variants).
+  const baseline = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/tee`] });
+  assert.deepEqual(baseline.products[0].variants.map(v => v.price.amount).sort((a, b) => a - b), [1800, 2000], 'no price filter keeps both variants');
+
+  // Consistency: search_catalog with the same max also hides the 1400 hat.
+  const searched = await call(db, 'search_catalog', { query: 'wool hat', filters: { price: { max: 1399 } } });
+  assert.ok(!searched.products.some(p => p.title === 'Wool Trail Hat'), 'search and lookup agree that max 1399 hides a 1400 product');
+});
+
 test('a store that changes, fails or leaves the list is kept right', async () => {
   const db = await catalogDb();
   const feeds = { [ALPHA]: alphaFeed(), [BETA]: betaFeed() };

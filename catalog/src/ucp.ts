@@ -59,11 +59,16 @@ function offerVariants(row: OfferRow): UcpVariant[] {
  * One product from the rows that share its universal id. The first row supplies the
  * words and pictures; every row supplies its store's offers, so one product can list
  * several sellers. `availableOnly` leaves out variants that cannot be bought now.
+ * When `priceMin`/`priceMax` are given, only variants whose price falls within the
+ * inclusive range [priceMin, priceMax] in minor units are kept, matching the UCP
+ * filter definition (filters narrow returned products and variants with AND logic).
  */
-export function toProduct(rows: OfferRow[], availableOnly: boolean): UcpProduct | null {
+export function toProduct(rows: OfferRow[], availableOnly: boolean, priceMin?: number, priceMax?: number): UcpProduct | null {
   const lead = rows[0];
   if (!lead) return null;
-  const variants = rows.flatMap(offerVariants).filter(variant => !availableOnly || variant.availability.available);
+  const variants = rows.flatMap(offerVariants)
+    .filter(variant => !availableOnly || variant.availability.available)
+    .filter(variant => (priceMin === undefined || variant.price.amount >= priceMin) && (priceMax === undefined || variant.price.amount <= priceMax));
   if (!variants.length) return null;
   const prices = variants.map(variant => variant.price.amount);
   const options: UcpProduct['options'] = [];

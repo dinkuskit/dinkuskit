@@ -1,5 +1,6 @@
 ---
 import type { BlockValue } from 'emdash/ui';
+import { startAccountView } from '../sandbox/stored-content.ts';
 
 type StartAccountValue = BlockValue & {
   signed_out_text?: string;
@@ -14,18 +15,17 @@ type StartAccountValue = BlockValue & {
 };
 
 interface Props { value: StartAccountValue; signedInAs: string | null }
-const { value, signedInAs } = Astro.props;
+const view = startAccountView(Astro.props.value, Astro.props.signedInAs);
 ---
 <section class="start-account">
-  {signedInAs ? (
-    <>
-      <p>{value.signed_in_text} <strong>{signedInAs}</strong></p>
-      <p class="start-actions"><a class="start-button" href="/account/sites">{value.stores_label}</a><a href="/account">{value.account_label}</a>{value.sandbox_label && <a href="/sandbox">{value.sandbox_label}</a>}</p>
-    </>
+  {view.signedIn ? (
+    <p>{view.message} <strong>{view.identity}</strong></p>
   ) : (
-    <>
-      <p>{value.signed_out_text}</p>
-      <p class="start-actions"><a class="start-button" href="/account/signup">{value.create_label}</a><a href="/account/sign-in">{value.sign_in_label}</a>{value.sandbox_label && <a href="/sandbox">{value.sandbox_label}</a>}</p>
-    </>
+    <p>{view.message}</p>
   )}
+  <p class="start-actions">
+    {view.links.map((link) => link.primary
+      ? <a class="start-button" href={link.href}>{link.label}</a>
+      : <a href={link.href}>{link.label}</a>)}
+  </p>
 </section>

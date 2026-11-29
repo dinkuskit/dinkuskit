@@ -5,13 +5,14 @@
 // Reset back to the empty state. Purely presentational: the engine lives in
 // src/sandbox/dinkus-run.ts and this component never touches live stores.
 import type { BlockValue } from 'emdash/ui';
-import { SCENARIOS, type AnySimulation, type ScenarioId } from '../sandbox/dinkus-run.ts';
-import { safeHttpUrl } from '../../scripts/lib/safe-http-url.mjs';
+import type { AnySimulation, ScenarioId } from '../sandbox/dinkus-run.ts';
+import { simulatorIntro } from '../sandbox/stored-content.ts';
 
 // The surrounding words (eyebrow, scenario picker, back link) belong to the
 // CMS sandbox_simulator block; this component only draws them around the
-// simulation the /sandbox page ran. Without a block value it still draws the
-// simulator on its own, using the engine's scenario names as the fallback.
+// simulation the /sandbox page ran. Without a block value, or with fields the
+// block never stored, it still draws the simulator, using the engine's
+// scenario names as the fallback.
 type SandboxSimulatorValue = BlockValue & {
   eyebrow?: string;
   nav_label?: string;
@@ -27,33 +28,19 @@ type SandboxSimulatorValue = BlockValue & {
 
 interface Props { simulation: AnySimulation; value?: SandboxSimulatorValue; scenario?: ScenarioId }
 const { simulation, value, scenario } = Astro.props;
-const scenarioCopy: Record<ScenarioId, { label?: string; blurb?: string }> = {
-  'storefront-triad': { label: value?.storefront_label, blurb: value?.storefront_blurb },
-  'books-reconciliation': { label: value?.books_label, blurb: value?.books_blurb },
-  'inventory-payables': { label: value?.inventory_label, blurb: value?.inventory_blurb },
-};
-const scenarioItems = SCENARIOS.map(item => ({
-  id: item.id,
-  label: scenarioCopy[item.id].label?.trim() || item.title,
-  blurb: scenarioCopy[item.id].blurb?.trim() || item.blurb,
-}));
-const activeBlurb = scenario ? scenarioItems.find(item => item.id === scenario)?.blurb : undefined;
-// Like the ContentPage intro button: a page on this site or an http(s) address.
-const backHrefRaw = value?.back_href?.trim();
-const backHref = backHrefRaw && /^\/(?!\/)/.test(backHrefRaw) && !backHrefRaw.includes('\\') ? backHrefRaw : safeHttpUrl(backHrefRaw);
-const backLabel = value?.back_label?.trim();
+const intro = simulatorIntro(value, scenario);
 const isApproved = simulation.gate === 'approved';
 const isRejected = simulation.gate === 'rejected';
 const isWaiting = simulation.gate === 'WAITING_FOR_HUMAN';
 ---
-{value && scenario && (
+{intro.show && (
   <div class="sandbox-intro">
-    {value.eyebrow && <p class="eyebrow">{value.eyebrow}</p>}
-    <nav aria-label={value.nav_label}>
-      {scenarioItems.map(item => <a href={`/sandbox?scenario=${item.id}`} aria-current={item.id === scenario ? 'page' : undefined}>{item.label}</a>)}
+    {intro.eyebrow && <p class="eyebrow">{intro.eyebrow}</p>}
+    <nav aria-label={intro.navLabel}>
+      {intro.items.map(item => <a href={`/sandbox?scenario=${item.id}`} aria-current={item.id === scenario ? 'page' : undefined}>{item.label}</a>)}
     </nav>
-    {activeBlurb && <p>{activeBlurb}</p>}
-    {backLabel && backHref && <p><a href={backHref}>{backLabel}</a></p>}
+    {intro.activeBlurb && <p>{intro.activeBlurb}</p>}
+    {intro.backLabel && intro.backHref && <p><a href={intro.backHref}>{intro.backLabel}</a></p>}
   </div>
 )}
 <section class="sandbox-surface" data-sandbox-surface data-sandbox-status={isApproved ? 'approved' : isRejected ? 'rejected' : 'WAITING_FOR_HUMAN'} aria-labelledby="sandbox-plan-heading">

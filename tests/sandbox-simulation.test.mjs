@@ -17,6 +17,15 @@ import {
   startSandboxScenario,
   verifySimulation,
 } from '../src/sandbox/dinkus-run.ts';
+import {
+  CONTENT_UNAVAILABLE_DESCRIPTION,
+  CONTENT_UNAVAILABLE_HEADING,
+  CONTENT_UNAVAILABLE_MESSAGE,
+  CONTENT_UNAVAILABLE_TITLE,
+  readStoredPage,
+  simulatorIntro,
+  startAccountView,
+} from '../src/sandbox/stored-content.ts';
 
 const engineSource = readFileSync(new URL('../src/sandbox/dinkus-run.ts', import.meta.url), 'utf8');
 const sandboxPageSource = readFileSync(new URL('../src/pages/sandbox.astro', import.meta.url), 'utf8');
@@ -24,7 +33,50 @@ const simulatorSource = readFileSync(new URL('../src/components/SandboxSimulator
 const yourStoresSource = readFileSync(new URL('../src/components/account/YourStores.astro', import.meta.url), 'utf8');
 const startAccountSource = readFileSync(new URL('../src/components/StartAccount.astro', import.meta.url), 'utf8');
 const contentPageSource = readFileSync(new URL('../src/components/ContentPage.astro', import.meta.url), 'utf8');
+const storedContentSource = readFileSync(new URL('../src/sandbox/stored-content.ts', import.meta.url), 'utf8');
 const seed = JSON.parse(readFileSync(new URL('../seed/seed.json', import.meta.url), 'utf8'));
+
+// The Account buttons block as origin/main stored it, before sandbox_label existed.
+const PRE_CHANGE_START_ACCOUNT = {
+  _type: 'start_account',
+  _version: 1,
+  _key: 'start-0',
+  signed_out_text: 'Your store connects to a DinkusKit account.',
+  create_label: 'Create account',
+  sign_in_label: 'Sign in',
+  signed_in_text: 'Signed in as',
+  stores_label: 'Your stores',
+  account_label: 'Your account',
+};
+
+function accountActionsHtml(view) {
+  return view.links.map((link) => (
+    link.primary
+      ? `<a class="start-button" href="${link.href}">${link.label}</a>`
+      : `<a href="${link.href}">${link.label}</a>`
+  )).join('');
+}
+
+function assertNoEmptyAnchor(html) {
+  assert.doesNotMatch(html, /href=""/, html);
+  assert.doesNotMatch(html, /<a\b[^>]*>\s*<\/a>/, html);
+}
+
+// The seed with the sandbox page, block type, and start-account label removed:
+// the shape of a database whose pages:import for /sandbox has not run.
+function preChangeDatabase(source = seed) {
+  const legacy = structuredClone(source);
+  legacy.blockTypes = legacy.blockTypes.filter((type) => type.slug !== 'sandbox_simulator');
+  const startAccountType = legacy.blockTypes.find((type) => type.slug === 'start_account');
+  startAccountType.versions[0].fields = startAccountType.versions[0].fields.filter((field) => field.slug !== 'sandbox_label');
+  const layoutField = legacy.collections.find((collection) => collection.slug === 'pages').fields.find((field) => field.slug === 'layout');
+  layoutField.validation.allowedTypes = layoutField.validation.allowedTypes.filter((slug) => slug !== 'sandbox_simulator');
+  legacy.content.pages = legacy.content.pages.filter((page) => page.slug !== 'sandbox');
+  const start = legacy.content.pages.find((page) => page.slug === 'start');
+  const account = start.data.layout.find((block) => block._type === 'start_account');
+  delete account.sandbox_label;
+  return legacy;
+}
 
 // Minimal DOM stand-in so the component's own inline script runs unmodified
 // (minus its TypeScript annotations) against the waiting-state markup.
@@ -396,7 +448,8 @@ test('sandbox surface exposes the plan, trace, gate, and reset without live wiri
   assert.match(simulatorSource, /data-sandbox-reset/);
   assert.doesNotMatch(simulatorSource, /fetch\(/, 'gate demo must not call the network');
   assert.match(yourStoresSource, /href="\/sandbox"/, 'empty store state links to the sandbox');
-  assert.match(startAccountSource, /href="\/sandbox"/, 'start account block links to the sandbox');
+  assert.match(storedContentSource, /href: '\/sandbox'/, 'start account block links to the sandbox only when its CMS label is present');
+  assert.match(startAccountSource, /href=\{link\.href\}/, 'start account renders the links the stored block produced');
 });
 
 test('/sandbox surrounding content loads through the CMS native-block path, simulator stays in code', () => {
@@ -406,12 +459,14 @@ test('/sandbox surrounding content loads through the CMS native-block path, simu
   assert.match(sandboxPageSource, /<ContentPage slug="sandbox" sandbox=\{\{ scenario, simulation \}\} \/>/);
   assert.doesNotMatch(sandboxPageSource, /<Site|<h1|class="lead"|Back to getting started|First use/, 'route hardcodes no title, introduction or navigation');
   assert.match(contentPageSource, /getEmDashEntry\('pages', Astro\.props\.slug\)/, 'ContentPage loads the CMS page entry');
-  assert.match(contentPageSource, /block\._type === 'sandbox_simulator'/, 'ContentPage segments the sandbox native block');
+  assert.match(contentPageSource, /readStoredPage\(entry\)/, 'ContentPage reads the stored page before it draws');
+  assert.match(storedContentSource, /block\._type === 'sandbox_simulator'/, 'stored pages segment the sandbox native block');
   assert.match(contentPageSource, /<SandboxSimulator value=\{segment\.block\} scenario=\{Astro\.props\.sandbox\.scenario\} simulation=\{Astro\.props\.sandbox\.simulation\} \/>/, 'the block value and the code-run simulation meet in SandboxSimulator');
-  assert.match(simulatorSource, /value\?\.storefront_label/, 'scenario picker labels come from the block');
-  assert.match(simulatorSource, /value\?\.books_blurb/, 'scenario blurbs come from the block');
-  assert.match(simulatorSource, /aria-label=\{value\.nav_label\}/, 'scenario navigation label comes from the block');
-  assert.match(simulatorSource, /value\?\.back_href/, 'back link comes from the block');
+  assert.match(storedContentSource, /storefront_label/, 'scenario picker labels come from the block');
+  assert.match(storedContentSource, /books_blurb/, 'scenario blurbs come from the block');
+  assert.match(simulatorSource, /aria-label=\{intro\.navLabel\}/, 'scenario navigation label comes from the block');
+  assert.match(storedContentSource, /back_href/, 'back link comes from the block');
+  assert.match(simulatorSource, /simulatorIntro\(value, scenario\)/, 'the simulator draws the stored block through the upgrade reader');
 
   // Seed carries the same page a fresh database (or pages:import) installs.
   const blockType = seed.blockTypes.find((type) => type.slug === 'sandbox_simulator');
@@ -445,9 +500,20 @@ test('Start page account actions keep their original CMS-managed intent, sandbox
   // The original account actions render first from the block, exactly as
   // before; the sandbox link is an extra CMS-managed label, never hardcoded.
   assert.doesNotMatch(startAccountSource, /<a href="\/sandbox">Simulate a Dinkus Run<\/a>/, 'sandbox link label is not hardcoded outside CMS ownership');
-  assert.match(startAccountSource, /value\.sandbox_label && <a href="\/sandbox">\{value\.sandbox_label\}<\/a>/, 'sandbox link renders only when the block supplies its label');
-  assert.match(startAccountSource, /<a class="start-button" href="\/account\/sites">\{value\.stores_label\}<\/a><a href="\/account">\{value\.account_label\}<\/a>/, 'signed-in actions keep their original order');
-  assert.match(startAccountSource, /<a class="start-button" href="\/account\/signup">\{value\.create_label\}<\/a><a href="\/account\/sign-in">\{value\.sign_in_label\}<\/a>/, 'signed-out actions keep their original order');
+  assert.match(startAccountSource, /startAccountView\(Astro\.props\.value, Astro\.props\.signedInAs\)/, 'start account renders the stored block');
+  assert.match(storedContentSource, /cmsText\(block\.sandbox_label\)/, 'sandbox link renders only when the block supplies a non-blank label');
+  assert.match(storedContentSource, /href: '\/account\/sites'/, 'signed-in stores action stays first');
+  assert.match(storedContentSource, /href: '\/account'/, 'signed-in account action stays second');
+  assert.match(storedContentSource, /href: '\/account\/signup'/, 'signed-out create action stays first');
+  assert.match(storedContentSource, /href: '\/account\/sign-in'/, 'signed-out sign-in action stays second');
+  const seededView = startAccountView(
+    seed.content.pages.find((page) => page.slug === 'start').data.layout.find((entry) => entry._type === 'start_account'),
+    null,
+  );
+  assert.equal(
+    accountActionsHtml(seededView),
+    '<a class="start-button" href="/account/signup">Create account</a><a href="/account/sign-in">Sign in</a><a href="/sandbox">Simulate a Dinkus Run</a>',
+  );
 
   const startAccountType = seed.blockTypes.find((type) => type.slug === 'start_account');
   const sandboxField = startAccountType.versions[0].fields.find((field) => field.slug === 'sandbox_label');
@@ -461,4 +527,180 @@ test('Start page account actions keep their original CMS-managed intent, sandbox
   assert.equal(accountBlock.stores_label, 'Your stores');
   assert.equal(accountBlock.account_label, 'Your account');
   assert.equal(accountBlock.sandbox_label, 'Simulate a Dinkus Run', 'the seeded Start page supplies the sandbox link through its CMS block');
+});
+
+test('pre-change CMS data still loads: old start_account, missing sandbox page, partial simulator block', () => {
+  const legacy = preChangeDatabase();
+  const account = legacy.content.pages.find((page) => page.slug === 'start').data.layout.find((block) => block._type === 'start_account');
+  assert.deepEqual(account, PRE_CHANGE_START_ACCOUNT);
+  assert.equal('sandbox_label' in account, false);
+  assert.deepEqual(legacy.content.pages.map((page) => page.slug), ['home', 'getting-started', 'start']);
+  assert.equal(legacy.blockTypes.some((type) => type.slug === 'sandbox_simulator'), false);
+
+  const legacyFields = legacy.blockTypes.find((type) => type.slug === 'start_account').versions[0].fields;
+  assert.equal(legacyFields.some((field) => field.slug === 'sandbox_label'), false);
+  const required = legacyFields.filter((field) => field.required).map((field) => field.slug);
+  for (const slug of required) {
+    assert.equal(typeof account[slug], 'string', slug);
+    assert.ok(account[slug].length > 0, `${slug} is still filled on the stored block`);
+  }
+  const allowed = legacy.collections.find((collection) => collection.slug === 'pages').fields.find((field) => field.slug === 'layout').validation.allowedTypes;
+  assert.ok(allowed.includes('start_account'));
+  assert.equal(allowed.includes('sandbox_simulator'), false);
+
+  // The Start page, home, and getting-started rows are unchanged and readable.
+  for (const slug of ['home', 'getting-started', 'start']) {
+    const stored = legacy.content.pages.find((page) => page.slug === slug);
+    const loaded = readStoredPage({ data: stored.data });
+    assert.equal(loaded.available, true, slug);
+    assert.equal(loaded.status, 200, slug);
+    assert.equal(loaded.page.title, stored.data.title, slug);
+    assert.equal(loaded.segments.some((segment) => segment.kind === 'sandbox'), false, slug);
+  }
+
+  const start = readStoredPage({ data: legacy.content.pages.find((page) => page.slug === 'start').data });
+  assert.deepEqual(start.segments.map((segment) => segment.kind), ['blocks', 'account', 'blocks', 'steps', 'blocks']);
+  assert.equal(start.segments.find((segment) => segment.kind === 'steps').blocks.length, 4);
+  const storedAccount = start.segments.find((segment) => segment.kind === 'account').block;
+  assert.equal(storedAccount, account, 'the reader keeps the stored block object');
+
+  const signedOut = startAccountView(storedAccount, null);
+  const signedIn = startAccountView(storedAccount, 'owner@example.com');
+  assert.equal(signedOut.signedIn, false);
+  assert.equal(signedOut.message, 'Your store connects to a DinkusKit account.');
+  assert.equal(signedOut.identity, null);
+  assert.deepEqual(signedOut.links, [
+    { href: '/account/signup', label: 'Create account', primary: true },
+    { href: '/account/sign-in', label: 'Sign in', primary: false },
+  ]);
+  assert.equal(signedIn.signedIn, true);
+  assert.equal(signedIn.message, 'Signed in as');
+  assert.equal(signedIn.identity, 'owner@example.com');
+  assert.deepEqual(signedIn.links, [
+    { href: '/account/sites', label: 'Your stores', primary: true },
+    { href: '/account', label: 'Your account', primary: false },
+  ]);
+  const signedOutHtml = accountActionsHtml(signedOut);
+  const signedInHtml = accountActionsHtml(signedIn);
+  assert.equal(signedOutHtml, '<a class="start-button" href="/account/signup">Create account</a><a href="/account/sign-in">Sign in</a>');
+  assert.equal(signedInHtml, '<a class="start-button" href="/account/sites">Your stores</a><a href="/account">Your account</a>');
+  assertNoEmptyAnchor(signedOutHtml);
+  assertNoEmptyAnchor(signedInHtml);
+  assert.equal(signedOutHtml.includes('/sandbox'), false);
+  assert.equal(signedInHtml.includes('/sandbox'), false);
+
+  // Absent, blank, and non-text sandbox_label values stay off the page.
+  for (const sandboxLabel of [undefined, null, '', '   ', '\n', 0, false, { label: 'Simulate a Dinkus Run' }]) {
+    const block = { ...PRE_CHANGE_START_ACCOUNT, sandbox_label: sandboxLabel };
+    if (sandboxLabel === undefined) delete block.sandbox_label;
+    const view = startAccountView(block, 'owner@example.com');
+    assert.equal(view.links.some((link) => link.href === '/sandbox'), false, `sandbox_label ${JSON.stringify(sandboxLabel)} draws no link`);
+    assert.equal(view.links[0].label, 'Your stores');
+    assert.equal(view.links[1].label, 'Your account');
+    assertNoEmptyAnchor(accountActionsHtml(view));
+  }
+  const labeled = startAccountView({ ...PRE_CHANGE_START_ACCOUNT, sandbox_label: '  Simulate a Dinkus Run  ' }, null);
+  assert.deepEqual(labeled.links.at(-1), { href: '/sandbox', label: 'Simulate a Dinkus Run', primary: false });
+  assertNoEmptyAnchor(accountActionsHtml(labeled));
+
+  // pages:import has not added the sandbox row. /sandbox is the same 503 as
+  // the other missing CMS pages, and computing the simulation does not throw.
+  assert.equal(legacy.content.pages.find((page) => page.slug === 'sandbox'), undefined);
+  for (const missing of [null, undefined, {}, { data: null }, { data: undefined }, { entry: null }]) {
+    const loaded = readStoredPage(missing);
+    assert.equal(loaded.available, false);
+    assert.equal(loaded.status, 503);
+    assert.deepEqual(loaded.segments, []);
+    assert.equal(loaded.page, undefined);
+  }
+  const scenario = parseScenario('not-a-scenario');
+  const simulation = simulateScenario(scenario);
+  assert.equal(scenario, 'storefront-triad');
+  assert.equal(simulation.gate, 'WAITING_FOR_HUMAN');
+  assert.ok(simulation.plan.length > 0 && simulation.trace.length > 0 && simulation.invariants.length > 0);
+  assert.equal(CONTENT_UNAVAILABLE_TITLE, 'Content unavailable');
+  assert.equal(CONTENT_UNAVAILABLE_DESCRIPTION, 'The DinkusKit website is being prepared.');
+  assert.equal(CONTENT_UNAVAILABLE_HEADING, 'Content is not available yet.');
+  assert.equal(CONTENT_UNAVAILABLE_MESSAGE, 'Please try again later.');
+  assert.match(contentPageSource, /if \(!loaded\.available\) Astro\.response\.status = loaded\.status/);
+  assert.match(contentPageSource, /\{CONTENT_UNAVAILABLE_HEADING\}/);
+  assert.match(contentPageSource, /\{CONTENT_UNAVAILABLE_MESSAGE\}/);
+  assert.match(sandboxPageSource, /export const prerender = false;/);
+  assert.doesNotMatch(sandboxPageSource, /throw /);
+  assert.match(sandboxPageSource, /<ContentPage slug="sandbox" sandbox=\{\{ scenario, simulation \}\} \/>/);
+
+  // A simulator block saved with optional and required fields missing uses the
+  // engine copy. Values that are not text do not throw on trim.
+  const minimal = { _type: 'sandbox_simulator', _version: 1, _key: 'legacy-min' };
+  const minimalPage = readStoredPage({
+    data: { title: 'Simulate a Dinkus Run', description: 'Stored before the fields were filled.', layout: [minimal] },
+  });
+  assert.equal(minimalPage.available, true);
+  assert.equal(minimalPage.status, 200);
+  assert.equal(minimalPage.segments.length, 1);
+  assert.equal(minimalPage.segments[0].kind, 'sandbox');
+  const minimalIntro = simulatorIntro(minimalPage.segments[0].block, 'storefront-triad');
+  assert.equal(minimalIntro.show, true);
+  assert.equal(minimalIntro.eyebrow, '');
+  assert.equal(minimalIntro.navLabel, 'Simulation scenarios');
+  assert.equal(minimalIntro.backLabel, '');
+  assert.equal(minimalIntro.backHref, '');
+  assert.deepEqual(minimalIntro.items.map((item) => item.label), SCENARIOS.map((item) => item.title));
+  assert.deepEqual(minimalIntro.items.map((item) => item.blurb), SCENARIOS.map((item) => item.blurb));
+  assert.equal(minimalIntro.activeBlurb, SCENARIOS[0].blurb);
+  assert.equal(minimalIntro.items.every((item) => item.label.length > 0 && item.blurb.length > 0), true);
+
+  const partial = simulatorIntro({
+    _type: 'sandbox_simulator',
+    _version: 1,
+    _key: 'partial',
+    nav_label: 'Pick one',
+    storefront_label: 'Shop',
+    books_label: '',
+    books_blurb: '   ',
+    inventory_label: null,
+    back_label: 'Back',
+    back_href: '/start',
+  }, 'books-reconciliation');
+  assert.equal(partial.eyebrow, '');
+  assert.equal(partial.navLabel, 'Pick one');
+  assert.equal(partial.items[0].label, 'Shop');
+  assert.equal(partial.items[0].blurb, SCENARIOS[0].blurb);
+  assert.equal(partial.items[1].label, SCENARIOS[1].title);
+  assert.equal(partial.items[1].blurb, SCENARIOS[1].blurb);
+  assert.equal(partial.items[2].label, SCENARIOS[2].title);
+  assert.equal(partial.items[2].blurb, SCENARIOS[2].blurb);
+  assert.equal(partial.activeBlurb, SCENARIOS[1].blurb);
+  assert.equal(partial.backLabel, 'Back');
+  assert.equal(partial.backHref, '/start');
+
+  const hostile = simulatorIntro({
+    _type: 'sandbox_simulator',
+    _version: 1,
+    _key: 'hostile',
+    eyebrow: '   ',
+    nav_label: ['Simulation scenarios'],
+    storefront_label: { text: 'nope' },
+    storefront_blurb: 4,
+    books_label: false,
+    books_blurb: null,
+    inventory_label: undefined,
+    inventory_blurb: ['stock'],
+    back_label: 'Back',
+    back_href: 'javascript:alert(1)',
+  }, 'inventory-payables');
+  assert.equal(hostile.show, true);
+  assert.equal(hostile.eyebrow, '');
+  assert.equal(hostile.navLabel, 'Simulation scenarios');
+  assert.deepEqual(hostile.items.map((item) => [item.label, item.blurb]), SCENARIOS.map((item) => [item.title, item.blurb]));
+  assert.equal(hostile.activeBlurb, SCENARIOS[2].blurb);
+  assert.equal(hostile.backHref, '', 'a non-http back link is dropped');
+
+  assert.equal(simulatorIntro({ back_label: 'Docs', back_href: '//evil.example/phish' }, 'storefront-triad').backHref, '');
+  assert.equal(simulatorIntro({ back_label: 'Docs', back_href: '/\\evil' }, 'storefront-triad').backHref, '');
+  assert.equal(simulatorIntro({ back_label: 'Docs', back_href: 'https://dinkuskit.com/start' }, 'storefront-triad').backHref, 'https://dinkuskit.com/start');
+  const noBlock = simulatorIntro(undefined, 'storefront-triad');
+  assert.equal(noBlock.show, false);
+  assert.equal(simulatorIntro(minimal, undefined).show, false);
+  assert.equal(simulatorIntro(null, null).show, false);
 });

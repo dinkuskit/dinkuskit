@@ -27,21 +27,21 @@ The owner journey finishes with a published product, a provider-confirmed TEST p
 DinkusKit is a Single-Operator Business OS: enterprise business tools, zero enterprise bloat — so easy a Dinkus could do it. Every guide is written as if these are true:
 
 - You have no DevOps team, and you do not need one: each plugin runs on your own EmDash site and is managed from its admin.
-- You install only the single plugin you need today. Each [volume](https://dinkuskit.com/volumes) works on its own; pairing two unlocks more, and nothing forces the whole set on you.
+- You can read each [volume](https://dinkuskit.com/volumes) independently and add volumes only as the business needs them — nothing forces the whole set on you. Installing is not single-plugin for every volume, though: Commerce installs and connects first, and Payments and Ship each require Commerce installed and connected first, because Commerce Connect makes the store they join.
 - Supervised agents start read-only. An agent you choose can look and draft, but it stops at a human confirmation gate before anything moves money, stock, or locks a period.
 - You are the operator and the approver. When a step spends money, changes stock, or closes books, the book stops and waits for you.
 
 Three margin marks repeat across the volumes and these docs. **\*\*\* DINKUS SHORTCUT** is the 80/20 default to ship immediately. **\*\*\* UNDER THE HOOD** is optional depth on the invariant underneath. **\*\*\* HUMAN GATE** is a stop: a named operator confirms before money, stock, or a locked period changes, and agents never cross it alone.
 
-> **\*\*\* DINKUS SHORTCUT — Start with one plugin.** Pick the pain you have today — selling, getting paid, or shipping — and install that one. A second plugin is a later, smaller decision.
+> **\*\*\* DINKUS SHORTCUT — Start with one volume.** Pick the pain you have today — selling, getting paid, or practising shipping — and read that volume first. If the pain is payments or shipping, install and connect Commerce first, because Payments and Ship require it; then add the volume you need. A further volume is a later, smaller decision.
 
 > **\*\*\* HUMAN GATE — TEST first, live on your word.** A TEST order proves the path, not live readiness. A person chooses live mode; nothing flips a store live by itself.
 
 ## Understand the pieces
 
 - [Commerce](/docs/reference/commerce) owns the catalog, prices, checkout and orders. Products are managed on the site's own **Content > Products** pages, through a **Dinkus Commerce** panel. A storefront still needs to render Commerce's public contracts.
-- [Payments](/docs/reference/payments) connects the store to its payment processor and supplies verified payment results.
-- [Ship](/docs/reference/ship) buys USPS shipping labels for paid orders. It is outside the required first-test-order journey.
+- [Payments](/docs/reference/payments) connects the store to its payment processor and supplies payment results confirmed by verified provider lookup (a webhook only wakes reconciliation), followed by Commerce's separate order acknowledgement.
+- [Ship](/docs/reference/ship) creates sandbox/practice USPS labels for paid orders in Ship 0.3.1: live postage is unavailable, sandbox label PDFs charge no real postage and cannot mail a parcel. It is outside the required first-test-order journey.
 
 Inventory is planned after v1 and is not required for the first store. Commerce supports unmanaged products with manual availability.
 

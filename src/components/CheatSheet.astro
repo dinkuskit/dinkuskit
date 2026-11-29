@@ -4,6 +4,11 @@ import type { Volume } from '../volumes.ts';
 interface Props { volume: Volume }
 const { volume } = Astro.props;
 const available = volume.availability === 'available';
+const stepsHeading = !available
+  ? '3 steps when this volume ships (not available yet)'
+  : volume.slug === 'ship'
+    ? '3 steps to practise in sandbox — not live mailing'
+    : '3 steps to get live';
 ---
 <section class="cheat-sheet" aria-labelledby={`cheat-sheet-${volume.slug}`}>
   <p class="eyebrow">Inside cover</p>
@@ -11,7 +16,7 @@ const available = volume.availability === 'available';
   <p class="cheat-sheet-status">{volume.statusLine}</p>
   <h3>What it solves on its own</h3>
   <p>{volume.solves}</p>
-  <h3>{available ? '3 steps to get live' : '3 steps when this volume ships (not available yet)'}</h3>
+  <h3>{stepsHeading}</h3>
   <ol>
     {volume.steps.map(step => <li>{step}</li>)}
   </ol>

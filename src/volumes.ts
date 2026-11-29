@@ -1,5 +1,5 @@
 /**
- * Modular volumes: one standalone overview per plugin (issue #118).
+ * Modular volumes: one independently readable overview per plugin (issue #118).
  *
  * Availability here is the single source of truth for every volume page,
  * cheat sheet, and test. A volume is `available` only when this repository
@@ -18,7 +18,7 @@ export const UMBRELLA_POSITIONING = {
 /** Chapter 0: the assumptions every volume is written under. */
 export const FOOLISH_ASSUMPTIONS: readonly string[] = [
   'You have no DevOps team, and you do not need one: each volume runs on your own EmDash site and is managed from its admin.',
-  'You install only the single plugin you need today. Every volume works on its own; pairing two unlocks more, and nothing forces the whole set on you.',
+  'You can read each volume independently and add volumes only as the business needs them — nothing forces the whole set on you. Installing is not single-plugin for every volume, though: Commerce installs and connects first, and Payments and Ship each require Commerce installed and connected first, because Commerce Connect makes the store they join.',
   'Supervised agents start read-only. An agent you choose can look and draft, but it stops at a human confirmation gate before anything moves money, stock, or locks a period.',
   'You are the operator and the approver. When a step spends money, changes stock, or closes books, the book stops and waits for you.',
 ];
@@ -85,7 +85,7 @@ export const VOLUMES: readonly Volume[] = [
     ],
     unlocks: [
       'With Payments: card checkout with a processor-confirmed result instead of a checkout that stops at intent.',
-      'With Ship: paid orders flow to USPS label buying without re-typing the order.',
+      'With Ship: paid orders flow to Ship without re-typing the order — in Ship 0.3.1 that means sandbox/practice labels only, because live postage is unavailable and sandbox label PDFs cannot mail a parcel.',
       'With Inventory (planned): managed products read physical stock from the stock ledger.',
     ],
     humanGated: [
@@ -119,7 +119,7 @@ export const VOLUMES: readonly Volume[] = [
     statusLine: 'Available now on the EmDash Registry as dinkus-payments (Payments 0.5.0).',
     release: { registryName: 'dinkus-payments', versionScope: 'Payments 0.5.0', referencePath: '/docs/reference/payments' },
     solves:
-      'Taking card payments in your own processor account: the processor connection, verified webhooks, connection status, and normalized payment results that Commerce can trust instead of a browser redirect.',
+      'Taking card payments in your own processor account (with Commerce installed and connected first): the processor connection, connection status, and provider-lookup-confirmed payment results that Commerce can trust instead of a browser redirect — a webhook only wakes reconciliation.',
     steps: [
       'Connect Commerce first — its Connect makes the store at DinkusKit.com that Payments joins.',
       'Install DinkusKit Payments from the Registry, press Connect in Payment settings, and approve at DinkusKit.com. Nothing is pasted.',
@@ -143,7 +143,7 @@ export const VOLUMES: readonly Volume[] = [
       {
         kind: 'under-the-hood',
         title: 'Amounts are integer minor units',
-        body: 'Payment amounts travel as USD integer minor units with no currency conversion, and only a verified webhook — never the return URL — is evidence that a payment happened.',
+        body: 'Payment amounts travel as USD integer minor units with no currency conversion. Verified provider lookup — never the return URL — is the authority that confirms a payment happened; a webhook only wakes reconciliation and is not a substitute for provider lookup. Commerce then separately persists the paid order and acknowledges that checkout\u2019s payment notice.',
       },
       {
         kind: 'human-gate',
@@ -157,39 +157,39 @@ export const VOLUMES: readonly Volume[] = [
     name: 'Ship',
     packageName: '@dinkuskit/ship',
     availability: 'available',
-    statusLine: 'Available now on the EmDash Registry as dinkus-ship (Ship 0.3.1), working with the hosted Ship service.',
+    statusLine: 'Available now on the EmDash Registry as dinkus-ship (Ship 0.3.1), working with the hosted Ship service — sandbox/practice labels only: live postage is unavailable in Ship 0.3.1, and sandbox label PDFs cannot mail a parcel.',
     release: { registryName: 'dinkus-ship', versionScope: 'Ship 0.3.1', referencePath: '/docs/reference/ship' },
     solves:
-      'Getting paid orders out the door: USPS prices for Commerce orders, buying and printing labels, cancelling labels, and tracking reported back — from the store admin or the hosted Ship pages.',
+      'Practising the shipping workflow for Commerce orders (with Commerce installed and connected first): sandbox USPS prices, creating and printing sandbox/practice labels, and cancelling them — from the store admin or the hosted Ship pages. This is sandbox/practice only, not live mailing: live postage is unavailable in Ship 0.3.1, sandbox label PDFs charge no real postage, and they cannot be used to mail a parcel.',
     steps: [
       'Connect Commerce first, then install DinkusKit Ship from the Registry and press Connect under Dinkus Ship; the owner approves at DinkusKit.com.',
-      'Open Shipments, find a paid order, and check its USPS price before you buy anything.',
-      'Buy and print the label for one order and confirm the tracking is recorded. Ship is outside the first-test-order journey — prove checkout first.',
+      'Open Shipments, find a paid TEST order, and check its sandbox USPS price — practice pricing only, because live postage is unavailable in Ship 0.3.1.',
+      'Create and print one sandbox/practice label and confirm its sandbox tracking number is recorded. Treat the PDF as practice/testing only: it is not postage and cannot mail a parcel. Ship is outside the first-test-order journey — prove checkout first.',
     ],
     unlocks: [
-      'With Commerce: labels are bought against the real paid order, its addresses, and its weights.',
-      'With Inventory (planned): a shipped order can draw down the stock ledger a person has authorized.',
+      'With Commerce: sandbox/practice labels are created against the real paid order, its addresses, and its weights — for practice/testing only, never as live postage for mailing.',
+      'With Inventory (planned): a fulfilled order can draw down the stock ledger a person has authorized, once live fulfilment exists.',
     ],
     humanGated: [
-      'Buying a label, which spends postage from your own account.',
-      'Cancelling a label that has been bought.',
-      'Approving the DinkusKit connection; agents can list shipments but never buy postage.',
+      'Creating a sandbox/practice label: an operator presses it, even though Ship 0.3.1 charges no real postage and the label cannot mail a parcel.',
+      'Cancelling a sandbox/practice label that has been created.',
+      'Approving the DinkusKit connection; agents can list shipments but never create a label.',
     ],
     callouts: [
       {
         kind: 'shortcut',
-        title: 'Prove the order, then the label',
-        body: 'A label cannot prove a checkout was paid. Finish the TEST order path first; add Ship once real orders need postage.',
+        title: 'Prove the order, then practise the label',
+        body: 'A sandbox label cannot prove a checkout was paid, and it cannot mail anything. Finish the TEST order path first; use Ship 0.3.1 to practise the label workflow in sandbox until live postage exists.',
       },
       {
         kind: 'under-the-hood',
         title: 'The plugin keeps no label data',
-        body: 'Every click reads from, or buys through, the hosted Ship service, so the admin page and the hosted pages always agree on what was bought.',
+        body: 'Every click reads from, or creates a sandbox/practice label through, the hosted Ship service, so the admin page and the hosted pages always agree on what was created. The service runs on a postage sandbox: no real postage is charged.',
       },
       {
         kind: 'human-gate',
-        title: 'Postage is a purchase',
-        body: 'Buy label spends money. An operator presses it; a supervised agent stops at showing the price.',
+        title: 'Sandbox only — not live postage',
+        body: 'Live postage and live mailing are unavailable in Ship 0.3.1, so pressing Buy label does not spend real postage and the sandbox PDF must never be used to mail a parcel. An operator still presses it; a supervised agent stops at showing the sandbox price.',
       },
     ],
   },
@@ -247,7 +247,7 @@ export const VOLUMES: readonly Volume[] = [
     ],
     unlocks: [
       'With Commerce and Payments: sales and confirmed payments arrive as records instead of re-typed numbers.',
-      'With Ship: postage you bought shows up beside the orders it fulfilled.',
+      'With Ship: label records show up beside the orders they were created for (sandbox/practice records in Ship 0.3.1, because live postage is unavailable).',
     ],
     humanGated: [
       'Locking a period: only the operator closes books, after review.',
@@ -257,7 +257,7 @@ export const VOLUMES: readonly Volume[] = [
       {
         kind: 'shortcut',
         title: 'Your store is already keeping the receipts',
-        body: 'Orders, payment results, and label purchases are the raw material. The planned volume organizes records you already have; it does not ask you to start bookkeeping twice.',
+        body: 'Orders, payment results, and label records are the raw material. The planned volume organizes records you already have; it does not ask you to start bookkeeping twice.',
       },
       {
         kind: 'under-the-hood',

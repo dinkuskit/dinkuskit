@@ -77,7 +77,9 @@ test('Chapter 0 states the four foolish assumptions once, in the shared data', (
   assert.equal(FOOLISH_ASSUMPTIONS.length, 4);
   const text = FOOLISH_ASSUMPTIONS.join(' ');
   assert.match(text, /no DevOps team/i);
-  assert.match(text, /only the single plugin you need today/i);
+  assert.match(text, /read each volume independently/i);
+  assert.match(text, /Payments and Ship each require Commerce installed and connected first/i);
+  assert.doesNotMatch(text, /every volume works on its own|install only the single plugin/i);
   assert.match(text, /agents start read-only/i);
   assert.match(text, /human confirmation gate before anything moves money, stock, or locks a period/i);
 });
@@ -98,6 +100,7 @@ test('the pages and components render the required blocks from the shared data',
   assert.ok(overview.includes('prerender = false') && overview.includes('getVolume('), 'overview: server-rendered route per volume');
   assert.ok(cheatSheet.includes('60-Second Dinkus Cheat Sheet'), 'cheat sheet: the inside-cover title');
   assert.ok(cheatSheet.includes("'3 steps to get live'") && cheatSheet.includes("'3 steps when this volume ships (not available yet)'"), 'cheat sheet: planned volumes never say get live');
+  assert.ok(cheatSheet.includes("'3 steps to practise in sandbox — not live mailing'") && cheatSheet.includes("volume.slug === 'ship'"), 'cheat sheet: Ship 0.3.1 never says get live');
   for (const label of ['What it solves on its own', 'What unlocks with a second volume', 'What stays human-gated']) {
     assert.ok(cheatSheet.includes(label), `cheat sheet: ${label}`);
   }
@@ -138,6 +141,32 @@ test('every internal link from volume data and pages resolves to a known route',
   for (const volume of VOLUMES) {
     assert.ok(existsSync(new URL('../src/pages/volumes/[slug].astro', import.meta.url)), 'volume route file exists');
     assert.equal(volumePath(volume), `/volumes/${volume.slug}`);
+  }
+});
+
+test('Payments and Ship copy matches their published contracts', () => {
+  const payments = getVolume('payments');
+  const ship = getVolume('ship');
+  const paymentsText = [payments.solves, ...payments.steps, ...payments.callouts.map(callout => callout.body)].join(' ');
+  assert.match(paymentsText, /provider lookup/i, 'payments: provider lookup is the confirmation authority');
+  assert.match(paymentsText, /webhook only wakes reconciliation/i, 'payments: a webhook only wakes reconciliation');
+  assert.match(paymentsText, /acknowledges that checkout/i, 'payments: Commerce order acknowledgement is separate');
+  assert.doesNotMatch(paymentsText, /only a verified webhook[^.]*evidence/i, 'payments: a webhook is never the payment evidence');
+  const shipText = [ship.statusLine, ship.solves, ...ship.steps, ...ship.unlocks, ...ship.humanGated, ...ship.callouts.map(callout => `${callout.title} ${callout.body}`)].join(' ');
+  assert.match(ship.statusLine, /Available now on the EmDash Registry as dinkus-ship \(Ship 0\.3\.1\)/, 'ship: Registry availability is preserved');
+  assert.match(shipText, /sandbox\/practice only, not live mailing/i, 'ship: labelled sandbox/practice, not live mailing');
+  assert.match(shipText, /live postage is unavailable in Ship 0\.3\.1/i, 'ship: live postage unavailable');
+  assert.match(shipText, /cannot (?:be used to )?mail a parcel|cannot mail/i, 'ship: sandbox PDFs cannot mail parcels');
+  assert.doesNotMatch(shipText, /spends (?:postage|money)|spends postage from|once real orders need postage/i, 'ship: no real-postage purchase claim in 0.3.1');
+  const shelf = read('src/pages/volumes/index.astro');
+  assert.match(shelf, /Payments and Ship each require Commerce installed and connected first/i, 'shelf: Commerce prerequisite stated');
+  assert.doesNotMatch(shelf, /install that one plugin|each volume is one standalone/i, 'shelf: no single-plugin promise');
+  const startHere = parseUpdate(read('docs/updates/start-here.md'), 'start-here.md').body;
+  assert.match(startHere, /Payments and Ship each require Commerce installed and connected first/i, 'start-here: Commerce prerequisite stated');
+  assert.match(startHere, /live postage is unavailable/i, 'start-here: Ship sandbox limit stated');
+  assert.match(startHere, /provider lookup/i, 'start-here: provider lookup stated');
+  for (const page of ['src/pages/volumes/index.astro', 'src/pages/volumes/[slug].astro']) {
+    assert.ok(read(page).includes('export const prerender = false;'), `${page}: prerender stays false`);
   }
 });
 

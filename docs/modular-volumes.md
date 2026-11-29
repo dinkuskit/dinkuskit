@@ -1,8 +1,10 @@
 # Modular volumes: positioning and authoring
 
 The modular volumes format (#118) presents DinkusKit as a shelf of small,
-standalone books — one EmDash plugin, one business job — instead of one
-suite manual. This file is the authoring contract; `src/volumes.ts` is the
+independently readable books — one EmDash plugin, one business job — instead
+of one suite manual. Independently readable is not single-plugin installable
+for every volume: Payments and Ship require Commerce installed and connected
+first. This file is the authoring contract; `src/volumes.ts` is the
 data every page renders from, and `tests/volumes.test.mjs` enforces it.
 
 ## Positioning
@@ -23,7 +25,7 @@ data every page renders from, and `tests/volumes.test.mjs` enforces it.
 | --- | --- | --- |
 | Commerce | available | `docs/updates/reference/commerce.md` — Registry `dinkus-commerce`, Commerce 0.8.0 |
 | Payments | available | `docs/updates/reference/payments.md` — Registry `dinkus-payments`, Payments 0.5.0 |
-| Ship | available | `docs/updates/reference/ship.md` — Registry `dinkus-ship`, Ship 0.3.1, plus the hosted Ship service |
+| Ship | available | `docs/updates/reference/ship.md` — Registry `dinkus-ship`, Ship 0.3.1, plus the hosted Ship service; sandbox/practice only (live postage unavailable, sandbox PDFs cannot mail a parcel) |
 | Inventory | planned | Coming soon / after v1 (`README.md`, `docs/CHARTER.md`); no Registry install, not required for Commerce |
 | Books | planned | Named as planned bookkeeping software in `src/docs/site.ts`; no Registry install |
 
@@ -41,6 +43,13 @@ Rules:
   and makes the store; Payments and Ship join it with their own Connect
   (see `docs/shared-store-connections.md`). Do not describe independent
   peer connections as implemented.
+- Payment confirmation truth: verified provider lookup confirms payment; a
+  webhook only wakes reconciliation. Commerce's order acknowledgement is a
+  separate, following step.
+- Ship 0.3.1 truth: sandbox/practice only. Live postage is unavailable,
+  sandbox label PDFs charge no real postage and cannot mail a parcel, so no
+  volume copy may say Ship gets a store live for mailing or that buying a
+  label spends postage in this release.
 - Reference articles for Commerce, Payments, and Ship are owned by their
   plugin repositories and republished at stable releases
   (`docs/documentation-authoring.md`). Volume pages summarize and link;
@@ -53,8 +62,9 @@ Rules:
 `src/components/FoolishAssumptions.astro`, from `FOOLISH_ASSUMPTIONS` in
 `src/volumes.ts`. It renders on `/start` (through the `after-intro` slot in
 `ContentPage.astro`), on `/volumes`, and on every volume overview. The
-assumptions: no DevOps team required; install only the single plugin
-needed today; supervised agents start read-only and stop at human
+assumptions: no DevOps team required; each volume can be read independently
+while Payments and Ship require Commerce installed and connected first;
+supervised agents start read-only and stop at human
 confirmation gates before moving money, stock, or locking periods; the
 operator is the approver. Edit the one list — never copy the wording into
 a page. The docs article mirror is the "Chapter 0: Foolish Assumptions"
@@ -66,7 +76,9 @@ section of `docs/updates/start-here.md`; keep its meaning in step.
 
 1. Status line (available/planned, verbatim from the data).
 2. What it solves on its own.
-3. Exactly 3 steps ("to get live" only when available).
+3. Exactly 3 steps ("to get live" only when an available volume can actually
+   go live; Ship 0.3.1 instead reads "to practise in sandbox — not live
+   mailing", because live postage is unavailable there).
 4. What unlocks with a second volume (name the peer; mark planned peers).
 5. What stays human-gated.
 

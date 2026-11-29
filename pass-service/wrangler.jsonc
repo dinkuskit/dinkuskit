@@ -14,7 +14,8 @@
     "PAYMENTS_ORIGIN": "https://payments.example.com",
     "SHIP_ORIGIN": "https://ship.example.com",
     "COUPONS_ORIGIN": "https://coupons.example.com",
-    "PASS_OWNER_EMAIL": "owner@example.com"
+    "PASS_OWNER_EMAIL": "owner@example.com",
+    "SELF_HOSTED_COMMERCE_CALLBACK": "https://store.example.com/_emdash/admin/plugins/r_selfhostedcomm01/settings"
   },
   "d1_databases": [
     {

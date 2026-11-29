@@ -10,7 +10,9 @@ import { handlePassService } from '../src/account/pass-service.ts';
 
 const STORE = 'https://store.example.test';
 const ISSUER = 'https://passes.example.test';
-const COMMERCE = { client_id: 'dinkus-commerce-emdash', service: 'commerce', callback: '/_emdash/admin/plugins/r_gshdrqaldna3r7sn/settings' };
+const COMMERCE = { client_id: 'dinkus-commerce-emdash', service: 'commerce', callback: '/_emdash/admin/plugins/r_selfhostedcomm01/settings' };
+const SELF_HOSTED_COMMERCE_CALLBACK = STORE + COMMERCE.callback;
+const FOREIGN_COMMERCE_CALLBACK = 'https://store.example.test/_emdash/admin/plugins/r_unknown000000001/settings';
 const PAYMENTS = { client_id: 'dinkus-payments-emdash', service: 'payments', callback: '/_emdash/admin/plugins/r_3brsc2on3bu673rn/status' };
 
 function openDb() {
@@ -57,6 +59,7 @@ async function boot() {
     COUPONS_ORIGIN: 'https://coupons.example.test',
     PASS_OWNER_TOKEN: 'owner-token-0123456789abcd',
     PASS_OWNER_EMAIL: 'owner@example.test',
+    SELF_HOSTED_COMMERCE_CALLBACK,
   };
   const deps = {
     proofFetch: async () => ({ ok: true, transport: 'simulation', receipt }),
@@ -190,6 +193,29 @@ test('a self-hosted store connects, verifies its key, and reads checkout setting
     assert.equal(document.shipping.amount.minor, '500');
     const presentedKey = await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${commerceKey.store_key}` } });
     assert.deepEqual([presentedKey.status, await presentedKey.json()], [401, { error: 'invalid_pass' }]);
+
+    // The self-hosted Commerce callback is exact: a foreign callback stays rejected, and a wrong owner token stays rejected.
+    const foreign = connectBody({ client_id: COMMERCE.client_id, service: COMMERCE.service, callback: '/_emdash/admin/plugins/r_unknown000000001/settings' });
+    const foreignStarted = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(foreign.request) });
+    assert.deepEqual([foreignStarted.status, await foreignStarted.json()], [400, { error: 'invalid_callback' }]);
+    // Wrong/rotated owner token still rejected on a fresh self-hosted pending connection.
+    const second = connectBody(COMMERCE);
+    const secondStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(second.request) })).json();
+    pass.remember(secondStart, second.request);
+    const wrong = await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: { authorization: 'Bearer rotated-owner-token-00000000' },
+      body: JSON.stringify({ connection_id: secondStart.connection_id, action: 'approve' }),
+    });
+    assert.deepEqual([wrong.status, await wrong.json()], [401, { error: 'invalid_owner_token' }]);
+    // The minted key is valid after correct approval with the right owner token.
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: secondStart.connection_id, action: 'approve' }),
+    })).status, 200);
+    const secondToken = await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: secondStart.connection_id, code_verifier: second.verifier }),
+    });
+    const secondIssued = await secondToken.json();
+    assert.match(secondIssued.store_key, /^dk_store_/);
   } finally { pass.close(); }
 });
 

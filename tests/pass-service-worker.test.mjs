@@ -12,7 +12,8 @@ import { createLocalTestKeys } from '../src/account/jwt.ts';
 const root = join(import.meta.dirname, '..');
 const ISSUER = 'https://passes.example.test';
 const STORE = 'https://store.example.test';
-const COMMERCE = { client_id: 'dinkus-commerce-emdash', service: 'commerce', callback: '/_emdash/admin/plugins/r_gshdrqaldna3r7sn/settings' };
+const COMMERCE = { client_id: 'dinkus-commerce-emdash', service: 'commerce', callback: '/_emdash/admin/plugins/r_selfhostedcomm01/settings' };
+const SELF_HOSTED_COMMERCE_CALLBACK = STORE + COMMERCE.callback;
 const PAYMENTS = { client_id: 'dinkus-payments-emdash', service: 'payments', callback: '/_emdash/admin/plugins/r_3brsc2on3bu673rn/status' };
 
 test('the pass-service bundle connects a store and refuses a bad store key', async () => {
@@ -48,6 +49,7 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
           PAYMENTS_ORIGIN: 'https://payments.example.test', SHIP_ORIGIN: 'https://ship.example.test', COUPONS_ORIGIN: 'https://coupons.example.test',
           PASS_OWNER_TOKEN: ownerToken, PASS_OWNER_EMAIL: 'owner@example.test',
           MERCHANT_JWT_PRIVATE_JWK: JSON.stringify(keys.privateJwk),
+          SELF_HOSTED_COMMERCE_CALLBACK,
         },
         outboundService(request) {
           const url = new URL(request.url);
@@ -119,6 +121,43 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
       body: JSON.stringify({ site_id: 'other-store', scope: 'commerce:settings', audience: 'dinkuskit' }),
     });
     assert.deepEqual([mismatch.status, await mismatch.json()], [403, { error: 'site_mismatch' }]);
+    // Self-hosted Commerce is exact: an unregistered foreign callback is rejected with invalid_callback.
+    const foreignVerifier = randomBytes(32).toString('base64url');
+    const foreignRequest = {
+      protocol_version: 2, client_id: COMMERCE.client_id, service: COMMERCE.service, site_origin: STORE,
+      callback_uri: STORE + '/_emdash/admin/plugins/r_unknown000000001/settings',
+      code_challenge: createHash('sha256').update(foreignVerifier).digest('base64url'), code_challenge_method: 'S256',
+    };
+    const foreignStarted = await call('/api/store-connections', { method: 'POST', body: JSON.stringify(foreignRequest) });
+    assert.deepEqual([foreignStarted.status, await foreignStarted.json()], [400, { error: 'invalid_callback' }]);
+    // Wrong/rotated owner token still rejected for the self-hosted Commerce pending connection.
+    const secondVerifier = randomBytes(32).toString('base64url');
+    const secondRequest = {
+      protocol_version: 2, client_id: COMMERCE.client_id, service: COMMERCE.service, site_origin: STORE,
+      callback_uri: STORE + COMMERCE.callback,
+      code_challenge: createHash('sha256').update(secondVerifier).digest('base64url'), code_challenge_method: 'S256',
+    };
+    const secondStartBody = await (await call('/api/store-connections', { method: 'POST', body: JSON.stringify(secondRequest) })).json();
+    receipts.set(secondStartBody.connection_id, {
+      version: 2, connection_id: secondStartBody.connection_id, challenge: secondStartBody.challenge, client_id: secondRequest.client_id,
+      service: secondRequest.service, site_id: secondStartBody.site_id, site_origin: STORE, callback_uri: secondRequest.callback_uri,
+      code_challenge: secondRequest.code_challenge, expires_at: secondStartBody.expires_at,
+    });
+    const wrong = await call('/api/store-connections/consent', {
+      method: 'POST', headers: { authorization: 'Bearer rotated-owner-token-00000000' },
+      body: JSON.stringify({ connection_id: secondStartBody.connection_id, action: 'approve' }),
+    });
+    assert.deepEqual([wrong.status, await wrong.json()], [401, { error: 'invalid_owner_token' }]);
+    assert.equal((await call('/api/store-connections/consent', {
+      method: 'POST', headers: { authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ connection_id: secondStartBody.connection_id, action: 'approve' }),
+    })).status, 200);
+    const secondToken = await call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: secondStartBody.connection_id, code_verifier: secondVerifier }),
+    });
+    assert.equal(secondToken.status, 200);
+    const secondIssued = await secondToken.json();
+    assert.match(secondIssued.store_key, /^dk_store_/);
   } finally {
     await mf?.dispose();
     await rm(outDir, { recursive: true, force: true });

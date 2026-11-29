@@ -264,7 +264,7 @@ async function postConsent(request: Request, runtime: PassServiceRuntime, deps: 
   if (!owner) return fromForm ? html(403, 'This pass service has no owner yet.') : json(403, { error: 'owner_unavailable' });
   const decided = await consentStoreConnection({
     db: runtime.db, merchant: merchantFrom(owner, runtime.config.issuer), organizationId: owner.organizationId,
-    connectionId, action, proofFetch: deps.proofFetch ?? fetchStoreProofReceipt,
+    connectionId, action, proofFetch: deps.proofFetch ?? fetchStoreProofReceipt, extraRegistered: runtime.extraRegistered,
   });
   if (!decided.ok) return fromForm ? html(decided.status, 'The connection was not changed.') : json(decided.status, { error: decided.reason });
   if (fromForm) {
@@ -311,22 +311,22 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   if (url.pathname === '/api/store-connections' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    return startStoreConnection(runtime.db, body.value, runtime.baseUrl);
+    return startStoreConnection(runtime.db, body.value, runtime.baseUrl, { extraRegistered: runtime.extraRegistered });
   }
   if (url.pathname === '/api/store-connections/lookup' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    return lookupStoreConnection(runtime.db, body.value);
+    return lookupStoreConnection(runtime.db, body.value, { extraRegistered: runtime.extraRegistered });
   }
   if (url.pathname === '/api/store-connections/token' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    return exchangeStoreConnectionToken({ db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, pass: runtime.config });
+    return exchangeStoreConnectionToken({ db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, pass: runtime.config, extraRegistered: runtime.extraRegistered });
   }
   if (url.pathname === '/api/store-connections/finish' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    return finishStoreSetup({ db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, baseUrl: runtime.baseUrl, pass: runtime.config });
+    return finishStoreSetup({ db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, baseUrl: runtime.baseUrl, pass: runtime.config, extraRegistered: runtime.extraRegistered });
   }
   if (url.pathname === '/api/store-connections/consent' && request.method === 'POST') return postConsent(request, runtime, deps, false);
   if (url.pathname === '/api/store-passes' && request.method === 'POST') {

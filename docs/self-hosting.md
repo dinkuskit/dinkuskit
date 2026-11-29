@@ -16,7 +16,7 @@ The commands below are what you run, on your own account, when you are ready. No
 | 4. Commerce (self-hosted) | You install the Registry listing on the store | The EmDash Registry listing. It does not hold the signing key, the owner token, or the processor secret. The store keeps each plugin's store key in that plugin's encrypted setting. | Pass service Connect, pass, and checkout-settings routes. |
 | 5. The store | You, an EmDash site on its public https address | The Cloudflare account for the site. EmDash admin tokens stay here. | The listing from step 4, which then calls the pass service. |
 
-`PASS_ISSUER`, `PAYMENTS_ORIGIN`, `SHIP_ORIGIN`, `COUPONS_ORIGIN`, and `PASS_OWNER_EMAIL` are plain settings in `pass-service/wrangler.jsonc`, not secrets. The signing key and the owner token are Worker secrets. Wrangler must not print them into a file you commit.
+`PASS_ISSUER`, `PAYMENTS_ORIGIN`, `SHIP_ORIGIN`, `COUPONS_ORIGIN`, `PASS_OWNER_EMAIL`, and `SELF_HOSTED_COMMERCE_CALLBACK` are plain settings in `pass-service/wrangler.jsonc`, not secrets. The signing key and the owner token are Worker secrets. Wrangler must not print them into a file you commit.
 
 ## How the pieces call each other
 
@@ -49,6 +49,7 @@ Create a D1 database named `dinkuskit-pass-service` in the Cloudflare account th
 | `COUPONS_ORIGIN` | The https origin checkout settings should name if Coupons is later turned on. Coupons is not one of the five pieces. Leave it off until that host is real. The worker still requires the setting. |
 | `PASS_OWNER_EMAIL` | Your email. It is stored on the owner row the first time you approve. It is not a dinkuskit.com login, and this worker has no password sign-in. |
 | `PASS_BASE_URL` | Optional. Approve links use it. Leave it unset to use the origin of `PASS_ISSUER`. |
+| `SELF_HOSTED_COMMERCE_CALLBACK` | The exact https callback of the **Commerce (self-hosted)** listing on your store, for example `https://store.example.com/_emdash/admin/plugins/r_selfhostedcomm01/settings`. This is a plain `vars` setting, not a secret. The pass service accepts only this exact origin and path for that listing (no wildcard). Without it, a `POST /api/store-connections` from that listing is refused with `invalid_callback`. See step 4. |
 
 Put a custom domain on the worker that matches that issuer's host.
 
@@ -109,16 +110,20 @@ In the store's plugin screen, install the EmDash Registry listing **Commerce (se
 
 That listing is what presses Connect, stores the Commerce store key, trades it for passes, and reads checkout settings. Payments and Ship plugins on the same store Connect to this same pass service, after Commerce, the same way. Hosted Registry plugins that call dinkuskit.com are the wrong install for this path.
 
+The self-hosted listing has its own Registry installation id, different from the hosted `r_gshdrqaldna3r7sn` and `r_fjzjvld3ssb4j63o`. The pass service therefore knows it only when you name its exact callback.
+
 ### Register Commerce with the pass service before directing users
 
 Do this registration before you tell anyone to use the storefront or press **Connect** as a shopper.
 
 1. Point the listing at your pass service (step 4 above: `PASS_BASE_URL`, or the origin of `PASS_ISSUER`). Confirm the base is not `https://dinkuskit.com`.
-2. Register that store's site origin with the pass service: the listing sends `POST {pass}/api/store-connections` from the public https address in step 5. The pass service creates a pending connection and shows the approve link.
-3. You approve that connection as the owner at `{pass}/account/connect` with the saved owner token. The listing then fetches its `dk_store_` key at `POST {pass}/api/store-connections/token` and keeps it only in that plugin's encrypted setting. Only the hash lives in the pass service database.
-4. Save checkout settings at `{pass}/account/settings` with the same owner token, the store ID from the approval, and the shipping and Test/Live choice. Commerce's **Get checkout settings** then calls `GET {pass}/api/commerce-settings` with a short-lived `commerce:settings` pass.
+2. Read that listing's exact callback from its Connect request: the `callback_uri` it sends is `https://{store-origin}/_emdash/admin/plugins/{installed-plugin-id}/settings` (for example `https://store.example.com/_emdash/admin/plugins/r_selfhostedcomm01/settings`). That value is the store's site origin plus the settings page of the installed listing.
+3. Add that exact value to `SELF_HOSTED_COMMERCE_CALLBACK` in `pass-service/wrangler.jsonc` `vars`, and redeploy the pass service with `npx wrangler deploy --config pass-service/wrangler.jsonc`. The value must be an https URL with that origin and that path, with no user name, query, or hash. The pass service accepts only that one origin and path for `dinkus-commerce-emdash` / `commerce` — it never accepts a wildcard. The system will reject a `POST /api/store-connections` whose `callback_uri` does not match it with `invalid_callback`, and that is fixed only by adding the matching `SELF_HOSTED_COMMERCE_CALLBACK` and redeploying.
+4. Register that store's site origin with the pass service: the listing sends `POST {pass}/api/store-connections` from the public https address in step 5. The pass service creates a pending connection and shows the approve link.
+5. You approve that connection as the owner at `{pass}/account/connect` with the saved owner token. The listing then fetches its `dk_store_` key at `POST {pass}/api/store-connections/token` and keeps it only in that plugin's encrypted setting. Only the hash lives in the pass service database. A wrong owner token is refused with `invalid_owner_token` and leaves the connection pending.
+6. Save checkout settings at `{pass}/account/settings` with the same owner token, the store ID from the approval, and the shipping and Test/Live choice. Commerce's **Get checkout settings** then calls `GET {pass}/api/commerce-settings` with a short-lived `commerce:settings` pass.
 
-Only after step 3 has stored the Commerce store key and step 4 has saved settings may you direct users to **Connect** other plugins or to shop. Sending a shopper or the storefront to Connect, checkout, or `GET {pass}/api/commerce-settings` before Commerce is registered fails with `commerce_not_set_up`, `invalid_store_key`, or a pass service `401`/`409` — there is no registered Commerce store to sign a pass for. Keep the store in house until **Get checkout settings** returns `issuer`, `paymentsOrigin`, and `siteId` for your store.
+Only after step 5 has stored the Commerce store key and step 6 has saved settings may you direct users to **Connect** other plugins or to shop. Sending a shopper or the storefront to Connect, checkout, or `GET {pass}/api/commerce-settings` before Commerce is registered fails with `commerce_not_set_up`, `invalid_store_key`, or a pass service `401`/`409` — there is no registered Commerce store to sign a pass for. Keep the store in house until **Get checkout settings** returns `issuer`, `paymentsOrigin`, and `siteId` for your store. Once the callback is configured, the same flow is exercised by `npm run test:pass-service` with the configured self-hosted Commerce callback.
 
 ## 5. The store
 

@@ -43,9 +43,13 @@ test('self-hosting guide registers Commerce before directing users', () => {
   // Explicit registration heading/phrase
   assert.match(doc, /register commerce with the pass service before directing users/i, 'must have Register Commerce heading before directing users');
   // Must contain ordering phrase
-  assert.match(doc, /only after step 3 has stored the commerce store key/i, 'must state that Commerce store key must exist before directing users');
+  assert.match(doc, /only after step 5 has stored the commerce store key/i, 'must state that Commerce store key must exist before directing users');
   assert.match(doc, /before commerce is registered fails/i, 'must state failure mode when Commerce is unregistered');
   assert.match(doc, /keep the store in house until/i, 'must tell operator to keep store in house until registration completes');
+  // Self-hosted callback must be explicit, exact and never wildcard
+  assert.match(doc, /SELF_HOSTED_COMMERCE_CALLBACK/i, 'must name SELF_HOSTED_COMMERCE_CALLBACK');
+  assert.match(doc, /never accepts a wildcard|no wildcard/i, 'must say exact callback, never wildcard');
+  assert.match(doc, /invalid_callback/i, 'must mention invalid_callback for missing registration');
 
   // Ordering: registration section appears before the storefront Connect step that directs users
   const regIdx = doc.search(/register commerce with the pass service before directing users/i);

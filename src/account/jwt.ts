@@ -1,5 +1,6 @@
 import { exportJWK, generateKeyPair, importJWK, SignJWT, type JWK } from 'jose';
 import { ACCOUNT_ISSUER, REGISTERED_STORE_SERVICES, TOKEN_TTL_MAX_SECONDS, TOKEN_TTL_SECONDS, type StoreService } from './config.ts';
+import { HOSTED_PASS_CONFIG, type PassServiceConfig } from './pass-config.ts';
 import { persistPublicJwk } from './store.ts';
 
 export async function createEphemeralServiceKeys() {
@@ -53,6 +54,7 @@ export async function prepareInventoryAccess(input: {
 
 export async function prepareServiceAccess(input: {
   subject: string; siteId: string; service: StoreService; privateJwkJson?: string; ttlSeconds?: number; backdateSeconds?: number;
+  pass?: PassServiceConfig;
 }): Promise<
   | { ok: true; token: string; expiresIn: number; kid: string; publicJwk: JsonWebKey }
   | { ok: false; reason: 'missing' | 'invalid' }
@@ -69,6 +71,8 @@ export async function signServicePass(input: {
   backdateSeconds?: number;
   /** Extra claims, such as the signed-in person on a Ship sign-in pass; never site_id or scope. */
   claims?: Record<string, string>;
+  /** Defaults to the dinkuskit.com issuer. The self-hosted pass service passes its own. */
+  pass?: PassServiceConfig;
 }): Promise<
   | { ok: true; token: string; expiresIn: number; kid: string; publicJwk: JsonWebKey }
   | { ok: false; reason: 'missing' | 'invalid' }
@@ -83,7 +87,7 @@ export async function signServicePass(input: {
     const issuedAt = Math.floor(Date.now() / 1000) - (input.backdateSeconds ?? 0);
     const token = await new SignJWT({ ...input.claims, site_id: input.siteId, scope: input.scope })
       .setProtectedHeader({ alg: 'ES256', kid: fields.kid })
-      .setIssuer(ACCOUNT_ISSUER)
+      .setIssuer(input.pass?.issuer ?? HOSTED_PASS_CONFIG.issuer)
       .setAudience(input.audience)
       .setSubject(input.subject)
       .setIssuedAt(issuedAt)

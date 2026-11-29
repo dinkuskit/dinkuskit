@@ -14,11 +14,11 @@ Official themes are complete Astro templates, not a runtime theme pack. See [The
 
 ## Inventory is coming soon
 
-Hosted Inventory is coming soon and is **not** a prerequisite for Commerce. When it exists, stock stays in EmDash. An open-source self-host path will be documented. Neither the hosted nor the self-host inventory path is provisioned on this website today.
+Hosted Inventory is coming soon and is **not** a prerequisite for Commerce. When it exists, stock stays in EmDash. Inventory self-hosting is not part of the pass-service guide. Neither hosted Inventory nor a self-hosted Inventory path is provisioned on this website today.
 
 ## Hosted and self-host paths
 
-DinkusKit intends both a hosted onboarding path and documented self-hosting. Pricing, billing, trial length, and rollout timing are undecided. This site does not sell a plan or collect payment details.
+dinkuskit.com hosts accounts for stores that connect there. A merchant who runs the services on their own Cloudflare account follows [Self-hosting](self-hosting.md): the pass service, Payments, Ship, the Commerce (self-hosted) Registry listing, then the store. Pricing, billing, trial length, and rollout timing for hosted plans are undecided. This site does not sell a plan or collect payment details.
 
 ## Commerce and Template Store
 

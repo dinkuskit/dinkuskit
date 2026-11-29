@@ -1,8 +1,9 @@
 import { createLocalJWKSet, jwtVerify } from 'jose';
 import {
-  ACCOUNT_ISSUER, DINKUSKIT_PASSES, KEYED_PLUGINS, STORE_CONNECTION_PASS, OWNER_ENABLED_SERVICES, PLUGIN_KEY_SCOPES, STORE_KEY_PREFIX, STORE_PASS_LIMIT_PER_MINUTE,
+  DINKUSKIT_PASSES, KEYED_PLUGINS, STORE_CONNECTION_PASS, OWNER_ENABLED_SERVICES, PLUGIN_KEY_SCOPES, STORE_KEY_PREFIX, STORE_PASS_LIMIT_PER_MINUTE,
   STORE_PASS_SERVICES, type KeyedPlugin, type OwnerEnabledService, type StorePassService,
 } from './config.ts';
+import { HOSTED_PASS_CONFIG, type PassServiceConfig } from './pass-config.ts';
 import { shipRecipient, shipClaims, shipTestMode, SHIP_SANDBOX_AUDIENCE, type ShipSandboxRegistration } from './ship-recipient.ts';
 import { signServicePass } from './jwt.ts';
 import { listPublicJwks, persistPublicJwk, revokeServiceGrant } from './store.ts';
@@ -110,13 +111,13 @@ export async function cancelPluginKey(input: { db: D1Database; authorization: st
  * page can say so without the owner leaving EmDash. The pass names the key that traded for
  * it, and reads nothing once that key is cancelled, disconnected or replaced.
  */
-export async function serveStoreConnection(input: { db: D1Database; authorization: string | null }): Promise<Response> {
+export async function serveStoreConnection(input: { db: D1Database; authorization: string | null; pass?: PassServiceConfig }): Promise<Response> {
   const token = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!token) return json(401, { error: 'invalid_pass' });
   let siteId: string, subject: string, plugin: KeyedPlugin, ref: string;
   try {
     const { payload } = await jwtVerify(token, createLocalJWKSet(await listPublicJwks(input.db) as Parameters<typeof createLocalJWKSet>[0]), {
-      issuer: ACCOUNT_ISSUER, audience: STORE_CONNECTION_PASS.audience, algorithms: ['ES256'], requiredClaims: ['exp', 'iat', 'sub'],
+      issuer: input.pass?.issuer ?? HOSTED_PASS_CONFIG.issuer, audience: STORE_CONNECTION_PASS.audience, algorithms: ['ES256'], requiredClaims: ['exp', 'iat', 'sub'],
     });
     if (typeof payload.scope !== 'string' || !payload.scope.split(' ').includes(STORE_CONNECTION_PASS.scope) || typeof payload.site_id !== 'string') throw new Error('scope');
     if (typeof payload.plugin !== 'string' || !KEYED_PLUGINS.includes(payload.plugin as KeyedPlugin) || typeof payload.key_ref !== 'string') throw new Error('plugin');
@@ -207,6 +208,7 @@ function json(status: number, body: unknown): Response {
 /** POST /api/store-passes: trades a store key for a 5-minute pass for one service, or for Commerce's settings read. */
 export async function issueStorePass(input: {
   db: D1Database; authorization: string | null; body: unknown; privateJwkJson?: string; registration?: ShipSandboxRegistration;
+  pass?: PassServiceConfig;
 }): Promise<Response> {
   const key = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!key || !KEY_PATTERN.test(key)) return json(401, { error: 'invalid_store_key' });
@@ -253,7 +255,7 @@ export async function issueStorePass(input: {
   if (isolated && !await shipTestMode(input.db, used.site_id, recipient)) return json(403, { error: 'ship_test_required' });
   const signed = await signServicePass({
     subject: store.account_subject, siteId: used.site_id, audience: service?.audience ?? ownPass!.audience,
-    scope: service?.scope ?? ownPass!.scope, privateJwkJson: input.privateJwkJson,
+    scope: service?.scope ?? ownPass!.scope, privateJwkJson: input.privateJwkJson, pass: input.pass,
     // The store's web address as Connect checked it, so Payments can send shoppers back to the store.
     claims: { site_origin: store.site_origin, ...(isolated ? shipClaims(recipient) : {}),
       // The connected-to read stops the moment this exact key is cancelled, disconnected or replaced.

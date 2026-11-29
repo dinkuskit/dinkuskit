@@ -1,6 +1,7 @@
 import { shipRecipient, shipDestination, type ShipSandboxRegistration } from './ship-recipient.ts';
 import { createLocalJWKSet, jwtVerify } from 'jose';
-import { ACCOUNT_ISSUER, COMMERCE_SETTINGS_PASS, COUPONS_ORIGIN, PAYMENTS_ORIGIN, STORE_PASS_SERVICES } from './config.ts';
+import { COMMERCE_SETTINGS_PASS, STORE_PASS_SERVICES } from './config.ts';
+import { HOSTED_PASS_CONFIG, type PassServiceConfig } from './pass-config.ts';
 import { prepareServiceAccess } from './jwt.ts';
 import { listPublicJwks, persistPublicJwk } from './store.ts';
 import { listStoreSetup, STORE_ACTIVE } from './store-passes.ts';
@@ -98,16 +99,17 @@ async function fetchPaymentsStatus(input: { url: string; token: string; siteId: 
 
 export async function readPaymentsBinding(input: {
   db: D1Database; subject: string; siteId: string; privateJwkJson?: string; fetchStatus?: PaymentsStatusFetch;
+  pass?: PassServiceConfig;
 }): Promise<PaymentsBindingResult> {
   const grant = await input.db.prepare(`SELECT g.revoked FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i ON i.site_id = g.site_id
     WHERE g.site_id = ? AND g.service = 'payments' AND i.account_subject = ?`).bind(input.siteId, input.subject).first<{ revoked: number }>();
   if (!grant || grant.revoked !== 0) return { ok: false, reason: 'payments_not_connected' };
-  const pass = await prepareServiceAccess({ subject: input.subject, siteId: input.siteId, service: 'payments', privateJwkJson: input.privateJwkJson, backdateSeconds: 2 });
-  if (!pass.ok) return { ok: false, reason: 'signing_unavailable' };
-  await persistPublicJwk(input.db, pass.kid, pass.publicJwk);
+  const issued = await prepareServiceAccess({ subject: input.subject, siteId: input.siteId, service: 'payments', privateJwkJson: input.privateJwkJson, backdateSeconds: 2, pass: input.pass });
+  if (!issued.ok) return { ok: false, reason: 'signing_unavailable' };
+  await persistPublicJwk(input.db, issued.kid, issued.publicJwk);
   let answer: { status: number; body: unknown };
   try {
-    answer = await (input.fetchStatus ?? fetchPaymentsStatus)({ url: `${PAYMENTS_ORIGIN}/v1/status`, token: pass.token, siteId: input.siteId });
+    answer = await (input.fetchStatus ?? fetchPaymentsStatus)({ url: `${(input.pass ?? HOSTED_PASS_CONFIG).paymentsOrigin}/v1/status`, token: issued.token, siteId: input.siteId });
   } catch {
     return { ok: false, reason: 'payments_unreachable' };
   }
@@ -134,8 +136,10 @@ export async function readPaymentsBinding(input: {
 export function checkoutSettingsJson(input: {
   siteId: string; siteOrigin: string; binding: PaymentsBinding; settings: CommerceSettings; coupons: boolean; ship: boolean; registration?: ShipSandboxRegistration;
   freeOver?: boolean;
+  pass?: PassServiceConfig;
 }): string {
   const { binding, settings } = input;
+  const configured = input.pass ?? HOSTED_PASS_CONFIG;
   const recipient = shipRecipient(input.siteId, input.registration);
   if (recipient && settings.live) throw new Error('ship_test_required');
   const value = {
@@ -143,8 +147,8 @@ export function checkoutSettingsJson(input: {
     enabled: true,
     commerceOrigin: input.siteOrigin,
     siteId: input.siteId,
-    issuer: ACCOUNT_ISSUER,
-    paymentsOrigin: PAYMENTS_ORIGIN,
+    issuer: configured.issuer,
+    paymentsOrigin: configured.paymentsOrigin,
     audience: audience('payments'),
     bindingRef: binding.bindingRef,
     providerId: binding.providerId,
@@ -158,8 +162,8 @@ export function checkoutSettingsJson(input: {
       ...(settings.shippingMode === 'flat' ? { amount: { currency: 'USD', minor: String(settings.shippingMinor) } } : {}),
       ...(input.freeOver && settings.shippingMode === 'flat' && settings.freeOverMinor ? { freeOver: { currency: 'USD', minor: String(settings.freeOverMinor) } } : {}),
     },
-    ...(input.coupons ? { coupons: { origin: COUPONS_ORIGIN, audience: audience('coupons') } } : {}),
-    ...(input.ship ? { ship: shipDestination(recipient) } : {}),
+    ...(input.coupons ? { coupons: { origin: configured.couponsOrigin, audience: audience('coupons') } } : {}),
+    ...(input.ship ? { ship: shipDestination(recipient, configured.shipOrigin) } : {}),
   };
   return JSON.stringify(value, null, 2);
 }
@@ -185,6 +189,7 @@ export async function serveCommerceSettings(input: {
   db: D1Database; authorization: string | null; privateJwkJson?: string; registration?: ShipSandboxRegistration; fetchStatus?: PaymentsStatusFetch;
   /** Commerce 0.7.0 and later ask with ?shipping=free-over. */
   freeOver?: boolean;
+  pass?: PassServiceConfig;
 }): Promise<Response> {
   const refuse = (status: number, error: string) => answer(status, JSON.stringify({ error }));
   const token = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
@@ -192,7 +197,7 @@ export async function serveCommerceSettings(input: {
   let siteId: string, subject: string;
   try {
     const { payload } = await jwtVerify(token, createLocalJWKSet(await listPublicJwks(input.db) as Parameters<typeof createLocalJWKSet>[0]), {
-      issuer: ACCOUNT_ISSUER, audience: COMMERCE_SETTINGS_PASS.audience, algorithms: ['ES256'], requiredClaims: ['exp', 'iat', 'sub'],
+      issuer: input.pass?.issuer ?? HOSTED_PASS_CONFIG.issuer, audience: COMMERCE_SETTINGS_PASS.audience, algorithms: ['ES256'], requiredClaims: ['exp', 'iat', 'sub'],
     });
     if (typeof payload.scope !== 'string' || !payload.scope.split(' ').includes(COMMERCE_SETTINGS_PASS.scope) || typeof payload.site_id !== 'string') throw new Error('scope');
     siteId = payload.site_id;
@@ -210,12 +215,12 @@ export async function serveCommerceSettings(input: {
   if (!store) return refuse(401, 'invalid_pass');
   const settings = await loadCommerceSettings(input.db, siteId);
   if (!settings) return refuse(409, 'commerce_not_set_up');
-  const payments = await readPaymentsBinding({ db: input.db, subject, siteId, privateJwkJson: input.privateJwkJson, fetchStatus: input.fetchStatus });
+  const payments = await readPaymentsBinding({ db: input.db, subject, siteId, privateJwkJson: input.privateJwkJson, fetchStatus: input.fetchStatus, pass: input.pass });
   if (!payments.ok) return refuse(payments.reason === 'signing_unavailable' || payments.reason === 'payments_unreachable' ? 503 : 409, payments.reason);
   try {
     return answer(200, checkoutSettingsJson({
       registration: input.registration, siteId, siteOrigin: store.siteOrigin, binding: payments.binding, settings,
-      coupons: store.services.coupons === 'on', ship: store.services.ship === 'on', freeOver: input.freeOver,
+      coupons: store.services.coupons === 'on', ship: store.services.ship === 'on', freeOver: input.freeOver, pass: input.pass,
     }));
   } catch {
     return refuse(409, 'ship_test_required');

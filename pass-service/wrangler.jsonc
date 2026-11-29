@@ -1,0 +1,27 @@
+{
+  // Self-hosted pass service. Placeholder database id only: fill the real id
+  // on the merchant's Cloudflare account at deploy time. See docs/self-hosting.md.
+  // Do not put the signing key or the owner token in this file.
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "dinkuskit-pass-service",
+  "main": "./src/worker.ts",
+  "compatibility_date": "2026-09-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "PASS_ISSUER": "https://passes.example.com",
+    "PAYMENTS_ORIGIN": "https://payments.example.com",
+    "SHIP_ORIGIN": "https://ship.example.com",
+    "COUPONS_ORIGIN": "https://coupons.example.com",
+    "PASS_OWNER_EMAIL": "owner@example.com"
+  },
+  "d1_databases": [
+    {
+      "binding": "MERCHANT_DB",
+      "database_name": "dinkuskit-pass-service",
+      "database_id": "00000000-0000-0000-0000-000000000030",
+      "migrations_dir": "../migrations/merchant"
+    }
+  ]
+}

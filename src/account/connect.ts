@@ -9,6 +9,7 @@ import {
 } from './store.ts';
 import { compareProofReceipt, parseCanonicalSiteOrigin, type ProofFetchFn, type StoreProofReceipt } from './proof-fetch.ts';
 import { prepareServiceAccess } from './jwt.ts';
+import type { PassServiceConfig } from './pass-config.ts';
 import { hashKey, newStoreKey } from './store-passes.ts';
 import type { ResolvedMerchant } from './session.ts';
 import { authorizeOrganization } from './organizations.ts';
@@ -62,7 +63,7 @@ export async function startStoreConnection(db: D1Database, body: unknown, baseUr
 }
 
 export async function exchangeStoreConnectionToken(input: {
-  db: D1Database; body: unknown; jwtPrivateJwk?: string; proofFetch?: ProofFetchFn;
+  db: D1Database; body: unknown; jwtPrivateJwk?: string; proofFetch?: ProofFetchFn; pass?: PassServiceConfig;
 }): Promise<Response> {
   if (!input.proofFetch) return json(503, { error: 'integration_unavailable' });
   if (!input.body || typeof input.body !== 'object') return json(400, { error: 'invalid_request' });
@@ -91,7 +92,7 @@ export async function exchangeStoreConnectionToken(input: {
     if (!grant || grant.revoked || grant.accountSubject !== connection.accountSubject || grant.siteOrigin !== connection.siteOrigin) return json(400, { error: 'grant_revoked' });
   }
   const prepared = registered.grants
-    ? await prepareServiceAccess({ subject: connection.accountSubject, siteId: connection.siteId, service: registered.service, privateJwkJson: input.jwtPrivateJwk, ttlSeconds: TOKEN_TTL_SECONDS })
+    ? await prepareServiceAccess({ subject: connection.accountSubject, siteId: connection.siteId, service: registered.service, privateJwkJson: input.jwtPrivateJwk, ttlSeconds: TOKEN_TTL_SECONDS, pass: input.pass })
     : null;
   if (prepared && !prepared.ok) return json(503, { error: prepared.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
   // The plugin's own store key goes back once, in this answer, and is never shown to anyone.
@@ -217,6 +218,7 @@ const PLUGIN_NAMES: Record<string, string> = { commerce: 'Dinkus Commerce', paym
  */
 export async function finishStoreSetup(input: {
   db: D1Database; body: unknown; jwtPrivateJwk?: string; proofFetch?: ProofFetchFn; noticeEmail?: MerchantEmailBinding; baseUrl: string;
+  pass?: PassServiceConfig;
 }): Promise<Response> {
   if (!input.proofFetch) return json(503, { error: 'integration_unavailable' });
   if (!input.body || typeof input.body !== 'object' || Array.isArray(input.body)) return json(400, { error: 'invalid_request' });
@@ -255,7 +257,7 @@ export async function finishStoreSetup(input: {
     const after = await loadStoreConnection(input.db, connection.connectionId);
     return json(409, { error: after?.status === 'pending' ? 'owner_approval_required' : approved.reason });
   }
-  const answer = await exchangeStoreConnectionToken({ db: input.db, body, jwtPrivateJwk: input.jwtPrivateJwk, proofFetch: input.proofFetch });
+  const answer = await exchangeStoreConnectionToken({ db: input.db, body, jwtPrivateJwk: input.jwtPrivateJwk, proofFetch: input.proofFetch, pass: input.pass });
   if (answer.ok && store.ownerEmail && input.noticeEmail) {
     const name = PLUGIN_NAMES[registered.plugin!] ?? registered.plugin!;
     const stores = `${input.baseUrl.replace(/\/$/, '')}/account/sites`;

@@ -61,9 +61,26 @@ test('availability matches the stable Registry releases described by the referen
 });
 
 test('every volume carries a complete 60-Second Cheat Sheet and all three margin callouts', () => {
+  const expectedHeadings = {
+    commerce: '3 steps to run a TEST order',
+    payments: '3 steps to run a TEST payment',
+    ship: '3 steps to practise in sandbox — not live mailing',
+    inventory: '3 steps when this volume ships (not available yet)',
+    books: '3 steps when this volume ships (not available yet)',
+  };
   for (const volume of VOLUMES) {
     assert.ok(volume.solves.length > 40, `${volume.slug}: states what it solves standalone`);
+    assert.equal(volume.stepsHeading, expectedHeadings[volume.slug], `${volume.slug}: the steps heading names the outcome its steps actually reach`);
+    assert.doesNotMatch(volume.stepsHeading, /to get live/, `${volume.slug}: no premature live-readiness promise`);
     assert.equal(volume.steps.length, 3, `${volume.slug}: exactly 3 steps`);
+    if (volume.slug === 'commerce') {
+      assert.match(volume.steps[2], /TEST order/, 'commerce: the last step proves a TEST order');
+      assert.match([...volume.humanGated, ...volume.callouts.map(callout => callout.body)].join(' '), /TEST to live/, 'commerce: live activation stays a gated step after the TEST order');
+    }
+    if (volume.slug === 'payments') {
+      assert.match(volume.steps[2], /TEST payment/, 'payments: the last step proves a TEST payment');
+      assert.match([...volume.humanGated, ...volume.callouts.map(callout => callout.body)].join(' '), /TEST to live|enabling live payments/, 'payments: live activation stays a gated step after the TEST payment');
+    }
     assert.ok(volume.unlocks.length >= 1 && volume.unlocks.every(item => item.startsWith('With ')), `${volume.slug}: unlocks name a peer volume`);
     assert.ok(volume.humanGated.length >= 2, `${volume.slug}: states what stays human-gated`);
     assert.deepEqual(volume.callouts.map(callout => callout.kind), ['shortcut', 'under-the-hood', 'human-gate'], `${volume.slug}: one callout of each kind, in order`);
@@ -99,8 +116,10 @@ test('the pages and components render the required blocks from the shared data',
   assert.ok(overview.includes('<CheatSheet volume={volume}'), 'overview: the cheat sheet renders');
   assert.ok(overview.includes('prerender = false') && overview.includes('getVolume('), 'overview: server-rendered route per volume');
   assert.ok(cheatSheet.includes('60-Second Dinkus Cheat Sheet'), 'cheat sheet: the inside-cover title');
-  assert.ok(cheatSheet.includes("'3 steps to get live'") && cheatSheet.includes("'3 steps when this volume ships (not available yet)'"), 'cheat sheet: planned volumes never say get live');
-  assert.ok(cheatSheet.includes("'3 steps to practise in sandbox — not live mailing'") && cheatSheet.includes("volume.slug === 'ship'"), 'cheat sheet: Ship 0.3.1 never says get live');
+  assert.ok(cheatSheet.includes('volume.stepsHeading'), 'cheat sheet: the steps heading comes from the shared volume data');
+  assert.ok(read('src/volumes.ts').includes("'3 steps to run a TEST order'") && read('src/volumes.ts').includes("'3 steps to run a TEST payment'"), 'volumes: Commerce and Payments name the TEST outcome their steps prove');
+  assert.ok(read('src/volumes.ts').includes("'3 steps to practise in sandbox — not live mailing'") && read('src/volumes.ts').includes("'3 steps when this volume ships (not available yet)'"), 'volumes: Ship 0.3.1 and planned volumes never say get live');
+  assert.ok(!cheatSheet.includes("'3 steps to get live'") && !cheatSheet.includes('volume.slug === \'ship\''), 'cheat sheet: no available volume promises live readiness');
   for (const label of ['What it solves on its own', 'What unlocks with a second volume', 'What stays human-gated']) {
     assert.ok(cheatSheet.includes(label), `cheat sheet: ${label}`);
   }

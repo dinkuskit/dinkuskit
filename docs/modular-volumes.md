@@ -76,9 +76,13 @@ section of `docs/updates/start-here.md`; keep its meaning in step.
 
 1. Status line (available/planned, verbatim from the data).
 2. What it solves on its own.
-3. Exactly 3 steps ("to get live" only when an available volume can actually
-   go live; Ship 0.3.1 instead reads "to practise in sandbox — not live
-   mailing", because live postage is unavailable there).
+3. Exactly 3 steps under the volume's `stepsHeading` from the data: a
+   "to get live" heading only when the steps actually reach live readiness;
+   TEST-only setups name the TEST outcome and keep the move to live as a
+   stated human-gated step after them (Commerce: "to run a TEST order";
+   Payments: "to run a TEST payment"), Ship 0.3.1 reads "to practise in
+   sandbox — not live mailing" because live postage is unavailable there, and
+   planned volumes read "when this volume ships (not available yet)".
 4. What unlocks with a second volume (name the peer; mark planned peers).
 5. What stays human-gated.
 

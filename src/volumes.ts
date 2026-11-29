@@ -62,6 +62,8 @@ export interface Volume {
   /** Verified stable Registry release, only for available volumes. */
   release?: { registryName: string; versionScope: string; referencePath: string };
   solves: string;
+  /** Cheat-sheet heading for the 3 steps. A volume promises "get live" only when its steps actually reach live readiness: TEST-only setups name the TEST outcome, and live activation stays a stated human-gated step that follows after the steps. */
+  stepsHeading: string;
   steps: readonly [string, string, string];
   unlocks: readonly string[];
   humanGated: readonly string[];
@@ -78,6 +80,7 @@ export const VOLUMES: readonly Volume[] = [
     release: { registryName: 'dinkus-commerce', versionScope: 'Commerce 0.8.0', referencePath: '/docs/reference/commerce' },
     solves:
       'Selling from your own EmDash site without renting a storefront: products and authoritative prices, cart and checkout orchestration, receipts, orders, and shopper accounts, managed on your own product pages.',
+    stepsHeading: '3 steps to run a TEST order',
     steps: [
       'Install DinkusKit Commerce from the EmDash Registry, then press Connect in Commerce settings and approve at DinkusKit.com — Commerce connects first and makes the store.',
       'Add a product on its own page, set its Regular price in the Dinkus Commerce panel, and publish the page.',
@@ -120,6 +123,7 @@ export const VOLUMES: readonly Volume[] = [
     release: { registryName: 'dinkus-payments', versionScope: 'Payments 0.5.0', referencePath: '/docs/reference/payments' },
     solves:
       'Taking card payments in your own processor account (with Commerce installed and connected first): the processor connection, connection status, and provider-lookup-confirmed payment results that Commerce can trust instead of a browser redirect — a webhook only wakes reconciliation.',
+    stepsHeading: '3 steps to run a TEST payment',
     steps: [
       'Connect Commerce first — its Connect makes the store at DinkusKit.com that Payments joins.',
       'Install DinkusKit Payments from the Registry, press Connect in Payment settings, and approve at DinkusKit.com. Nothing is pasted.',
@@ -161,6 +165,7 @@ export const VOLUMES: readonly Volume[] = [
     release: { registryName: 'dinkus-ship', versionScope: 'Ship 0.3.1', referencePath: '/docs/reference/ship' },
     solves:
       'Practising the shipping workflow for Commerce orders (with Commerce installed and connected first): sandbox USPS prices, creating and printing sandbox/practice labels, and cancelling them — from the store admin or the hosted Ship pages. This is sandbox/practice only, not live mailing: live postage is unavailable in Ship 0.3.1, sandbox label PDFs charge no real postage, and they cannot be used to mail a parcel.',
+    stepsHeading: '3 steps to practise in sandbox — not live mailing',
     steps: [
       'Connect Commerce first, then install DinkusKit Ship from the Registry and press Connect under Dinkus Ship; the owner approves at DinkusKit.com.',
       'Open Shipments, find a paid TEST order, and check its sandbox USPS price — practice pricing only, because live postage is unavailable in Ship 0.3.1.',
@@ -201,6 +206,7 @@ export const VOLUMES: readonly Volume[] = [
     statusLine: 'Planned — coming soon, after v1. There is no Registry install yet, and Commerce does not need it.',
     solves:
       'Knowing what you physically have: a stock ledger that owns physical stock for managed products, so the shop never sells what the shelf does not hold.',
+    stepsHeading: '3 steps when this volume ships (not available yet)',
     steps: [
       'Today: sell with Commerce stock status. Inventory is not a prerequisite and there is nothing to install yet.',
       'When this volume ships: install only Inventory, connect it to your store, and count what is on the shelf.',
@@ -211,7 +217,7 @@ export const VOLUMES: readonly Volume[] = [
       'With Ship: a fulfilled order and the stock it consumed stop being two separate stories.',
     ],
     humanGated: [
-      'Adjusting counted stock: a person confirms any change to what the ledger says is on hand.',
+      'Adjusting counted stock: a person confirms every change to what the ledger says is on hand.',
       'Letting an agent touch stock at all — agents start read-only and stop before a stock change.',
     ],
     callouts: [
@@ -240,6 +246,7 @@ export const VOLUMES: readonly Volume[] = [
     statusLine: 'Planned — a standalone bookkeeping volume in the series. There is no Registry install yet.',
     solves:
       'Small-business bookkeeping for a single operator: turning the orders and payments your other volumes already recorded into books you can review, instead of a year-end shoebox.',
+    stepsHeading: '3 steps when this volume ships (not available yet)',
     steps: [
       'Today: keep selling with the available volumes. There is nothing to install for Books yet.',
       'When this volume ships: install only Books and point it at the records your store already keeps.',

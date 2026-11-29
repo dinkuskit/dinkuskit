@@ -66,9 +66,13 @@ async function readSnapshot(db: D1Database, siteId: string): Promise<StoreSnapsh
  * null), below the first claimed token, so its next refresh is accepted
  * exactly as before. Claiming touches neither `validated_at` nor `feed_hash`,
  * so freshness and the baseline are unchanged.
- * When `catalog_store_seq` exists the token comes from that never-deleted
- * high-water table, so it stays strictly increasing across `removeStore`;
- * the snapshot also carries the row-lifetime generation from the same table.
+ * When `catalog_store_seq` exists, that never-deleted table is the only
+ * statement that allocates `{refresh_seq, generation}`. The accepted snapshot
+ * is read, not inserted: a first claim must not leave `validated_at` null,
+ * or a concurrent `expireStale` would delete it and advance the generation
+ * under the in-flight read. The token returned is the one this statement
+ * allocated (`seq.refresh_seq`), never a counter read back off the shared
+ * snapshot row.
  */
 async function claimRefreshStart(db: D1Database, store: ListedStore): Promise<(StoreSnapshot & { refresh_seq: number; row_generation: number }) | null> {
   if (await hasSeqTable(db)) {
@@ -76,17 +80,15 @@ async function claimRefreshStart(db: D1Database, store: ListedStore): Promise<(S
       ON CONFLICT(site_id) DO UPDATE SET refresh_seq = COALESCE(catalog_store_seq.refresh_seq, 0) + 1
       RETURNING refresh_seq, accepted_seq, generation`)
       .bind(store.siteId).first<SeqRow>();
-    if (seq) {
-      const row = await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, refresh_seq, accepted_seq)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(site_id) DO UPDATE SET refresh_seq = MAX(COALESCE(catalog_store.refresh_seq, 0), excluded.refresh_seq),
-          accepted_seq = MAX(COALESCE(catalog_store.accepted_seq, 0), COALESCE(excluded.accepted_seq, 0))
-        RETURNING feed_hash, validated_at, COALESCE(accepted_seq, 0) AS accepted_seq, refresh_seq`)
-        .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, seq.refresh_seq, seq.accepted_seq)
-        .first<StoreSnapshot & { refresh_seq: number }>();
-      if (!row) return null;
-      return { ...row, row_generation: seq.generation };
-    }
+    if (!seq) return null;
+    const row = await readSnapshot(db, store.siteId);
+    return {
+      feed_hash: row?.feed_hash ?? null,
+      validated_at: row?.validated_at ?? null,
+      accepted_seq: row?.accepted_seq ?? 0,
+      refresh_seq: seq.refresh_seq,
+      row_generation: seq.generation,
+    };
   }
   const row = await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, refresh_seq)
     VALUES (?, ?, ?, 1)
@@ -145,19 +147,23 @@ export async function storeFeed(
     ? [store.siteId, feedHash, now, startSeq as number, store.siteId, startGeneration]
     : startSeq !== null ? [store.siteId, feedHash, now, startSeq] : [store.siteId, feedHash, now];
   // Build the store-row statement, with the start-order gate when guarded.
-  // On conflict the claimed-token counter (refresh_seq) is left alone: a
-  // later-started refresh may already have claimed past this token.
-  // The gate also demands the same row lifetime, so a held response from
-  // before removeStore never commits over a recreated row.
+  // The generation predicate has to be on the INSERT itself. ON CONFLICT's
+  // WHERE applies only to the update, so a `removeStore` that lands after
+  // `readSeq` and before this batch (the row is gone, generation advanced)
+  // would otherwise recreate a populated `feed_hash` with no offers.
+  // `refresh_seq` on the snapshot moves only forward to this token. Claims
+  // allocate the high-water on `catalog_store_seq`, not on this row.
   const upsert = useGen && startGeneration !== null
     ? db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error, refresh_seq, accepted_seq)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?
+      WHERE EXISTS (SELECT 1 FROM catalog_store_seq WHERE site_id = ? AND generation = ? AND COALESCE(accepted_seq, 0) < ?)
       ON CONFLICT(site_id) DO UPDATE SET site_origin = excluded.site_origin, store_name = excluded.store_name,
         policies = excluded.policies, feed_hash = excluded.feed_hash, read_at = excluded.read_at,
         validated_at = excluded.validated_at, changed_at = excluded.changed_at, last_error = NULL,
+        refresh_seq = MAX(COALESCE(catalog_store.refresh_seq, 0), excluded.refresh_seq),
         accepted_seq = excluded.accepted_seq
       WHERE COALESCE(catalog_store.accepted_seq, 0) < ? AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), ?) = ?`)
-        .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now, startSeq, startSeq, startSeq, store.siteId, startGeneration, startGeneration)
+        .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now, startSeq, startSeq, store.siteId, startGeneration, startSeq, startSeq, store.siteId, startGeneration, startGeneration)
     : startSeq !== null
       ? db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error, refresh_seq, accepted_seq)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
@@ -268,7 +274,10 @@ export type RefreshResult = { siteId: string; outcome: 'updated' | 'unchanged' |
 /**
  * Stores whose feed has not been read and found valid within FRESH_SECONDS leave the
  * catalog. Run before every answer, so nothing older is ever shown; the store returns
- * with its next good read.
+ * with its next good read. A refresh that has only claimed a token has no
+ * `catalog_store` row yet, so this cannot invalidate that in-flight first read.
+ * A row that was never validated (`validated_at` null) is not an accepted snapshot
+ * and still expires; a row whose `validated_at` is inside the window does not.
  */
 export async function expireStale(db: D1Database, now: number, meaning?: Meaning): Promise<string[]> {
   const stale = await db.prepare('SELECT site_id FROM catalog_store WHERE validated_at IS NULL OR validated_at < ?')
@@ -284,8 +293,8 @@ export async function expireStale(db: D1Database, now: number, meaning?: Meaning
 /**
  * Reads one store's feed. A store that cannot be read keeps its last good products, for
  * at most FRESH_SECONDS since its last good read, and records why.
- * Before the fetch, the refresh claims its start token and reads the row in
- * one step. Every write is gated on that token rather than on the
+ * Before the fetch, the refresh claims its start token from the ordering table
+ * and reads the accepted snapshot when one is stored. Every write is gated on that token rather than on the
  * second-floored `now`, so an older in-flight response never overwrites a
  * newer accepted snapshot or moves `validated_at` backward, while a
  * later-started response still lands after an earlier-started one finished,
@@ -312,14 +321,19 @@ export async function refreshStore(db: D1Database, store: ListedStore, fetcher: 
       }
     }
     if (startSeq !== null) {
-      await db.prepare(useGen && startGeneration !== null
-        ? `INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
-        WHERE COALESCE(catalog_store.accepted_seq, 0) < ? AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), ?) = ?`
-        : `INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
-        WHERE COALESCE(catalog_store.accepted_seq, 0) < ?`)
-        .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, startSeq, ...(useGen && startGeneration !== null ? [store.siteId, startGeneration, startGeneration] : [])).run();
+      if (useGen && startGeneration !== null) {
+        // Update only. An INSERT here would create a validated_at NULL row for
+        // a store that has no accepted snapshot, and expireStale would treat
+        // that placeholder as already stale.
+        await db.prepare(`UPDATE catalog_store SET read_at = ?, last_error = ?
+          WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ? AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), ?) = ?`)
+          .bind(now, error, store.siteId, startSeq, store.siteId, startGeneration, startGeneration).run();
+      } else {
+        await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
+          WHERE COALESCE(catalog_store.accepted_seq, 0) < ?`)
+          .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, startSeq).run();
+      }
     } else {
       await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
@@ -359,10 +373,10 @@ export async function refreshStore(db: D1Database, store: ListedStore, fetcher: 
     }
     if (startSeq !== null) {
       const storeUpdate = useGen && startGeneration !== null
-        ? db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL, accepted_seq = ? WHERE site_id = ? AND feed_hash = ? AND validated_at <= ? AND COALESCE(accepted_seq, 0) < ? AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), ?) = ?')
-          .bind(now, now, startSeq, store.siteId, feedHash, now, startSeq, store.siteId, startGeneration, startGeneration)
-        : db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL, accepted_seq = ? WHERE site_id = ? AND feed_hash = ? AND validated_at <= ? AND COALESCE(accepted_seq, 0) < ?')
-          .bind(now, now, startSeq, store.siteId, feedHash, now, startSeq);
+        ? db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL, accepted_seq = ?, refresh_seq = MAX(COALESCE(refresh_seq, 0), ?) WHERE site_id = ? AND feed_hash = ? AND validated_at <= ? AND COALESCE(accepted_seq, 0) < ? AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), ?) = ?')
+          .bind(now, now, startSeq, startSeq, store.siteId, feedHash, now, startSeq, store.siteId, startGeneration, startGeneration)
+        : db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL, accepted_seq = ?, refresh_seq = MAX(COALESCE(refresh_seq, 0), ?) WHERE site_id = ? AND feed_hash = ? AND validated_at <= ? AND COALESCE(accepted_seq, 0) < ?')
+          .bind(now, now, startSeq, startSeq, store.siteId, feedHash, now, startSeq);
       if (seqPresent) {
         await db.batch([storeUpdate, useGen && startGeneration !== null
           ? db.prepare('UPDATE catalog_store_seq SET accepted_seq = ? WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ? AND generation = ?')

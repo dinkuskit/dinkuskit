@@ -645,6 +645,49 @@ test('a delayed refresh cannot relist a catalog the merchant turned off, and a l
   assert.equal((await snapshot()).validated_at, 1400);
 });
 
+test('a newer empty refresh still clears offers after an older unchanged refresh finishes first', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.equal((await snapshot()).validated_at, 1000);
+  assert.equal(await count(), 3);
+
+  // Both refreshes read the 1000 baseline before either feed replies.
+  let releaseA, releaseB;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const gatedPopulated = async () => { await gateA; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateB; return new Response(JSON.stringify(empty), { status: 200 }); };
+
+  const older = refreshStore(db, stores[0], gatedPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = refreshStore(db, stores[0], gatedEmpty, 1101);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  releaseA();
+  const olderResult = await older;
+  assert.equal(olderResult.outcome, 'unchanged', 'older populated refresh sees no feed change');
+  assert.equal((await snapshot()).validated_at, 1100, 'older unchanged refresh advances validated_at first');
+  assert.equal(await count(), 3);
+
+  releaseB();
+  const newerResult = await newer;
+  assert.equal(newerResult.outcome, 'updated', 'newer empty refresh is not blocked by the older completion');
+  assert.equal(newerResult.products, 0);
+  assert.equal(await count(), 0, 'newer empty feed deletes the offers');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1101);
+  clock = 1101;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search shows nothing after the newer empty refresh');
+});
+
 test('a same-timestamp stall still cannot resurrect a turned-off store', async () => {
   const db = await catalogDb();
   const populated = alphaFeed();

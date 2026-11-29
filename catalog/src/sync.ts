@@ -36,9 +36,12 @@ async function readSnapshot(db: D1Database, siteId: string): Promise<StoreSnapsh
 /**
  * Writes one store's feed over what the catalog held for that store.
  * When `baseline` is given (the row as the in-flight read saw it before the
- * fetch replied), the whole snapshot wins only if nothing newer was accepted
- * meanwhile: the store row moves solely when the row still equals `baseline`,
- * and every offer/text/variant write rides on that row holding the new
+ * fetch replied), the whole snapshot wins only if no refresh that started
+ * at or after this one was accepted meanwhile. `validated_at` records the
+ * start (`now`) of the refresh last accepted, so the store row moves when
+ * the row still equals `baseline` or holds an earlier-started refresh
+ * (`validated_at < now`); an equal start loses to the row that moved first.
+ * Every offer/text/variant write rides on that row holding the new
  * `feedHash`/`now` inside the same batch. A stale completion therefore
  * touches nothing and returns -1 so the caller can leave the newer snapshot
  * (and `validated_at`) untouched.
@@ -58,8 +61,8 @@ export async function storeFeed(
       ON CONFLICT(site_id) DO UPDATE SET site_origin = excluded.site_origin, store_name = excluded.store_name,
         policies = excluded.policies, feed_hash = excluded.feed_hash, read_at = excluded.read_at,
         validated_at = excluded.validated_at, changed_at = excluded.changed_at, last_error = NULL
-      WHERE catalog_store.feed_hash IS ? AND catalog_store.validated_at IS ?`)
-        .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now, baselineHash, baselineValidated)
+      WHERE (catalog_store.feed_hash IS ? AND catalog_store.validated_at IS ?) OR catalog_store.validated_at < ?`)
+        .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now, baselineHash, baselineValidated, now)
     : db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
       ON CONFLICT(site_id) DO UPDATE SET site_origin = excluded.site_origin, store_name = excluded.store_name,
@@ -155,9 +158,11 @@ export async function expireStale(db: D1Database, now: number, meaning?: Meaning
 /**
  * Reads one store's feed. A store that cannot be read keeps its last good products, for
  * at most FRESH_SECONDS since its last good read, and records why.
- * The row is read before the fetch and every write carries that row as a
- * compare-and-swap gate, so an older in-flight response never overwrites a
- * newer accepted snapshot or moves `validated_at` backward.
+ * The row is read before the fetch and every write is gated on that row and
+ * on this refresh's start (`now`, which `validated_at` records for the
+ * refresh last accepted), so an older in-flight response never overwrites a
+ * newer accepted snapshot or moves `validated_at` backward, while a
+ * later-started response still lands after an earlier-started one finished.
  */
 export async function refreshStore(db: D1Database, store: ListedStore, fetcher: typeof fetch, now: number, timeoutMs = FEED_TIMEOUT_MS): Promise<RefreshResult> {
   const baseline = await readSnapshot(db, store.siteId);
@@ -166,8 +171,8 @@ export async function refreshStore(db: D1Database, store: ListedStore, fetcher: 
   const fail = async (error: string): Promise<RefreshResult> => {
     await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
-      WHERE catalog_store.feed_hash IS ? AND catalog_store.validated_at IS ?`)
-      .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, baselineHash, baselineValidated).run();
+      WHERE (catalog_store.feed_hash IS ? AND catalog_store.validated_at IS ?) OR catalog_store.validated_at < ?`)
+      .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, baselineHash, baselineValidated, now).run();
     return { siteId: store.siteId, outcome: 'failed', error };
   };
   let text: string;
@@ -187,8 +192,10 @@ export async function refreshStore(db: D1Database, store: ListedStore, fetcher: 
   const known = await db.prepare('SELECT feed_hash FROM catalog_store WHERE site_id = ? AND site_origin = ?')
     .bind(store.siteId, store.siteOrigin).first<{ feed_hash: string | null }>();
   if (known?.feed_hash === feedHash) {
-    await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL WHERE site_id = ? AND feed_hash IS ? AND validated_at IS ?')
-      .bind(now, now, store.siteId, baselineHash, baselineValidated).run();
+    // Advance only while the row still holds this feed and no later-started
+    // refresh has been accepted; an earlier-started completion may move first.
+    await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL WHERE site_id = ? AND feed_hash = ? AND validated_at <= ?')
+      .bind(now, now, store.siteId, feedHash, now).run();
     return { siteId: store.siteId, outcome: 'unchanged' };
   }
   let body: unknown;

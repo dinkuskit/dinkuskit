@@ -28,12 +28,10 @@ import {
 } from '../src/sandbox/stored-content.ts';
 
 const engineSource = readFileSync(new URL('../src/sandbox/dinkus-run.ts', import.meta.url), 'utf8');
-const sandboxPageSource = readFileSync(new URL('../src/pages/sandbox.astro', import.meta.url), 'utf8');
+// Read only to execute the component's own inline script against a fake DOM
+// below. CMS wiring and rendered markup are proven against a real database
+// and the shipped routes in scripts/test-sandbox-upgrade.mjs.
 const simulatorSource = readFileSync(new URL('../src/components/SandboxSimulator.astro', import.meta.url), 'utf8');
-const yourStoresSource = readFileSync(new URL('../src/components/account/YourStores.astro', import.meta.url), 'utf8');
-const startAccountSource = readFileSync(new URL('../src/components/StartAccount.astro', import.meta.url), 'utf8');
-const contentPageSource = readFileSync(new URL('../src/components/ContentPage.astro', import.meta.url), 'utf8');
-const storedContentSource = readFileSync(new URL('../src/sandbox/stored-content.ts', import.meta.url), 'utf8');
 const seed = JSON.parse(readFileSync(new URL('../seed/seed.json', import.meta.url), 'utf8'));
 
 // The Account buttons block as origin/main stored it, before sandbox_label existed.
@@ -417,95 +415,9 @@ test('reset preserves the accessible label and exposes a working restart control
   assert.equal(dom.locationState.reloads, 1, 'restart reloads the active scenario with fresh controls');
 });
 
-test('status message source keeps SSR and client copy in lockstep', () => {
-  assert.match(simulatorSource, /data-sandbox-status-suffix/, 'status suffix lives in its own element');
-  assert.match(simulatorSource, /STATUS_MESSAGES = \{/, 'one client-side message table owns every state');
-  assert.match(simulatorSource, /WAITING_FOR_HUMAN: \{ label: 'WAITING_FOR_HUMAN', suffix: '\. Nothing has committed yet\.' \}/);
-  assert.match(simulatorSource, /approved: \{ label: 'approved', suffix: '\. The sandboxed twin committed\.' \}/);
-  assert.match(simulatorSource, /rejected: \{ label: 'rejected', suffix: '\. The sandboxed twin was not committed\.' \}/);
-  assert.match(simulatorSource, /empty: \{ label: 'empty', suffix: '\. Nothing has committed yet\.' \}/);
-  assert.match(simulatorSource, /statusSuffix\) statusSuffix\.textContent = message\.suffix;/, 'every transition writes the suffix too');
-  // The SSR branch renders the same three suffixes the table uses.
-  assert.match(simulatorSource, /data-sandbox-status-suffix>\{!isApproved && !isRejected \? '\. Nothing has committed yet\.' : isApproved \? '\. The sandboxed twin committed\.' : '\. The sandboxed twin was not committed\.'\}/);
-});
-
-test('reset source keeps the labelled heading and ships a real restart button', () => {
-  assert.doesNotMatch(simulatorSource, /querySelectorAll\('h2, h3, ol, ul'\)/, 'reset no longer removes the section heading');
-  assert.match(simulatorSource, /content\?\.setAttribute\('hidden', ''\)/, 'reset hides contents instead of deleting the heading');
-  assert.match(simulatorSource, /data-sandbox-restart-wrap hidden/, 'restart control starts hidden');
-  assert.match(simulatorSource, /<button type="button" data-sandbox-restart>Simulate a Dinkus Run<\/button>/);
-  assert.match(simulatorSource, /restartWrap\?\.removeAttribute\('hidden'\)/, 'reset reveals the restart control');
-  assert.match(simulatorSource, /location\.reload\(\);/, 'restart re-renders the active scenario');
-});
-
-test('sandbox surface exposes the plan, trace, gate, and reset without live wiring', () => {
-  assert.match(sandboxPageSource, /export const prerender = false;/, 'sandbox route must opt out of prerender');
-  assert.match(simulatorSource, /Plan Surface/);
-  assert.match(simulatorSource, /Trace Panel/);
-  assert.match(simulatorSource, /WAITING_FOR_HUMAN/);
-  assert.match(simulatorSource, /data-sandbox-approve/);
-  assert.match(simulatorSource, /data-sandbox-reject/);
-  assert.match(simulatorSource, /data-sandbox-reset/);
-  assert.doesNotMatch(simulatorSource, /fetch\(/, 'gate demo must not call the network');
-  assert.match(yourStoresSource, /href="\/sandbox"/, 'empty store state links to the sandbox');
-  assert.match(storedContentSource, /href: '\/sandbox'/, 'start account block links to the sandbox only when its CMS label is present');
-  assert.match(startAccountSource, /href=\{link\.href\}/, 'start account renders the links the stored block produced');
-});
-
-test('/sandbox surrounding content loads through the CMS native-block path, simulator stays in code', () => {
-  // The route is a thin CMS page like /start: it only runs the simulation and
-  // hands it to ContentPage, which loads pages entry "sandbox" from EmDash.
-  assert.match(sandboxPageSource, /from '\.\.\/components\/ContentPage\.astro'/, 'sandbox route renders through ContentPage');
-  assert.match(sandboxPageSource, /<ContentPage slug="sandbox" sandbox=\{\{ scenario, simulation \}\} \/>/);
-  assert.doesNotMatch(sandboxPageSource, /<Site|<h1|class="lead"|Back to getting started|First use/, 'route hardcodes no title, introduction or navigation');
-  assert.match(contentPageSource, /getEmDashEntry\('pages', Astro\.props\.slug\)/, 'ContentPage loads the CMS page entry');
-  assert.match(contentPageSource, /readStoredPage\(entry\)/, 'ContentPage reads the stored page before it draws');
-  assert.match(storedContentSource, /block\._type === 'sandbox_simulator'/, 'stored pages segment the sandbox native block');
-  assert.match(contentPageSource, /<SandboxSimulator value=\{segment\.block\} scenario=\{Astro\.props\.sandbox\.scenario\} simulation=\{Astro\.props\.sandbox\.simulation\} \/>/, 'the block value and the code-run simulation meet in SandboxSimulator');
-  assert.match(storedContentSource, /storefront_label/, 'scenario picker labels come from the block');
-  assert.match(storedContentSource, /books_blurb/, 'scenario blurbs come from the block');
-  assert.match(simulatorSource, /aria-label=\{intro\.navLabel\}/, 'scenario navigation label comes from the block');
-  assert.match(storedContentSource, /back_href/, 'back link comes from the block');
-  assert.match(simulatorSource, /simulatorIntro\(value, scenario\)/, 'the simulator draws the stored block through the upgrade reader');
-
-  // Seed carries the same page a fresh database (or pages:import) installs.
-  const blockType = seed.blockTypes.find((type) => type.slug === 'sandbox_simulator');
-  assert.ok(blockType, 'seed defines the sandbox_simulator block type');
-  const fieldSlugs = blockType.versions[0].fields.map((field) => field.slug);
-  for (const slug of ['nav_label', 'storefront_label', 'storefront_blurb', 'books_label', 'books_blurb', 'inventory_label', 'inventory_blurb', 'back_label', 'back_href']) {
-    assert.ok(fieldSlugs.includes(slug), `sandbox_simulator has field ${slug}`);
-  }
-  const layoutField = seed.collections.find((c) => c.slug === 'pages').fields.find((f) => f.slug === 'layout');
-  assert.ok(layoutField.validation.allowedTypes.includes('sandbox_simulator'), 'pages layout allows the sandbox block');
-
-  const sandboxPage = seed.content.pages.find((page) => page.slug === 'sandbox');
-  assert.ok(sandboxPage, 'seed has the sandbox page');
-  assert.equal(sandboxPage.status, 'published');
-  assert.equal(sandboxPage.data.title, 'Simulate a Dinkus Run');
-  assert.match(sandboxPage.data.description, /disposable test data/, 'CMS description is the page introduction');
-  const block = sandboxPage.data.layout.find((entry) => entry._type === 'sandbox_simulator');
-  assert.ok(block, 'sandbox page layout contains the simulator block');
-  assert.equal(block.nav_label, 'Simulation scenarios');
-  assert.equal(block.back_href, '/start');
-  // Seeded scenario copy matches the engine scenarios the picker links to.
-  assert.equal(block.storefront_label, SCENARIOS[0].title);
-  assert.equal(block.storefront_blurb, SCENARIOS[0].blurb);
-  assert.equal(block.books_label, SCENARIOS[1].title);
-  assert.equal(block.books_blurb, SCENARIOS[1].blurb);
-  assert.equal(block.inventory_label, SCENARIOS[2].title);
-  assert.equal(block.inventory_blurb, SCENARIOS[2].blurb);
-});
-
 test('Start page account actions keep their original CMS-managed intent, sandbox link included', () => {
   // The original account actions render first from the block, exactly as
   // before; the sandbox link is an extra CMS-managed label, never hardcoded.
-  assert.doesNotMatch(startAccountSource, /<a href="\/sandbox">Simulate a Dinkus Run<\/a>/, 'sandbox link label is not hardcoded outside CMS ownership');
-  assert.match(startAccountSource, /startAccountView\(Astro\.props\.value, Astro\.props\.signedInAs\)/, 'start account renders the stored block');
-  assert.match(storedContentSource, /cmsText\(block\.sandbox_label\)/, 'sandbox link renders only when the block supplies a non-blank label');
-  assert.match(storedContentSource, /href: '\/account\/sites'/, 'signed-in stores action stays first');
-  assert.match(storedContentSource, /href: '\/account'/, 'signed-in account action stays second');
-  assert.match(storedContentSource, /href: '\/account\/signup'/, 'signed-out create action stays first');
-  assert.match(storedContentSource, /href: '\/account\/sign-in'/, 'signed-out sign-in action stays second');
   const seededView = startAccountView(
     seed.content.pages.find((page) => page.slug === 'start').data.layout.find((entry) => entry._type === 'start_account'),
     null,
@@ -622,12 +534,6 @@ test('pre-change CMS data still loads: old start_account, missing sandbox page, 
   assert.equal(CONTENT_UNAVAILABLE_DESCRIPTION, 'The DinkusKit website is being prepared.');
   assert.equal(CONTENT_UNAVAILABLE_HEADING, 'Content is not available yet.');
   assert.equal(CONTENT_UNAVAILABLE_MESSAGE, 'Please try again later.');
-  assert.match(contentPageSource, /if \(!loaded\.available\) Astro\.response\.status = loaded\.status/);
-  assert.match(contentPageSource, /\{CONTENT_UNAVAILABLE_HEADING\}/);
-  assert.match(contentPageSource, /\{CONTENT_UNAVAILABLE_MESSAGE\}/);
-  assert.match(sandboxPageSource, /export const prerender = false;/);
-  assert.doesNotMatch(sandboxPageSource, /throw /);
-  assert.match(sandboxPageSource, /<ContentPage slug="sandbox" sandbox=\{\{ scenario, simulation \}\} \/>/);
 
   // A simulator block saved with optional and required fields missing uses the
   // engine copy. Values that are not text do not throw on trim.

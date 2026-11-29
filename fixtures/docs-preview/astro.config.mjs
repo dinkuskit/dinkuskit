@@ -41,6 +41,10 @@ export default defineConfig({
             ['/llms-full.txt', 'src/pages/llms-full.txt.ts'],
             // The CMS-drawn part of /start, without its Worker-only sign-in check.
             ['/start', 'fixtures/docs-preview/src/start.astro'],
+            // The shipped CMS pages themselves, for the sandbox upgrade proof.
+            ['/', 'src/pages/index.astro'],
+            ['/getting-started', 'src/pages/getting-started.astro'],
+            ['/sandbox', 'src/pages/sandbox.astro'],
           ]) injectRoute({ pattern, entrypoint: fileURLToPath(new URL(path, root)) });
         },
       },

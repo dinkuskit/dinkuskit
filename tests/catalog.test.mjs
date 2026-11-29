@@ -33,7 +33,7 @@ function d1(sqlite) {
 
 async function catalogDb() {
   const sqlite = new Database(':memory:');
-  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
+  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql', '0004_refresh_order.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
   return d1(sqlite);
 }
 
@@ -711,4 +711,137 @@ test('a same-timestamp stall still cannot resurrect a turned-off store', async (
   assert.equal(await count(), 0, 'the turned-off store stays off on a clock tie');
   const snap = await db.prepare('SELECT validated_at FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
   assert.equal(snap.validated_at, 1000);
+});
+
+test('same-second refreshes keep start order when the older unchanged read finishes first', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.equal((await snapshot()).validated_at, 1000);
+  assert.equal(await count(), 3);
+
+  // Both refreshes start at now=1100 on the 1000 baseline; only start order
+  // tells them apart. The populated read starts first, the empty read second.
+  let releaseA, releaseB;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const gatedPopulated = async () => { await gateA; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateB; return new Response(JSON.stringify(empty), { status: 200 }); };
+
+  const older = refreshStore(db, stores[0], gatedPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = refreshStore(db, stores[0], gatedEmpty, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const claimed = await snapshot();
+  assert.equal(claimed.refresh_seq, claimed.accepted_seq + 2, 'each same-second start claimed its own increasing token');
+
+  releaseA();
+  const olderResult = await older;
+  assert.equal(olderResult.outcome, 'unchanged', 'older same-second populated refresh sees no feed change');
+  const afterOlder = await snapshot();
+  assert.equal(afterOlder.validated_at, 1100, 'older unchanged refresh advances validated_at first');
+  assert.equal(afterOlder.accepted_seq, claimed.refresh_seq - 1, 'the first-started token is the one accepted first');
+  assert.equal(await count(), 3);
+
+  releaseB();
+  const newerResult = await newer;
+  assert.equal(newerResult.outcome, 'updated', 'later-started empty refresh in the same second is not blocked');
+  assert.equal(newerResult.products, 0);
+  assert.equal(await count(), 0, 'the same-second empty feed deletes every offer');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1100, 'validated_at tied, so the token alone ordered the two refreshes');
+  assert.equal(emptySnap.accepted_seq, afterOlder.accepted_seq + 1, 'the later-started token wins last');
+  clock = 1100;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search shows nothing after the same-second empty refresh');
+  assert.equal((await call(db, 'get_product', { id: `${ALPHA}/products/hat` })).ucp.status, 'error', 'get_product does not reuse the products the older read kept fresh');
+});
+
+test('same-second refreshes keep start order when the newer empty read finishes first', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.equal(await count(), 3);
+
+  // Same start order as above, reverse completion order: the later-started
+  // empty read finishes first, then the older populated read lands.
+  let releaseA, releaseB;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const gatedPopulated = async () => { await gateA; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateB; return new Response(JSON.stringify(empty), { status: 200 }); };
+
+  const older = refreshStore(db, stores[0], gatedPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = refreshStore(db, stores[0], gatedEmpty, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  releaseB();
+  const newerResult = await newer;
+  assert.equal(newerResult.outcome, 'updated');
+  assert.equal(newerResult.products, 0);
+  assert.equal(await count(), 0, 'the empty feed clears the offers first');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1100);
+
+  releaseA();
+  const olderResult = await older;
+  assert.equal(olderResult.outcome, 'unchanged', 'older same-second populated response is ignored as stale');
+  assert.equal(await count(), 0, 'the older same-second response does not resurrect products');
+  const afterSnap = await snapshot();
+  assert.equal(afterSnap.validated_at, 1100, 'validated_at tied at the same second throughout');
+  assert.equal(afterSnap.feed_hash, emptySnap.feed_hash, 'the empty hash stays');
+  assert.equal(afterSnap.accepted_seq, emptySnap.accepted_seq, 'the later-started token stays accepted');
+  clock = 1100;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search still shows nothing');
+});
+
+test('a store row stored before the refresh-order columns upgrades in place', async () => {
+  // Fill the database exactly as the pre-0004 schema held it: no order
+  // columns exist yet, and the stored row was written without them.
+  const sqlite = new Database(':memory:');
+  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
+  sqlite.prepare('INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)')
+    .run('site-alpha', ALPHA, 'Alpha Outfitters', '[]', 'pre-change-hash', 1000, 1000, 1000);
+  sqlite.prepare(`INSERT INTO catalog_offer (offer_id, upid, upid_basis, site_id, store_product_id, title, url, variants, price_min, price_max, currency, sellable, updated_at)
+    VALUES ('pre-change-offer', 'pre-change-upid', 'store', 'site-alpha', 'hat', 'Old Hat', ?, '[]', 100, 100, 'USD', 1, 1000)`).run(`${ALPHA}/products/hat`);
+  sqlite.exec(await readFile(new URL('../catalog/migrations/0004_refresh_order.sql', import.meta.url), 'utf8'));
+  const db = d1(sqlite);
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const migrated = await snapshot();
+  assert.deepEqual([migrated.refresh_seq, migrated.accepted_seq], [0, 0], 'the pre-change row reads back with the default token values');
+  assert.equal(await count(), 1, 'the pre-change offer is still stored');
+
+  const populated = alphaFeed();
+  const first = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1100);
+  assert.equal(first.outcome, 'updated', 'the first post-upgrade refresh is accepted over the pre-change row');
+  assert.equal(first.products, 3);
+  assert.equal(await count(), 3, 'the pre-change offer is replaced by the fresh feed');
+  const afterFirst = await snapshot();
+  assert.equal(afterFirst.validated_at, 1100);
+  assert.equal(afterFirst.accepted_seq, 1, 'the first claimed token sits above the pre-change default');
+
+  const unchanged = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1200);
+  assert.equal(unchanged.outcome, 'unchanged');
+  assert.equal((await snapshot()).validated_at, 1200);
+  const cleared = await refreshStore(db, stores[0], fetcher({ [ALPHA]: feedFor(ALPHA, 'Alpha Outfitters', []) }), 1300);
+  assert.deepEqual([cleared.outcome, cleared.products], ['updated', 0]);
+  assert.equal(await count(), 0, 'a later empty feed still clears an upgraded store');
 });

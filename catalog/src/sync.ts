@@ -16,7 +16,13 @@ export const LIVE_SECONDS = 30;
 const LIVE_STORES = 8, LIVE_TIMEOUT_MS = 3000;
 
 export type ListedStore = { siteId: string; siteOrigin: string };
-export type StoreSnapshot = { feed_hash: string | null; validated_at: number | null };
+export type StoreSnapshot = {
+  feed_hash: string | null; validated_at: number | null;
+  /** Start token of the refresh last accepted; 0 or null on rows stored before migration 0004. */
+  accepted_seq?: number | null;
+  /** On a snapshot taken when a refresh begins, that refresh's own strictly increasing start token. */
+  refresh_seq?: number | null;
+};
 export type StoredVariant = {
   id: string; storeItemId: string; title: string; options: { name: string; label: string }[]; priceMinor: number; sellable: boolean;
 };
@@ -28,22 +34,46 @@ async function sha256(text: string): Promise<string> {
 
 /** The store row as the in-flight read saw it, before the fetch replied. */
 async function readSnapshot(db: D1Database, siteId: string): Promise<StoreSnapshot | null> {
-  const row = await db.prepare('SELECT feed_hash, validated_at FROM catalog_store WHERE site_id = ?')
+  const row = await db.prepare('SELECT feed_hash, validated_at, COALESCE(accepted_seq, 0) AS accepted_seq, COALESCE(refresh_seq, 0) AS refresh_seq FROM catalog_store WHERE site_id = ?')
     .bind(siteId).first<StoreSnapshot>();
+  return row ?? null;
+}
+
+/**
+ * Claims this refresh's start token and reads the baseline row in one atomic
+ * step. `validated_at` keeps epoch seconds (the caller floors to seconds), so
+ * overlapping refreshes can share `now`; the token is handed out by the
+ * database itself, strictly increasing per store in the order refreshes
+ * begin, so same-second starts still order strictly. A row stored before
+ * migration 0004 holds 0 (or null), below the first claimed token, so its
+ * next refresh is accepted exactly as before. Claiming touches neither
+ * `validated_at` nor `feed_hash`, so freshness and the baseline are unchanged.
+ */
+async function claimRefreshStart(db: D1Database, store: ListedStore): Promise<(StoreSnapshot & { refresh_seq: number }) | null> {
+  const row = await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, refresh_seq)
+    VALUES (?, ?, ?, 1)
+    ON CONFLICT(site_id) DO UPDATE SET refresh_seq = COALESCE(catalog_store.refresh_seq, 0) + 1
+    RETURNING feed_hash, validated_at, COALESCE(accepted_seq, 0) AS accepted_seq, refresh_seq`)
+    .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname)
+    .first<StoreSnapshot & { refresh_seq: number }>();
   return row ?? null;
 }
 
 /**
  * Writes one store's feed over what the catalog held for that store.
  * When `baseline` is given (the row as the in-flight read saw it before the
- * fetch replied), the whole snapshot wins only if no refresh that started
- * at or after this one was accepted meanwhile. `validated_at` records the
- * start (`now`) of the refresh last accepted, so the store row moves when
- * the row still equals `baseline` or holds an earlier-started refresh
- * (`validated_at < now`); an equal start loses to the row that moved first.
- * Every offer/text/variant write rides on that row holding the new
- * `feedHash`/`now` inside the same batch. A stale completion therefore
- * touches nothing and returns -1 so the caller can leave the newer snapshot
+ * fetch replied), the whole snapshot wins only if no later-started refresh
+ * was accepted meanwhile. Start order is the token claimed when the refresh
+ * began (`baseline.refresh_seq`, recorded as `accepted_seq` on the row the
+ * winner leaves), not the wall clock: `now` is floored to seconds, so two
+ * overlapping refreshes can share it and must not be treated as the same
+ * refresh. The store row therefore moves only while the accepted token is
+ * below this refresh's token, and every offer/text/variant write rides on
+ * that row holding the new `feedHash`/`now`/token inside the same batch. A
+ * baseline without a token (a snapshot read without claiming one) falls
+ * back to the older gate: the row still equals `baseline`, or holds an
+ * earlier `validated_at` than `now`. A stale completion therefore touches
+ * nothing and returns -1 so the caller can leave the newer snapshot
  * (and `validated_at`) untouched.
  */
 export async function storeFeed(
@@ -53,9 +83,27 @@ export async function storeFeed(
   const guarded = baseline !== undefined;
   const baselineHash: string | null = baseline?.feed_hash ?? null;
   const baselineValidated: number | null = baseline?.validated_at ?? null;
-  const guardedExists = `EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ?)`;
-  // Build the store-row statement, with the baseline gate when guarded.
-  const upsert = guarded
+  // The start token this refresh claimed, when the baseline carries one.
+  // Pre-0004 rows read back as 0 here only on stored rows, never as a claim:
+  // claimRefreshStart is the sole writer of baseline tokens and starts at 1.
+  const startSeq: number | null = guarded && typeof baseline?.refresh_seq === 'number' && baseline.refresh_seq > 0 ? baseline.refresh_seq : null;
+  const guardedExists = startSeq !== null
+    ? `EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ? AND COALESCE(accepted_seq, 0) = ?)`
+    : `EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ?)`;
+  const guardValues: (string | number)[] = startSeq !== null ? [store.siteId, feedHash, now, startSeq] : [store.siteId, feedHash, now];
+  // Build the store-row statement, with the start-order gate when guarded.
+  // On conflict the claimed-token counter (refresh_seq) is left alone: a
+  // later-started refresh may already have claimed past this token.
+  const upsert = startSeq !== null
+    ? db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error, refresh_seq, accepted_seq)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+      ON CONFLICT(site_id) DO UPDATE SET site_origin = excluded.site_origin, store_name = excluded.store_name,
+        policies = excluded.policies, feed_hash = excluded.feed_hash, read_at = excluded.read_at,
+        validated_at = excluded.validated_at, changed_at = excluded.changed_at, last_error = NULL,
+        accepted_seq = excluded.accepted_seq
+      WHERE COALESCE(catalog_store.accepted_seq, 0) < ?`)
+        .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now, startSeq, startSeq, startSeq)
+    : guarded
     ? db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
       ON CONFLICT(site_id) DO UPDATE SET site_origin = excluded.site_origin, store_name = excluded.store_name,
@@ -71,14 +119,14 @@ export async function storeFeed(
         .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now);
   const deleteText = guarded
     ? db.prepare(`DELETE FROM catalog_text WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)
-        AND ${guardedExists}`).bind(store.siteId, store.siteId, feedHash, now)
+        AND ${guardedExists}`).bind(store.siteId, ...guardValues)
     : db.prepare('DELETE FROM catalog_text WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)').bind(store.siteId);
   const deleteVariant = guarded
     ? db.prepare(`DELETE FROM catalog_variant WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)
-        AND ${guardedExists}`).bind(store.siteId, store.siteId, feedHash, now)
+        AND ${guardedExists}`).bind(store.siteId, ...guardValues)
     : db.prepare('DELETE FROM catalog_variant WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)').bind(store.siteId);
   const deleteOffer = guarded
-    ? db.prepare(`DELETE FROM catalog_offer WHERE site_id = ? AND ${guardedExists}`).bind(store.siteId, store.siteId, feedHash, now)
+    ? db.prepare(`DELETE FROM catalog_offer WHERE site_id = ? AND ${guardedExists}`).bind(store.siteId, ...guardValues)
     : db.prepare('DELETE FROM catalog_offer WHERE site_id = ?').bind(store.siteId);
   const statements: D1PreparedStatement[] = [upsert, deleteText, deleteVariant, deleteOffer];
   for (const offer of feed.offers) {
@@ -87,7 +135,6 @@ export async function storeFeed(
     const variants: StoredVariant[] = [];
     for (const variant of offer.variants) variants.push({ ...variant, id: await variantId(store.siteId, variant.storeItemId) });
     const prices = variants.map(variant => variant.priceMinor);
-    const guardValues: [string, string, number] = [store.siteId, feedHash, now];
     if (guarded) {
       statements.push(
         db.prepare(`INSERT INTO catalog_offer (offer_id, upid, upid_basis, site_id, store_product_id, title, description, url, brand, gtin, mpn,
@@ -123,7 +170,7 @@ export async function storeFeed(
   // snapshot. A stale completion left the newer row in place.
   const after = await readSnapshot(db, store.siteId);
   if (!after) return -1;
-  if (after.feed_hash === feedHash && after.validated_at === now) return feed.offers.length;
+  if (after.feed_hash === feedHash && after.validated_at === now && (startSeq === null || (after.accepted_seq ?? 0) === startSeq)) return feed.offers.length;
   return -1;
 }
 
@@ -158,21 +205,34 @@ export async function expireStale(db: D1Database, now: number, meaning?: Meaning
 /**
  * Reads one store's feed. A store that cannot be read keeps its last good products, for
  * at most FRESH_SECONDS since its last good read, and records why.
- * The row is read before the fetch and every write is gated on that row and
- * on this refresh's start (`now`, which `validated_at` records for the
- * refresh last accepted), so an older in-flight response never overwrites a
+ * Before the fetch, the refresh claims its start token and reads the row in
+ * one step. Every write is gated on that token rather than on the
+ * second-floored `now`, so an older in-flight response never overwrites a
  * newer accepted snapshot or moves `validated_at` backward, while a
- * later-started response still lands after an earlier-started one finished.
+ * later-started response still lands after an earlier-started one finished,
+ * even when both began within the same wall-clock second.
  */
 export async function refreshStore(db: D1Database, store: ListedStore, fetcher: typeof fetch, now: number, timeoutMs = FEED_TIMEOUT_MS): Promise<RefreshResult> {
-  const baseline = await readSnapshot(db, store.siteId);
+  const claimed = await claimRefreshStart(db, store);
+  const baseline: StoreSnapshot | null = claimed ?? await readSnapshot(db, store.siteId);
+  const startSeq: number | null = claimed && claimed.refresh_seq > 0 ? claimed.refresh_seq : null;
   const baselineHash: string | null = baseline?.feed_hash ?? null;
   const baselineValidated: number | null = baseline?.validated_at ?? null;
   const fail = async (error: string): Promise<RefreshResult> => {
-    await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
-      WHERE (catalog_store.feed_hash IS ? AND catalog_store.validated_at IS ?) OR catalog_store.validated_at < ?`)
-      .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, baselineHash, baselineValidated, now).run();
+    // A failure records why without becoming the accepted snapshot: it sets
+    // neither feed_hash/validated_at nor accepted_seq, so an earlier-started
+    // good read still in flight can still land after it.
+    if (startSeq !== null) {
+      await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
+        WHERE COALESCE(catalog_store.accepted_seq, 0) < ?`)
+        .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, startSeq).run();
+    } else {
+      await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
+        WHERE (catalog_store.feed_hash IS ? AND catalog_store.validated_at IS ?) OR catalog_store.validated_at < ?`)
+        .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, baselineHash, baselineValidated, now).run();
+    }
     return { siteId: store.siteId, outcome: 'failed', error };
   };
   let text: string;
@@ -193,9 +253,17 @@ export async function refreshStore(db: D1Database, store: ListedStore, fetcher: 
     .bind(store.siteId, store.siteOrigin).first<{ feed_hash: string | null }>();
   if (known?.feed_hash === feedHash) {
     // Advance only while the row still holds this feed and no later-started
-    // refresh has been accepted; an earlier-started completion may move first.
-    await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL WHERE site_id = ? AND feed_hash = ? AND validated_at <= ?')
-      .bind(now, now, store.siteId, feedHash, now).run();
+    // refresh has been accepted; an earlier-started completion may move
+    // first. The token check is what orders two refreshes that share `now`:
+    // recording this token as accepted must not block a refresh that
+    // started later in the same second, and must not overwrite one.
+    if (startSeq !== null) {
+      await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL, accepted_seq = ? WHERE site_id = ? AND feed_hash = ? AND validated_at <= ? AND COALESCE(accepted_seq, 0) < ?')
+        .bind(now, now, startSeq, store.siteId, feedHash, now, startSeq).run();
+    } else {
+      await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL WHERE site_id = ? AND feed_hash = ? AND validated_at <= ?')
+        .bind(now, now, store.siteId, feedHash, now).run();
+    }
     return { siteId: store.siteId, outcome: 'unchanged' };
   }
   let body: unknown;

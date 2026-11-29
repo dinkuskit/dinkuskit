@@ -817,6 +817,76 @@ test('same-second refreshes keep start order when the newer empty read finishes 
   assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search still shows nothing');
 });
 
+test('an unchanged refresh that loses its hash race retries through storeFeed', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seq = async () => db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: empty }), 1000);
+  assert.equal((await snapshot()).validated_at, 1000);
+  assert.equal(await count(), 0);
+  const initialSeq = await seq();
+  const initialToken = initialSeq.accepted_seq;
+  // Deterministic window: A claims the next token (populated) and B claims the
+  // one after (empty, whose hash still matches the stored empty feed). Hold
+  // B's unchanged batch, let A commit the populated snapshot, then release B
+  // so its guarded storeUpdate affects zero rows and it must fall through to
+  // storeFeed instead of returning unchanged with a stranded populated row.
+  const realBatch = db.batch.bind(db);
+  let batchCalls = 0;
+  let releaseHeldBatch;
+  let heldBatchStarted;
+  const heldBatchStartedPromise = new Promise((resolve) => { heldBatchStarted = resolve; });
+  const heldBatchHold = new Promise((resolve) => { releaseHeldBatch = resolve; });
+  db.batch = async (statements) => {
+    batchCalls += 1;
+    if (batchCalls === 1) {
+      heldBatchStarted();
+      await heldBatchHold;
+    }
+    return realBatch(statements);
+  };
+  let releaseA, releaseB;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const gatedPopulated = async () => { await gateA; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateB; return new Response(JSON.stringify(empty), { status: 200 }); };
+  const older = refreshStore(db, stores[0], gatedPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = refreshStore(db, stores[0], gatedEmpty, 1101);
+  await new Promise((resolve) => setImmediate(resolve));
+  const claimed = await seq();
+  assert.equal(claimed.refresh_seq, claimed.accepted_seq + 2, 'A and B each claimed a later token over the accepted empty feed');
+  assert.equal(initialToken + 2, claimed.refresh_seq, 'two claims advanced the durable high-water by two');
+  releaseB();
+  await heldBatchStartedPromise;
+  releaseA();
+  const olderResult = await older;
+  assert.equal(olderResult.outcome, 'updated', 'older populated refresh commits first');
+  assert.equal(olderResult.products, 3);
+  assert.equal(await count(), 3, 'populated snapshot is visible before the newer empty batch runs');
+  const mid = await snapshot();
+  assert.equal(mid.accepted_seq, initialToken + 1, 'A accepted its claimed token');
+  releaseHeldBatch();
+  const newerResult = await newer;
+  assert.equal(newerResult.outcome, 'updated', 'B falls through to storeFeed after its unchanged update loses the hash match');
+  assert.equal(newerResult.products, 0, 'B empty feed clears the offers');
+  assert.equal(await count(), 0, 'the newer empty feed replaces the populated snapshot');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1101, 'the newer empty validated_at wins');
+  assert.notEqual(emptySnap.feed_hash, mid.feed_hash, 'the hash follows the newer empty feed');
+  const finalSeq = await seq();
+  assert.equal(emptySnap.accepted_seq, initialToken + 2, 'the durable accepted token follows the later empty refresh');
+  assert.equal(finalSeq.accepted_seq, emptySnap.accepted_seq, 'the sequence table mirrors the store row');
+  clock = 1101;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search shows nothing after the retried empty refresh');
+});
+
 test('a store row stored before the refresh-order columns upgrades in place', async () => {
   // Fill the database exactly as the pre-0004 schema held it: no order
   // columns exist yet, and the stored row was written without them.

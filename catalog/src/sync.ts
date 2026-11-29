@@ -405,19 +405,39 @@ export async function refreshStore(db: D1Database, store: ListedStore, fetcher: 
         : db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL, accepted_seq = ?, refresh_seq = MAX(COALESCE(refresh_seq, 0), ?) WHERE site_id = ? AND feed_hash = ? AND validated_at <= ? AND COALESCE(accepted_seq, 0) < ?')
           .bind(now, now, startSeq, startSeq, store.siteId, feedHash, now, startSeq);
       if (seqPresent) {
-        await db.batch([storeUpdate, useGen && startGeneration !== null
-          ? db.prepare('UPDATE catalog_store_seq SET accepted_seq = ? WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ? AND generation = ?')
-            .bind(startSeq, store.siteId, startSeq, startGeneration)
-          : db.prepare('UPDATE catalog_store_seq SET accepted_seq = ? WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ?')
-            .bind(startSeq, store.siteId, startSeq)]);
+        const seqUpdate = useGen && startGeneration !== null
+          ? db.prepare('UPDATE catalog_store_seq SET accepted_seq = ? WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ? AND generation = ? AND EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ? AND COALESCE(accepted_seq, 0) = ?)')
+            .bind(startSeq, store.siteId, startSeq, startGeneration, store.siteId, feedHash, now, startSeq)
+          : db.prepare('UPDATE catalog_store_seq SET accepted_seq = ? WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ? AND EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ? AND COALESCE(accepted_seq, 0) = ?)')
+            .bind(startSeq, store.siteId, startSeq, store.siteId, feedHash, now, startSeq);
+        await db.batch([storeUpdate, seqUpdate]);
+        const after = await readSnapshot(db, store.siteId, true);
+        if (!after || after.feed_hash !== feedHash || after.validated_at !== now || (after.accepted_seq ?? 0) !== startSeq) {
+          // Concurrent commit changed the row (for example an earlier-started
+          // populated snapshot landed while this refresh held the same hash):
+          // the durable token was not advanced and the newer feed falls through
+          // to the guarded storeFeed path below.
+        } else {
+          return { siteId: store.siteId, outcome: 'unchanged' };
+        }
       } else {
         await storeUpdate.run();
+        const after = await readSnapshot(db, store.siteId, false);
+        if (!after || after.feed_hash !== feedHash || after.validated_at !== now || (after.accepted_seq ?? 0) !== startSeq) {
+          // Same loss as above on a pre-0004-shaped row: fall through.
+        } else {
+          return { siteId: store.siteId, outcome: 'unchanged' };
+        }
       }
     } else {
       await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL WHERE site_id = ? AND feed_hash = ? AND validated_at <= ?')
         .bind(now, now, store.siteId, feedHash, now).run();
+      const after = await readSnapshot(db, store.siteId, false);
+      if (after && after.feed_hash === feedHash && after.validated_at === now) {
+        return { siteId: store.siteId, outcome: 'unchanged' };
+      }
+      // Hash mismatch (a concurrent commit won): fall through to storeFeed.
     }
-    return { siteId: store.siteId, outcome: 'unchanged' };
   }
   let body: unknown;
   try { body = JSON.parse(text); } catch { return fail('feed_not_json'); }

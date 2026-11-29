@@ -17,12 +17,12 @@ const { value, signedInAs } = Astro.props;
   {signedInAs ? (
     <>
       <p>{value.signed_in_text} <strong>{signedInAs}</strong></p>
-      <p class="start-actions"><a class="start-button" href="/account/sites">{value.stores_label}</a><a href="/account">{value.account_label}</a></p>
+      <p class="start-actions"><a class="start-button" href="/account/sites">{value.stores_label}</a><a href="/account">{value.account_label}</a><a href="/sandbox">Simulate a Dinkus Run</a></p>
     </>
   ) : (
     <>
       <p>{value.signed_out_text}</p>
-      <p class="start-actions"><a class="start-button" href="/account/signup">{value.create_label}</a><a href="/account/sign-in">{value.sign_in_label}</a></p>
+      <p class="start-actions"><a class="start-button" href="/account/signup">{value.create_label}</a><a href="/account/sign-in">{value.sign_in_label}</a><a href="/sandbox">Simulate a Dinkus Run</a></p>
     </>
   )}
 </section>

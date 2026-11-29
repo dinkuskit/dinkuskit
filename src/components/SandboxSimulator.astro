@@ -1,0 +1,75 @@
+---
+// Visible agentic control surface for the disposable sandbox twin: the Plan
+// Surface dry-run preview, the human-readable Trace Panel, and the explicit
+// WAITING_FOR_HUMAN confirmation gate with Approve / Reject and a 1-click
+// Reset back to the empty state. Purely presentational: the engine lives in
+// src/sandbox/dinkus-run.ts and this component never touches live stores.
+import type { AnySimulation } from '../sandbox/dinkus-run.ts';
+
+interface Props { simulation: AnySimulation }
+const { simulation } = Astro.props;
+const isApproved = simulation.gate === 'approved';
+const isRejected = simulation.gate === 'rejected';
+const isWaiting = simulation.gate === 'WAITING_FOR_HUMAN';
+---
+<section class="sandbox-surface" data-sandbox-surface data-sandbox-status={isApproved ? 'approved' : isRejected ? 'rejected' : 'WAITING_FOR_HUMAN'} aria-labelledby="sandbox-plan-heading">
+  <p class="sandbox-badge">Disposable sandbox twin. Zero live credentials, zero real payments, zero network side effects. Nothing here touches live stores, D1, Stripe, or Ship.</p>
+  <h2 id="sandbox-plan-heading">Plan Surface: {simulation.title}</h2>
+  <ol>
+    {simulation.plan.map(step => <li><strong>{step.plugin}: {step.action}</strong> - {step.summary}</li>)}
+  </ol>
+  <h3>Trace Panel: plugin calls in order</h3>
+  <ol class="sandbox-trace">
+    {simulation.trace.map(entry => <li><strong>{entry.plugin}: {entry.action}</strong> - {entry.detail}</li>)}
+  </ol>
+  <h3>Invariants verified in this dry run</h3>
+  <ul>
+    {simulation.invariants.map(invariant => <li>{invariant}</li>)}
+  </ul>
+  <div class="sandbox-gate" role="status" data-sandbox-gate>
+    <p>Status: <strong data-sandbox-status-text>{isApproved ? 'approved' : isRejected ? 'rejected' : 'WAITING_FOR_HUMAN'}</strong>{!isApproved && !isRejected ? '. Nothing has committed yet.' : isApproved ? '. The sandboxed twin committed.' : '. The sandboxed twin was not committed.'}</p>
+    {isWaiting ? (
+      <p class="sandbox-gate-actions">
+        <button type="button" data-sandbox-approve>Approve simulation</button>
+        <button type="button" data-sandbox-reject>Reject simulation</button>
+      </p>
+    ) : null}
+    <p><button type="button" data-sandbox-reset>Reset sandbox to empty</button></p>
+  </div>
+  <p data-sandbox-empty-note hidden>The sandbox is empty again. Press Simulate a Dinkus Run to run it once more.</p>
+</section>
+<script>
+  // Gate demo: Approve/Reject flip only the twin's own status text, and Reset
+  // clears the surface back to the empty state. No fetch, no writes anywhere.
+  const surface = document.querySelector<HTMLElement>('[data-sandbox-surface]');
+  const statusText = document.querySelector<HTMLElement>('[data-sandbox-status-text]');
+  const gate = document.querySelector<HTMLElement>('[data-sandbox-gate]');
+  const emptyNote = document.querySelector<HTMLElement>('[data-sandbox-empty-note]');
+  const setStatus = (status: string) => {
+    if (surface) surface.dataset.sandboxStatus = status;
+    if (statusText) statusText.textContent = status;
+  };
+  document.querySelector('[data-sandbox-approve]')?.addEventListener('click', () => {
+    setStatus('approved');
+    gate?.querySelector('.sandbox-gate-actions')?.remove();
+  });
+  document.querySelector('[data-sandbox-reject]')?.addEventListener('click', () => {
+    setStatus('rejected');
+    gate?.querySelector('.sandbox-gate-actions')?.remove();
+  });
+  document.querySelector('[data-sandbox-reset]')?.addEventListener('click', () => {
+    setStatus('empty');
+    surface?.querySelectorAll('h2, h3, ol, ul').forEach(node => node.remove());
+    emptyNote?.removeAttribute('hidden');
+    gate?.querySelector('.sandbox-gate-actions')?.remove();
+  });
+</script>
+<style>
+  .sandbox-surface { display: grid; gap: 1rem; }
+  .sandbox-badge { margin: 0; padding: .75rem 1rem; border: 1px dashed var(--accent-line); border-radius: 6px; }
+  .sandbox-trace li { margin-block: .25rem; }
+  .sandbox-gate { display: grid; gap: .5rem; padding: 1rem; border: 1px solid var(--line); border-radius: 6px; }
+  .sandbox-gate-actions { display: flex; flex-wrap: wrap; gap: .75rem; }
+  .sandbox-surface[data-sandbox-status="approved"] .sandbox-gate { border-color: var(--button); }
+  .sandbox-surface[data-sandbox-status="rejected"] .sandbox-gate { border-color: var(--error); }
+</style>

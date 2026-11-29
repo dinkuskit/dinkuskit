@@ -95,6 +95,7 @@ export function selfHostedCommerceRegistration(value: string | undefined): Regis
   return {
     clientId: COMMERCE_CLIENT_ID,
     service: COMMERCE_SERVICE,
+    exactOrigin: url.origin,
     callbackPath: url.pathname,
     proofPath: `/_emdash/api/plugins/${pluginId}/store-proof`,
     audience: 'dinkuskit',

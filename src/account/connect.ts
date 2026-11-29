@@ -27,7 +27,9 @@ function findRegistered(
   clientId: unknown, service: unknown, siteOrigin: string, callbackUri: unknown, extra?: readonly RegisteredStoreService[],
 ): RegisteredStoreService | null {
   if (extra) {
-    const found = extra.find(item => item.clientId === clientId && item.service === service && `${siteOrigin}${item.callbackPath}` === callbackUri) ?? null;
+    const found = extra.find(item => item.clientId === clientId && item.service === service
+      && (item.exactOrigin === undefined || item.exactOrigin === siteOrigin)
+      && `${siteOrigin}${item.callbackPath}` === callbackUri) ?? null;
     if (found) return found;
   }
   return registeredInstallation(clientId, service, siteOrigin, callbackUri);

@@ -49,6 +49,7 @@ async function boot() {
   const { db, close } = openDb();
   const keys = await createLocalTestKeys();
   let receipt = null;
+  const proofCalls = [];
   const env = {
     MERCHANT_DB: db,
     MERCHANT_JWT_PRIVATE_JWK: JSON.stringify(keys.privateJwk),
@@ -62,12 +63,12 @@ async function boot() {
     SELF_HOSTED_COMMERCE_CALLBACK,
   };
   const deps = {
-    proofFetch: async () => ({ ok: true, transport: 'simulation', receipt }),
+    proofFetch: async input => { proofCalls.push(input); return { ok: true, transport: 'simulation', receipt }; },
     fetchStatus: async () => ({ status: 200, body: { state: 'ready', bindingRef: 'bind_test', connectionEvidence: { provider: 'stripe', accountRef: 'acct_teststore' } } }),
   };
   const call = (path, init = {}) => handlePassService(new Request(`${ISSUER}${path}`, init), env, deps);
   const owner = { authorization: `Bearer ${env.PASS_OWNER_TOKEN}` };
-  return { env, close, call, owner, remember: (started, request) => { receipt = started && {
+  return { env, close, call, owner, proofCalls, remember: (started, request) => { receipt = started && {
     version: 2, connection_id: started.connection_id, challenge: started.challenge, client_id: request.client_id,
     service: request.service, site_id: started.site_id, site_origin: STORE, callback_uri: request.callback_uri,
     code_challenge: request.code_challenge, expires_at: started.expires_at,
@@ -216,6 +217,63 @@ test('a self-hosted store connects, verifies its key, and reads checkout setting
     });
     const secondIssued = await secondToken.json();
     assert.match(secondIssued.store_key, /^dk_store_/);
+  } finally { pass.close(); }
+});
+
+test('rotating the configured owner token retires the old one, and a same-path different-origin request is refused without proof fetching', async () => {
+  const pass = await boot();
+  try {
+    const initialToken = pass.env.PASS_OWNER_TOKEN;
+    const rotatedToken = 'owner-token-rotated-9876543210fedcba';
+    assert.notEqual(rotatedToken, initialToken);
+
+    // The initial token is allowed: a store connects, approves and exchanges through the worker entry point.
+    const commerce = connectBody(COMMERCE);
+    const startedBody = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
+    pass.remember(startedBody, commerce.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: startedBody.connection_id, action: 'approve' }),
+    })).status, 200);
+    assert.equal((await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: startedBody.connection_id, code_verifier: commerce.verifier }),
+    })).status, 200);
+    assert.ok(pass.proofCalls.length >= 1, 'legitimate approval fetches proof');
+
+    // Rotate the configured secret. The same database now serves the new value.
+    pass.env.PASS_OWNER_TOKEN = rotatedToken;
+    const next = connectBody(COMMERCE);
+    const nextBody = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(next.request) })).json();
+    pass.remember(nextBody, next.request);
+    const rotatedConsent = await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: { authorization: `Bearer ${initialToken}` },
+      body: JSON.stringify({ connection_id: nextBody.connection_id, action: 'approve' }),
+    });
+    assert.deepEqual([rotatedConsent.status, await rotatedConsent.json()], [401, { error: 'invalid_owner_token' }]);
+    const rotatedSettings = await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: { authorization: `Bearer ${initialToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ site_id: nextBody.site_id, shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
+    });
+    assert.deepEqual([rotatedSettings.status, await rotatedSettings.json()], [401, { error: 'invalid_owner_token' }]);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: { authorization: `Bearer ${rotatedToken}` },
+      body: JSON.stringify({ connection_id: nextBody.connection_id, action: 'approve' }),
+    })).status, 200);
+    assert.equal((await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: nextBody.connection_id, code_verifier: next.verifier }),
+    })).status, 200);
+
+    // Same path, different origin than the configured callback: refused, and no proof is fetched.
+    const before = pass.proofCalls.length;
+    const otherOrigin = 'https://other.example.com';
+    const otherVerifier = randomBytes(32).toString('base64url');
+    const otherRequest = {
+      protocol_version: 2, client_id: COMMERCE.client_id, service: COMMERCE.service, site_origin: otherOrigin,
+      callback_uri: otherOrigin + COMMERCE.callback,
+      code_challenge: createHash('sha256').update(otherVerifier).digest('base64url'), code_challenge_method: 'S256',
+    };
+    const rejected = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(otherRequest) });
+    assert.deepEqual([rejected.status, await rejected.json()], [400, { error: 'invalid_callback' }]);
+    assert.equal(pass.proofCalls.length, before, 'proof fetching must not run for the refused origin');
   } finally { pass.close(); }
 });
 

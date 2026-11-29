@@ -57,6 +57,8 @@ Create the signing key and the owner token in a terminal. Do not write them into
 
 > **Save the owner token first, then upload the saved value.** The owner token is the value you will type on the approve page and on the checkout-settings page. Generate it, copy it into a password manager (or hold it in a shell variable you control) right away, and only then run `wrangler secret put`. If you close the terminal before saving it, the value is lost — you have to generate and upload a new token.
 
+To rotate the owner token later, generate and save a new value the same way, upload it with `wrangler secret put PASS_OWNER_TOKEN`, and redeploy the pass service. The previous token stops working as soon as the new worker is live, and the new token takes its place on the approve and checkout-settings pages.
+
 Generate the owner token, keep a copy, then upload the copy:
 
 ```sh

@@ -6,8 +6,8 @@ import { parseAgentCatalogFeed, FEED_SCHEMA } from '../catalog/src/feed.ts';
 import { universalProductId } from '../catalog/src/ids.ts';
 import { listListedStores } from '../catalog/src/listing.ts';
 import { handleRpc } from '../catalog/src/mcp.ts';
-import { VECTOR_DIMENSIONS, fuseRanks, workersAiEmbedder } from '../catalog/src/meaning.ts';
-import { matchExpression } from '../catalog/src/search.ts';
+import { VECTOR_DIMENSIONS, fuseRanks, nearestProducts, workersAiEmbedder } from '../catalog/src/meaning.ts';
+import { matchExpression, searchCatalog } from '../catalog/src/search.ts';
 import { recheckStores, refreshCatalog } from '../catalog/src/sync.ts';
 import { handleRequest } from '../catalog/src/worker.ts';
 import { categoryText, parseCategories } from '../catalog/scripts/seed-categories.mjs';
@@ -29,6 +29,27 @@ function d1(sqlite) {
     return wrapper;
   };
   return { prepare: statement, async batch(statements) { return sqlite.transaction(() => statements.map(s => s.execute()))(); } };
+}
+
+/** Counts the values bound to each statement, and refuses more than the 100 D1 allows, as D1 itself does. */
+function counted(db, sink) {
+  return {
+    prepare(sql) {
+      const stmt = db.prepare(sql), placeholders = (sql.match(/\?/g) ?? []).length;
+      sink.queries.push({ sql, placeholders });
+      const wrapped = {
+        bind(...values) {
+          sink.max = Math.max(sink.max, values.length);
+          if (values.length > 100 || placeholders > 100) throw new Error('D1_ERROR: too many SQL variables');
+          stmt.bind(...values);
+          return wrapped;
+        },
+        first: () => stmt.first(), all: () => stmt.all(), run: () => stmt.run(), execute: () => stmt.execute(),
+      };
+      return wrapped;
+    },
+    batch: statements => db.batch(statements),
+  };
 }
 
 async function catalogDb() {
@@ -588,4 +609,100 @@ not a category line
 `);
   assert.deepEqual(rows, [{ id: 'aa', name: 'Apparel & Accessories' }, { id: 'aa-1-13', name: 'Apparel & Accessories > Clothing > Clothing Tops' }]);
   assert.equal(categoryText(rows[1].name), 'title: Clothing Tops | text: Apparel & Accessories > Clothing > Clothing Tops');
+});
+
+const ghosts = (count, prefix) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
+
+test('a shop list past the D1 parameter limit still searches, groups sellers and pages', async () => {
+  const db = await catalogDb(); clock = 1000;
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: alphaFeed(), [BETA]: betaFeed() }), 1000);
+  const sink = { max: 0, queries: [] }, limited = counted(db, sink);
+  const sellers = answer => answer.products[0].variants.map(variant => variant.seller.name);
+
+  const betaShops = [...ghosts(100, 'site-ghost'), 'site-beta'];
+  assert.equal((await call(limited, 'search_catalog', { query: 'hat', filters: { shops: betaShops } })).pagination.total_count, 1, '101 shop ids, a seller of the hat among them');
+  assert.deepEqual((await call(limited, 'search_catalog', { query: 'tee', filters: { shops: betaShops } })).products, [], 'the tee is sold by no shop in those 101');
+  const onlyAlpha = await call(limited, 'search_catalog', { query: 'tee', filters: { shops: [...ghosts(999, 'site-ghost'), 'site-alpha'] } });
+  assert.deepEqual(sellers(onlyAlpha), ['Alpha Outfitters', 'Alpha Outfitters'], '1,000 shop ids, the matching seller last');
+  assert.equal(onlyAlpha.pagination.total_count, 1);
+  const nobody = await call(limited, 'search_catalog', { query: 'hat', filters: { shops: ghosts(1000, 'site-ghost') } });
+  assert.deepEqual([nobody.products, nobody.pagination.total_count], [[], 0], '1,000 shop ids, none of them a seller');
+
+  const both = [...ghosts(998, 'site-ghost'), 'site-alpha', 'site-beta'];
+  const all = await call(limited, 'search_catalog', { filters: { shops: both } });
+  assert.equal(all.pagination.total_count, 2);
+  assert.deepEqual(all.products.map(product => product.title).sort(), ['Northpeak Wool Hat', 'Trail Tee']);
+  const hat = all.products.find(product => product.title.includes('Hat'));
+  assert.deepEqual(hat.variants.map(variant => variant.seller.name), ['Beta Goods', 'Alpha Outfitters'], 'one product keeps every seller in the list');
+  const firstPage = await call(limited, 'search_catalog', { filters: { shops: both }, pagination: { limit: 1 } });
+  assert.deepEqual([firstPage.products.length, firstPage.pagination.has_next_page, firstPage.pagination.total_count], [1, true, 2]);
+  const secondPage = await call(limited, 'search_catalog', { filters: { shops: both }, pagination: { limit: 1, cursor: firstPage.pagination.cursor } });
+  assert.deepEqual([secondPage.products.length, secondPage.pagination.has_next_page, secondPage.pagination.total_count], [1, false, 2]);
+  assert.notEqual(secondPage.products[0].id, firstPage.products[0].id);
+  const cheap = await call(limited, 'search_catalog', { filters: { shops: both, price: { max: 1900 } } });
+  assert.deepEqual([cheap.products.map(product => product.title), cheap.pagination.total_count], [['Trail Tee'], 1], 'a price bound still applies beside the long shop list');
+  assert.equal((await call(limited, 'search_catalog', { query: 'hat', filters: { shops: [] } })).products.length, 1, 'an empty shop list is no shop filter');
+  assert.ok(sink.max < 100, `most values bound to one statement: ${sink.max}`);
+  assert.ok(sink.queries.every(query => query.placeholders < 100), 'no statement carries 100 placeholders');
+});
+
+test('search_catalog over HTTP answers 200 for a 1,000-shop list', async () => {
+  const db = await catalogDb(), now = Math.floor(Date.now() / 1000);
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: alphaFeed(), [BETA]: betaFeed() }), now);
+  const sink = { max: 0, queries: [] }, limited = counted(db, sink);
+  const env = { CATALOG_DB: limited, MERCHANT_DB: limited, UNNAMED_AGENT_LIMIT: { limit: async () => ({ success: true }) } };
+  const post = shops => handleRequest(new Request('https://catalog.dinkuskit.com/api/ucp/mcp', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_catalog', arguments: { catalog: { query: 'tee', filters: { shops } } } } }),
+  }), env);
+  const found = await post([...ghosts(999, 'site-ghost'), 'site-alpha']);
+  assert.equal(found.status, 200);
+  const answer = (await found.json()).result.structuredContent;
+  assert.equal(answer.pagination.total_count, 1);
+  assert.ok(answer.products[0].variants.every(variant => variant.seller.name === 'Alpha Outfitters'));
+  const empty = await post(ghosts(1000, 'site-ghost'));
+  assert.equal(empty.status, 200);
+  assert.deepEqual((await empty.json()).result.structuredContent.products, []);
+  assert.ok(sink.max < 100, `most values bound to one statement: ${sink.max}`);
+});
+
+test('large shop, category and meaning-candidate lists together keep every statement under the D1 limit', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning(); clock = 1000;
+  const alpha = alphaFeed();
+  alpha.products[1].category = { taxonomy: 'shopify', id: 'gid://shopify/TaxonomyCategory/aa-1-13-8', name: 'Apparel & Accessories > Clothing > Clothing Tops > T-Shirts' };
+  await refreshCatalog(db, stores, pictureFetcher({ [ALPHA]: alpha, [BETA]: betaFeed() }), 1000, meaning);
+  const hat = (await call(db, 'search_catalog', { query: 'hat' }, meaning)).products[0];
+  const tee = (await call(db, 'search_catalog', { query: 'tee' }, meaning)).products[0];
+  const mug = (await call(db, 'search_catalog', { query: 'mug', filters: { available: false } }, meaning)).products[0];
+  const sink = { max: 0, queries: [] }, limited = counted(db, sink);
+  const shops = [...ghosts(998, 'site-ghost'), 'site-alpha', 'site-beta'];
+  const ghostCategories = Array.from({ length: 49 }, (_, index) => `zz-${index + 1}`);
+  const candidates = [...ghosts(298, 'dkp_ghost'), tee.id, hat.id];
+  const base = { available: true, shops, priceMin: 1000, priceMax: 3000, limit: 10, offset: 0 };
+
+  const exact = await searchCatalog(limited, { ...base, categories: [...ghostCategories, 'aa-2-17'] }, candidates);
+  assert.deepEqual([exact.products.map(product => product.id), exact.totalCount], [[hat.id], 1], 'an exact category among fifty, with 300 meaning candidates');
+  assert.deepEqual(exact.products[0].variants.map(variant => variant.seller.name), ['Beta Goods', 'Alpha Outfitters']);
+  const descendant = await searchCatalog(limited, { ...base, categories: [...ghostCategories, 'aa-1'] }, candidates);
+  assert.deepEqual([descendant.products.map(product => product.id), descendant.totalCount], [[tee.id], 1], 'a category still matches everything beneath it');
+  const fused = { query: 'hat tee', available: true, shops, categories: ['aa-1', 'aa-2-17'], limit: 1 };
+  const pageOne = await searchCatalog(limited, { ...fused, offset: 0 }, candidates);
+  const pageTwo = await searchCatalog(limited, { ...fused, offset: 1 }, candidates);
+  assert.deepEqual([pageOne.totalCount, pageOne.hasNextPage, pageTwo.totalCount, pageTwo.hasNextPage], [2, true, 2, false]);
+  assert.deepEqual([pageOne.products[0].id, pageTwo.products[0].id].sort(), [hat.id, tee.id].sort(), 'words and meaning are still ranked together across pages');
+
+  assert.equal((await searchCatalog(limited, { available: true, shops, categories: ['aa-11', 'aa_1', 'aa%'], limit: 10, offset: 0 })).totalCount, 0,
+    'a look-alike prefix is no ancestor, and the wildcard characters in a category stay plain characters');
+  assert.deepEqual((await searchCatalog(limited, { available: true, shops, categories: ['AA-1'], limit: 10, offset: 0 })).products.map(product => product.id), [tee.id],
+    'descendant matching keeps the case-insensitive reading it had');
+  const withoutHat = await searchCatalog(limited, { available: true, shops, exclude: [...ghosts(299, 'dkp_ghost'), hat.id], limit: 10, offset: 0 });
+  assert.deepEqual([withoutHat.products.map(product => product.id), withoutHat.totalCount], [[tee.id], 1], 'a long list of products to leave out');
+  assert.equal((await searchCatalog(limited, { available: true, shops: [], categories: [], exclude: [], limit: 10, offset: 0 })).totalCount, 2, 'empty lists stay no filter at all');
+
+  const byRpc = await call(limited, 'search_catalog', { query: 'hat', filters: { shops, categories: [...ghostCategories, 'aa-2-17'], price: { min: 1000, max: 3000 } } }, meaning);
+  assert.deepEqual([byRpc.products.map(product => product.id), byRpc.pagination.total_count], [[hat.id], 1], 'the same through the agent address, meaning included');
+  const wide = { products: { async query() { return { matches: [...ghosts(250, 'dko_ghost'), ...meaning.products.held.keys()].map(id => ({ id, score: 1 })) }; } } };
+  assert.deepEqual((await nearestProducts(limited, wide, [1], 300)).sort(), [hat.id, mug.id, tee.id].sort(), 'over 100 meaning candidates resolve to their products');
+  assert.ok(sink.max < 100, `most values bound to one statement: ${sink.max}`);
+  assert.ok(sink.queries.every(query => query.placeholders < 100), 'no statement carries 100 placeholders');
 });

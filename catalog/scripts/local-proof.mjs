@@ -75,6 +75,7 @@ const check = (label, actual, expected) => {
 };
 try {
   execFileSync(join(root, 'node_modules/.bin/wrangler'), ['deploy', '--dry-run', '--outdir', outDir, '-c', join(root, 'catalog/wrangler.jsonc')], { cwd: root, stdio: 'pipe' });
+  let alphaGate = null;
   mf = new Miniflare(convertV4MiniflareOptions({
     workers: [{
       name: 'dinkuskit-catalog', modules: true, modulesRoot: outDir, scriptPath: join(outDir, 'worker.js'), compatibilityDate: '2026-09-29',
@@ -87,6 +88,11 @@ try {
       outboundService(request) {
         const url = new URL(request.url), body = feeds[url.origin];
         if (url.pathname !== '/feeds/agent-catalog.json' || !body) return new Response('unavailable', { status: 503 });
+        if (url.origin === ALPHA && alphaGate && !alphaGate.entered) {
+          alphaGate.entered = true;
+          const captured = body;
+          return alphaGate.promise.then(() => Response.json(captured));
+        }
         return Response.json(body);
       },
     }],
@@ -265,6 +271,49 @@ try {
   const unnamed = [];
   for (let number = 1; number <= 70; number += 1) unnamed.push((await post({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, '198.51.100.8')).status);
   check('70 requests from an agent that does not name itself, against 30 a minute', tally(unnamed), { sent: 70, answered_within_two_windows: true, refused_at_least_ten: true });
+
+  console.log('\n== 11. A held detail read cannot commit over a later lifetime ==');
+  const alphaSeq = async () => (await catalogDb.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first());
+  const alphaStore = async () => (await catalogDb.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first());
+  const alphaOffers = async () => (await catalogDb.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first()).n;
+  const beforeSeq = await alphaSeq();
+  check('durable ordering is tracked for site-alpha', beforeSeq !== null, true);
+  feeds[ALPHA] = feed(ALPHA, 'Alpha Outfitters', [hat(ALPHA, 'Wool Trail Hat', 2500)]);
+  await catalogDb.prepare('UPDATE catalog_store SET validated_at = validated_at - 61 WHERE site_id = ?').bind('site-alpha').run();
+  let heldResolve;
+  const heldGatePromise = new Promise((resolve) => { heldResolve = resolve; });
+  alphaGate = { promise: heldGatePromise, entered: false };
+  const held = tool('get_product', { id: productId });
+  for (let attempt = 0; attempt < 50 && !alphaGate.entered; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  check('held detail read claimed its token and holds its feed', alphaGate.entered, true);
+  const heldClaim = await alphaSeq();
+  check('held claim advanced refresh_seq', heldClaim.refresh_seq > beforeSeq.refresh_seq, true);
+  await catalogDb.prepare('UPDATE catalog_store SET validated_at = validated_at - 540 WHERE site_id = ?').bind('site-alpha').run();
+  await search();
+  check('expiration deleted the store row while the detail read holds', await alphaStore(), null);
+  const expiredSeq = await alphaSeq();
+  check('deletion kept the high-water and advanced the generation', { refresh_seq: expiredSeq.refresh_seq, generation: expiredSeq.generation }, { refresh_seq: heldClaim.refresh_seq, generation: heldClaim.generation + 1 });
+  feeds[ALPHA] = feed(ALPHA, 'Alpha Outfitters', []);
+  await timer();
+  check('recreated row holds the empty feed', await alphaOffers(), 0);
+  const emptyStore = await alphaStore();
+  const emptySeq = await alphaSeq();
+  check('recreation continued the token instead of restarting', emptySeq.refresh_seq > expiredSeq.refresh_seq, true);
+  check('accepted_seq follows refresh_seq on the recreated row', [emptySeq.accepted_seq, emptySeq.refresh_seq], [emptySeq.refresh_seq, emptySeq.refresh_seq]);
+  check('recreated validated_at is present', typeof emptyStore.validated_at, 'number');
+  const emptyValidated = emptyStore.validated_at;
+  heldResolve();
+  const heldAnswer = await held;
+  check('held populated response did not restore products', await alphaOffers(), 0);
+  check('held answer leaves the emptied store out', (heldAnswer.product?.variants ?? []).some(variant => variant.seller.name === 'Alpha Outfitters'), false);
+  const afterHeld = await alphaStore();
+  check('validated_at did not move backward', afterHeld.validated_at, emptyValidated);
+  check('refresh_seq and accepted_seq stay in step', [afterHeld.refresh_seq, emptySeq.refresh_seq], [emptySeq.refresh_seq, emptySeq.refresh_seq]);
+  alphaGate = null;
+  feeds[ALPHA] = feed(ALPHA, 'Alpha Outfitters', [hat(ALPHA, 'Wool Trail Hat', 2500)]);
+  await timer();
+  check('a later populated refresh repopulates and is not blocked', await alphaOffers(), 1);
+  check('search shows alpha again', sellers((await search())[0]).includes('Alpha Outfitters 2500'), true);
 } finally {
   await mf?.dispose();
   await rm(outDir, { recursive: true, force: true });

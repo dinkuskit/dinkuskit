@@ -22,7 +22,25 @@ export type StoreSnapshot = {
   accepted_seq?: number | null;
   /** On a snapshot taken when a refresh begins, that refresh's own strictly increasing start token. */
   refresh_seq?: number | null;
+  /** Row-lifetime identity taken when the refresh began; a refresh from an older lifetime never commits. */
+  row_generation?: number | null;
 };
+type SeqRow = { refresh_seq: number; accepted_seq: number; generation: number };
+/** True when the durable ordering table exists; pre-0004 databases without it keep the old gates. */
+async function hasSeqTable(db: D1Database): Promise<boolean> {
+  try {
+    const row = await db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_store_seq'`)
+      .first<{ name: string }>();
+    return row !== null;
+  } catch {
+    return false;
+  }
+}
+async function readSeq(db: D1Database, siteId: string): Promise<SeqRow | null> {
+  const row = await db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?')
+    .bind(siteId).first<SeqRow>();
+  return row ?? null;
+}
 export type StoredVariant = {
   id: string; storeItemId: string; title: string; options: { name: string; label: string }[]; priceMinor: number; sellable: boolean;
 };
@@ -40,23 +58,44 @@ async function readSnapshot(db: D1Database, siteId: string): Promise<StoreSnapsh
 }
 
 /**
- * Claims this refresh's start token and reads the baseline row in one atomic
- * step. `validated_at` keeps epoch seconds (the caller floors to seconds), so
- * overlapping refreshes can share `now`; the token is handed out by the
- * database itself, strictly increasing per store in the order refreshes
- * begin, so same-second starts still order strictly. A row stored before
- * migration 0004 holds 0 (or null), below the first claimed token, so its
- * next refresh is accepted exactly as before. Claiming touches neither
- * `validated_at` nor `feed_hash`, so freshness and the baseline are unchanged.
+ * Claims this refresh's start token and reads the baseline row. `validated_at`
+ * keeps epoch seconds (the caller floors to seconds), so overlapping
+ * refreshes can share `now`; the token is handed out by the database itself,
+ * strictly increasing per store in the order refreshes begin, so same-second
+ * starts still order strictly. A row stored before migration 0004 holds 0 (or
+ * null), below the first claimed token, so its next refresh is accepted
+ * exactly as before. Claiming touches neither `validated_at` nor `feed_hash`,
+ * so freshness and the baseline are unchanged.
+ * When `catalog_store_seq` exists the token comes from that never-deleted
+ * high-water table, so it stays strictly increasing across `removeStore`;
+ * the snapshot also carries the row-lifetime generation from the same table.
  */
-async function claimRefreshStart(db: D1Database, store: ListedStore): Promise<(StoreSnapshot & { refresh_seq: number }) | null> {
+async function claimRefreshStart(db: D1Database, store: ListedStore): Promise<(StoreSnapshot & { refresh_seq: number; row_generation: number }) | null> {
+  if (await hasSeqTable(db)) {
+    const seq = await db.prepare(`INSERT INTO catalog_store_seq (site_id, refresh_seq, accepted_seq, generation) VALUES (?, 1, 0, 0)
+      ON CONFLICT(site_id) DO UPDATE SET refresh_seq = COALESCE(catalog_store_seq.refresh_seq, 0) + 1
+      RETURNING refresh_seq, accepted_seq, generation`)
+      .bind(store.siteId).first<SeqRow>();
+    if (seq) {
+      const row = await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, refresh_seq, accepted_seq)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(site_id) DO UPDATE SET refresh_seq = MAX(COALESCE(catalog_store.refresh_seq, 0), excluded.refresh_seq),
+          accepted_seq = MAX(COALESCE(catalog_store.accepted_seq, 0), COALESCE(excluded.accepted_seq, 0))
+        RETURNING feed_hash, validated_at, COALESCE(accepted_seq, 0) AS accepted_seq, refresh_seq`)
+        .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, seq.refresh_seq, seq.accepted_seq)
+        .first<StoreSnapshot & { refresh_seq: number }>();
+      if (!row) return null;
+      return { ...row, row_generation: seq.generation };
+    }
+  }
   const row = await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, refresh_seq)
     VALUES (?, ?, ?, 1)
     ON CONFLICT(site_id) DO UPDATE SET refresh_seq = COALESCE(catalog_store.refresh_seq, 0) + 1
     RETURNING feed_hash, validated_at, COALESCE(accepted_seq, 0) AS accepted_seq, refresh_seq`)
     .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname)
     .first<StoreSnapshot & { refresh_seq: number }>();
-  return row ?? null;
+  if (!row) return null;
+  return { ...row, row_generation: 0 };
 }
 
 /**
@@ -87,15 +126,40 @@ export async function storeFeed(
   // Pre-0004 rows read back as 0 here only on stored rows, never as a claim:
   // claimRefreshStart is the sole writer of baseline tokens and starts at 1.
   const startSeq: number | null = guarded && typeof baseline?.refresh_seq === 'number' && baseline.refresh_seq > 0 ? baseline.refresh_seq : null;
-  const guardedExists = startSeq !== null
-    ? `EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ? AND COALESCE(accepted_seq, 0) = ?)`
-    : `EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ?)`;
-  const guardValues: (string | number)[] = startSeq !== null ? [store.siteId, feedHash, now, startSeq] : [store.siteId, feedHash, now];
+  const startGeneration: number | null = guarded && typeof baseline?.row_generation === 'number' ? baseline.row_generation : null;
+  const seqPresent = startSeq !== null ? await hasSeqTable(db) : false;
+  const useGen = startSeq !== null && startGeneration !== null && seqPresent;
+  // A refresh from a row lifetime that has since been deleted never commits:
+  // it must not recreate the row, restore products, or move validated_at.
+  if (useGen) {
+    const seq = await readSeq(db, store.siteId);
+    if (!seq || seq.generation !== startGeneration) return -1;
+  }
+  const guardedExists = useGen && startGeneration !== null
+    ? `EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ? AND COALESCE(accepted_seq, 0) = ?)
+        AND EXISTS (SELECT 1 FROM catalog_store_seq WHERE site_id = ? AND generation = ?)`
+    : startSeq !== null
+      ? `EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ? AND COALESCE(accepted_seq, 0) = ?)`
+      : `EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ?)`;
+  const guardValues: (string | number)[] = useGen && startGeneration !== null
+    ? [store.siteId, feedHash, now, startSeq as number, store.siteId, startGeneration]
+    : startSeq !== null ? [store.siteId, feedHash, now, startSeq] : [store.siteId, feedHash, now];
   // Build the store-row statement, with the start-order gate when guarded.
   // On conflict the claimed-token counter (refresh_seq) is left alone: a
   // later-started refresh may already have claimed past this token.
-  const upsert = startSeq !== null
+  // The gate also demands the same row lifetime, so a held response from
+  // before removeStore never commits over a recreated row.
+  const upsert = useGen && startGeneration !== null
     ? db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error, refresh_seq, accepted_seq)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+      ON CONFLICT(site_id) DO UPDATE SET site_origin = excluded.site_origin, store_name = excluded.store_name,
+        policies = excluded.policies, feed_hash = excluded.feed_hash, read_at = excluded.read_at,
+        validated_at = excluded.validated_at, changed_at = excluded.changed_at, last_error = NULL,
+        accepted_seq = excluded.accepted_seq
+      WHERE COALESCE(catalog_store.accepted_seq, 0) < ? AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), ?) = ?`)
+        .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now, startSeq, startSeq, startSeq, store.siteId, startGeneration, startGeneration)
+    : startSeq !== null
+      ? db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error, refresh_seq, accepted_seq)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
       ON CONFLICT(site_id) DO UPDATE SET site_origin = excluded.site_origin, store_name = excluded.store_name,
         policies = excluded.policies, feed_hash = excluded.feed_hash, read_at = excluded.read_at,
@@ -128,7 +192,17 @@ export async function storeFeed(
   const deleteOffer = guarded
     ? db.prepare(`DELETE FROM catalog_offer WHERE site_id = ? AND ${guardedExists}`).bind(store.siteId, ...guardValues)
     : db.prepare('DELETE FROM catalog_offer WHERE site_id = ?').bind(store.siteId);
-  const statements: D1PreparedStatement[] = [upsert, deleteText, deleteVariant, deleteOffer];
+  const statements: D1PreparedStatement[] = [upsert];
+  // The durable high-water table mirrors the accepted token in the same
+  // batch, so a later removeStore starts the next lifetime from it.
+  if (seqPresent && startSeq !== null) {
+    statements.push(useGen && startGeneration !== null
+      ? db.prepare('UPDATE catalog_store_seq SET accepted_seq = ? WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ? AND generation = ?')
+        .bind(startSeq, store.siteId, startSeq, startGeneration)
+      : db.prepare('UPDATE catalog_store_seq SET accepted_seq = ? WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ?')
+        .bind(startSeq, store.siteId, startSeq));
+  }
+  statements.push(deleteText, deleteVariant, deleteOffer);
   for (const offer of feed.offers) {
     const id = offerId(store.siteId, offer.storeProductId);
     const { upid, basis } = await universalProductId({ ...offer, siteId: store.siteId });
@@ -174,14 +248,19 @@ export async function storeFeed(
   return -1;
 }
 
-/** A store that is no longer listed leaves the catalog at once. */
+/** A store that is no longer listed leaves the catalog at once. The durable ordering table is never deleted: it keeps the token high-water and advances the row-lifetime generation, so a held refresh from the deleted lifetime can never commit over the next lifetime. */
 export async function removeStore(db: D1Database, siteId: string): Promise<void> {
-  await db.batch([
+  const statements: D1PreparedStatement[] = [
     db.prepare('DELETE FROM catalog_text WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)').bind(siteId),
     db.prepare('DELETE FROM catalog_variant WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)').bind(siteId),
     db.prepare('DELETE FROM catalog_offer WHERE site_id = ?').bind(siteId),
     db.prepare('DELETE FROM catalog_store WHERE site_id = ?').bind(siteId),
-  ]);
+  ];
+  if (await hasSeqTable(db)) {
+    statements.push(db.prepare(`INSERT INTO catalog_store_seq (site_id, refresh_seq, accepted_seq, generation) VALUES (?, 0, 0, 1)
+      ON CONFLICT(site_id) DO UPDATE SET generation = COALESCE(catalog_store_seq.generation, 0) + 1`).bind(siteId));
+  }
+  await db.batch(statements);
 }
 
 export type RefreshResult = { siteId: string; outcome: 'updated' | 'unchanged' | 'failed'; products?: number; error?: string };
@@ -216,17 +295,31 @@ export async function refreshStore(db: D1Database, store: ListedStore, fetcher: 
   const claimed = await claimRefreshStart(db, store);
   const baseline: StoreSnapshot | null = claimed ?? await readSnapshot(db, store.siteId);
   const startSeq: number | null = claimed && claimed.refresh_seq > 0 ? claimed.refresh_seq : null;
+  const startGeneration: number | null = claimed && typeof claimed.row_generation === 'number' ? claimed.row_generation : null;
   const baselineHash: string | null = baseline?.feed_hash ?? null;
   const baselineValidated: number | null = baseline?.validated_at ?? null;
+  const seqPresent = startSeq !== null ? await hasSeqTable(db) : false;
+  const useGen = startSeq !== null && startGeneration !== null && seqPresent;
   const fail = async (error: string): Promise<RefreshResult> => {
     // A failure records why without becoming the accepted snapshot: it sets
     // neither feed_hash/validated_at nor accepted_seq, so an earlier-started
-    // good read still in flight can still land after it.
+    // good read still in flight can still land after it. From an older row
+    // lifetime it records nothing, so it cannot stamp the recreated row.
+    if (useGen && startGeneration !== null) {
+      const seq = await readSeq(db, store.siteId);
+      if (!seq || seq.generation !== startGeneration) {
+        return { siteId: store.siteId, outcome: 'failed', error };
+      }
+    }
     if (startSeq !== null) {
-      await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
+      await db.prepare(useGen && startGeneration !== null
+        ? `INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
+        WHERE COALESCE(catalog_store.accepted_seq, 0) < ? AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), ?) = ?`
+        : `INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
         WHERE COALESCE(catalog_store.accepted_seq, 0) < ?`)
-        .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, startSeq).run();
+        .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, startSeq, ...(useGen && startGeneration !== null ? [store.siteId, startGeneration, startGeneration] : [])).run();
     } else {
       await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
@@ -257,9 +350,28 @@ export async function refreshStore(db: D1Database, store: ListedStore, fetcher: 
     // first. The token check is what orders two refreshes that share `now`:
     // recording this token as accepted must not block a refresh that
     // started later in the same second, and must not overwrite one.
+    // A refresh from an older row lifetime never advances the recreated row.
+    if (useGen && startGeneration !== null) {
+      const seq = await readSeq(db, store.siteId);
+      if (!seq || seq.generation !== startGeneration) {
+        return { siteId: store.siteId, outcome: 'unchanged' };
+      }
+    }
     if (startSeq !== null) {
-      await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL, accepted_seq = ? WHERE site_id = ? AND feed_hash = ? AND validated_at <= ? AND COALESCE(accepted_seq, 0) < ?')
-        .bind(now, now, startSeq, store.siteId, feedHash, now, startSeq).run();
+      const storeUpdate = useGen && startGeneration !== null
+        ? db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL, accepted_seq = ? WHERE site_id = ? AND feed_hash = ? AND validated_at <= ? AND COALESCE(accepted_seq, 0) < ? AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), ?) = ?')
+          .bind(now, now, startSeq, store.siteId, feedHash, now, startSeq, store.siteId, startGeneration, startGeneration)
+        : db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL, accepted_seq = ? WHERE site_id = ? AND feed_hash = ? AND validated_at <= ? AND COALESCE(accepted_seq, 0) < ?')
+          .bind(now, now, startSeq, store.siteId, feedHash, now, startSeq);
+      if (seqPresent) {
+        await db.batch([storeUpdate, useGen && startGeneration !== null
+          ? db.prepare('UPDATE catalog_store_seq SET accepted_seq = ? WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ? AND generation = ?')
+            .bind(startSeq, store.siteId, startSeq, startGeneration)
+          : db.prepare('UPDATE catalog_store_seq SET accepted_seq = ? WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ?')
+            .bind(startSeq, store.siteId, startSeq)]);
+      } else {
+        await storeUpdate.run();
+      }
     } else {
       await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL WHERE site_id = ? AND feed_hash = ? AND validated_at <= ?')
         .bind(now, now, store.siteId, feedHash, now).run();

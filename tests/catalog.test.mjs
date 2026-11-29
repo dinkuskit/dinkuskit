@@ -8,7 +8,7 @@ import { listListedStores } from '../catalog/src/listing.ts';
 import { handleRpc } from '../catalog/src/mcp.ts';
 import { VECTOR_DIMENSIONS, fuseRanks, workersAiEmbedder } from '../catalog/src/meaning.ts';
 import { matchExpression } from '../catalog/src/search.ts';
-import { recheckStores, refreshCatalog, refreshStore } from '../catalog/src/sync.ts';
+import { expireStale, recheckStores, refreshCatalog, refreshStore } from '../catalog/src/sync.ts';
 import { handleRequest } from '../catalog/src/worker.ts';
 import { categoryText, parseCategories } from '../catalog/scripts/seed-categories.mjs';
 
@@ -827,6 +827,8 @@ test('a store row stored before the refresh-order columns upgrades in place', as
   };
   const migrated = await snapshot();
   assert.deepEqual([migrated.refresh_seq, migrated.accepted_seq], [0, 0], 'the pre-change row reads back with the default token values');
+  const seededSeq = await db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.deepEqual([seededSeq.refresh_seq, seededSeq.accepted_seq, seededSeq.generation], [0, 0, 0], 'migration 0004 seeds the durable ordering row from the pre-change row');
   assert.equal(await count(), 1, 'the pre-change offer is still stored');
 
   const populated = alphaFeed();
@@ -844,4 +846,104 @@ test('a store row stored before the refresh-order columns upgrades in place', as
   const cleared = await refreshStore(db, stores[0], fetcher({ [ALPHA]: feedFor(ALPHA, 'Alpha Outfitters', []) }), 1300);
   assert.deepEqual([cleared.outcome, cleared.products], ['updated', 0]);
   assert.equal(await count(), 0, 'a later empty feed still clears an upgraded store');
+  const upgradedSeq = await db.prepare('SELECT refresh_seq, accepted_seq FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.equal(upgradedSeq.refresh_seq, 3, 'the durable counter advanced with every post-upgrade refresh');
+  assert.equal(upgradedSeq.accepted_seq, 3, 'the durable accepted token followed the store row');
+});
+test('a held refresh from a deleted store row never commits over the recreated row', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seq = async () => db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.equal((await snapshot()).validated_at, 1000);
+  assert.equal(await count(), 3);
+  // The finding's starting point: validated_at=1000, refresh_seq=9.
+  await db.prepare('UPDATE catalog_store SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  await db.prepare('UPDATE catalog_store_seq SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slowPopulated = async () => { await gate; return new Response(JSON.stringify(populated), { status: 200 }); };
+  // get_product refresh at 1600 claims token 10 and holds the populated response.
+  const held = refreshStore(db, stores[0], slowPopulated, 1600);
+  await new Promise((resolve) => setImmediate(resolve));
+  const claimed = await snapshot();
+  assert.equal(claimed.refresh_seq, 10, 'the 1600 refresh claimed token 10');
+  assert.equal(claimed.accepted_seq, 9);
+  assert.equal((await seq()).generation, 0);
+  // Search at 1601 expires and deletes the store row.
+  const gone = await expireStale(db, 1601);
+  assert.deepEqual(gone, ['site-alpha']);
+  assert.equal(await snapshot(), null, 'the store row is gone');
+  assert.equal(await count(), 0);
+  const afterDelete = await seq();
+  assert.deepEqual([afterDelete.refresh_seq, afterDelete.accepted_seq, afterDelete.generation], [10, 9, 1], 'deletion keeps the high-water and advances the generation');
+  // Scheduled refresh at 1602 recreates the row and commits the empty feed.
+  const scheduled = await refreshStore(db, stores[0], fetcher({ [ALPHA]: empty }), 1602);
+  assert.deepEqual([scheduled.outcome, scheduled.products], ['updated', 0]);
+  assert.equal(await count(), 0);
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1602);
+  assert.deepEqual([emptySnap.refresh_seq, emptySnap.accepted_seq], [11, 11], 'recreation continues the counter instead of restarting at 1');
+  const emptySeq = await seq();
+  assert.deepEqual([emptySeq.refresh_seq, emptySeq.accepted_seq, emptySeq.generation], [11, 11, 1]);
+  release();
+  const heldResult = await held;
+  assert.equal(heldResult.outcome, 'unchanged', 'the held populated response from the deleted lifetime is rejected');
+  assert.equal(await count(), 0, 'rejected response does not restore products');
+  const afterHeld = await snapshot();
+  assert.equal(afterHeld.validated_at, 1602, 'validated_at does not move backward');
+  assert.equal(afterHeld.feed_hash, emptySnap.feed_hash, 'the newer empty hash stays');
+  assert.deepEqual([afterHeld.refresh_seq, afterHeld.accepted_seq], [11, 11], 'refresh_seq and accepted_seq stay in step');
+  clock = 1602;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search still shows nothing');
+  const later = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1700);
+  assert.deepEqual([later.outcome, later.products], ['updated', 3], 'the next legitimate refresh is not blocked');
+  assert.equal(await count(), 3);
+  assert.equal((await snapshot()).validated_at, 1700);
+  const laterSeq = await seq();
+  assert.deepEqual([laterSeq.refresh_seq, laterSeq.accepted_seq], [12, 12]);
+});
+test('a held refresh from a deleted lifetime loses even when it finishes before the recreated row commits', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  await db.prepare('UPDATE catalog_store SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  await db.prepare('UPDATE catalog_store_seq SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  let releaseHeld, releaseScheduled;
+  const gateHeld = new Promise((resolve) => { releaseHeld = resolve; });
+  const gateScheduled = new Promise((resolve) => { releaseScheduled = resolve; });
+  const gatedPopulated = async () => { await gateHeld; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateScheduled; return new Response(JSON.stringify(empty), { status: 200 }); };
+  const held = refreshStore(db, stores[0], gatedPopulated, 1600);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await snapshot()).refresh_seq, 10);
+  assert.deepEqual(await expireStale(db, 1601), ['site-alpha']);
+  const scheduled = refreshStore(db, stores[0], gatedEmpty, 1602);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await snapshot()).refresh_seq, 11, 'the recreated row claimed token 11 before either feed replied');
+  releaseHeld();
+  const heldResult = await held;
+  assert.equal(heldResult.outcome, 'unchanged', 'older lifetime completion is rejected before the newer commit');
+  assert.equal(await count(), 0, 'rejected response restores no products');
+  releaseScheduled();
+  const scheduledResult = await scheduled;
+  assert.deepEqual([scheduledResult.outcome, scheduledResult.products], ['updated', 0]);
+  assert.equal(await count(), 0);
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1602);
+  assert.deepEqual([emptySnap.refresh_seq, emptySnap.accepted_seq], [11, 11]);
+  const later = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1700);
+  assert.deepEqual([later.outcome, later.products], ['updated', 3], 'later legitimate refresh still lands');
 });

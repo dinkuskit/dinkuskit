@@ -20,8 +20,60 @@ const ALLOWED_PROOF_PATHS = new Set([
   '/_emdash/api/plugins/r_3brsc2on3bu673rn/store-proof',
 ]);
 
+// Stored authority state in the bundled Worker's real D1 database.
+// Snapshots are canonical (rows sorted by their JSON form) so equality means
+// the stored rows are byte-identical. Logs carry only counts and a digest.
+const AUTHORITY_TABLES = [
+  'dinkuskit_store_connection',
+  'dinkuskit_store_identity',
+  'dinkuskit_service_grant',
+  'dinkuskit_store_key',
+  'dinkuskit_plugin_key',
+  'dinkuskit_commerce_settings',
+];
+const sha256Hex = value => createHash('sha256').update(value).digest('hex');
+
+async function snapshotD1(mf) {
+  const db = await mf.getD1Database('MERCHANT_DB');
+  const tables = {};
+  for (const table of AUTHORITY_TABLES) {
+    let rows = null;
+    try { rows = (await db.prepare(`SELECT * FROM "${table}"`).all()).results ?? []; } catch { rows = null; }
+    tables[table] = rows === null ? null : rows.map(row => JSON.stringify(row)).sort();
+  }
+  const canonical = JSON.stringify(tables);
+  const counts = Object.fromEntries(Object.entries(tables).map(([table, rows]) => [table, rows === null ? null : rows.length]));
+  return { canonical, counts, digest: createHash('sha256').update(canonical).digest('hex') };
+}
+
+function logRedactedSnapshot(label, snapshot) {
+  console.log(`[d1-redacted] ${label} counts=${JSON.stringify(snapshot.counts)} digest=${snapshot.digest.slice(0, 16)}`);
+}
+
+async function assertNoAuthorityWrites(mf, before, label) {
+  const after = await snapshotD1(mf);
+  logRedactedSnapshot(`${label} after`, after);
+  assert.deepEqual(after.counts, before.counts, `${label}: stored D1 row counts changed`);
+  assert.equal(after.canonical, before.canonical, `${label}: stored D1 authority rows changed`);
+  return after;
+}
+
+async function storedRows(mf, sql, ...binds) {
+  const db = await mf.getD1Database('MERCHANT_DB');
+  return (await db.prepare(sql).bind(...binds).all()).results ?? [];
+}
+
+// One persisted D1 directory across Worker restarts, so rotation and upgrade
+// run over the same stored rows instead of a fresh database.
+function bundledWorker(persistDir, worker) {
+  const options = convertV4MiniflareOptions({ workers: [worker] });
+  options.resourcePersistencePath = persistDir;
+  return new Miniflare(options);
+}
+
 test('the pass-service bundle connects a store and refuses a bad store key', async () => {
   const outDir = await mkdtemp(join(tmpdir(), 'dinkuskit-pass-service-'));
+  const persistDir = await mkdtemp(join(tmpdir(), 'dinkuskit-pass-persist-'));
   const wrangler = join(root, 'node_modules', '.bin', 'wrangler');
   let built;
   try {
@@ -43,8 +95,7 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
   const ownerToken = 'owner-token-0123456789abcd';
   let mf;
   try {
-    mf = new Miniflare(convertV4MiniflareOptions({
-      workers: [{
+    mf = bundledWorker(persistDir, {
         name: 'dinkuskit-pass-service', modules: true, modulesRoot: outDir, scriptPath: join(outDir, script),
         compatibilityDate: '2026-09-29', compatibilityFlags: ['nodejs_compat'],
         d1Databases: { MERCHANT_DB: 'pass' },
@@ -64,8 +115,7 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
           if (url.pathname === '/_emdash/api/plugins/plugins/store-proof' || !ALLOWED_PROOF_PATHS.has(url.pathname) || !receipt) return new Response('missing', { status: 404 });
           return Response.json(receipt);
         },
-      }],
-    }));
+    });
     const call = (path, init = {}) => mf.dispatchFetch(`${ISSUER}${path}`, init);
     const start = async install => {
       const verifier = randomBytes(32).toString('base64url');
@@ -147,11 +197,19 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
       service: secondRequest.service, site_id: secondStartBody.site_id, site_origin: STORE, callback_uri: secondRequest.callback_uri,
       code_challenge: secondRequest.code_challenge, expires_at: secondStartBody.expires_at,
     });
+    const beforeWrongOwner = await snapshotD1(mf);
+    logRedactedSnapshot('bundled wrong owner token before', beforeWrongOwner);
     const wrong = await call('/api/store-connections/consent', {
       method: 'POST', headers: { authorization: 'Bearer rotated-owner-token-00000000' },
       body: JSON.stringify({ connection_id: secondStartBody.connection_id, action: 'approve' }),
     });
     assert.deepEqual([wrong.status, await wrong.json()], [401, { error: 'invalid_owner_token' }]);
+    await assertNoAuthorityWrites(mf, beforeWrongOwner, 'bundled wrong owner token consent');
+    assert.deepEqual(
+      await storedRows(mf, 'SELECT status, consented_at FROM dinkuskit_store_connection WHERE connection_id = ?', secondStartBody.connection_id),
+      [{ status: 'pending', consented_at: null }],
+      'wrong owner token must leave the stored D1 connection pending',
+    );
     assert.equal((await call('/api/store-connections/consent', {
       method: 'POST', headers: { authorization: `Bearer ${ownerToken}` },
       body: JSON.stringify({ connection_id: secondStartBody.connection_id, action: 'approve' }),
@@ -164,19 +222,28 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
     assert.match(secondIssued.store_key, /^dk_store_/);
     // The replacement key carries the only authority: the key it replaced is refused at once.
     assert.notEqual(secondIssued.store_key, commerce.store_key);
+    assert.deepEqual(
+      (await storedRows(mf, 'SELECT key_hash FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = ?', commerce.site_id, 'commerce')).map(row => row.key_hash),
+      [sha256Hex(secondIssued.store_key)],
+      'only the replacement key hash is stored in D1',
+    );
+    const beforeReplaced = await snapshotD1(mf);
+    logRedactedSnapshot('bundled replaced key before', beforeReplaced);
     const replaced = await call('/api/store-passes', {
       method: 'POST', headers: { authorization: `Bearer ${commerce.store_key}` },
       body: JSON.stringify({ site_id: commerce.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
     });
     assert.deepEqual([replaced.status, await replaced.json()], [401, { error: 'invalid_store_key' }]);
+    await assertNoAuthorityWrites(mf, beforeReplaced, 'bundled replaced key trade');
 
     // Real secret rotation through the bundled worker: restart with a new PASS_OWNER_TOKEN.
     const rotatedToken = 'owner-token-rotated-9876543210fedcba';
     assert.notEqual(rotatedToken, ownerToken);
+    const beforeRestart = await snapshotD1(mf);
+    logRedactedSnapshot('bundled worker before persisted restart', beforeRestart);
     await mf.dispose();
     const outboundHosts = [];
-    mf = new Miniflare(convertV4MiniflareOptions({
-      workers: [{
+    mf = bundledWorker(persistDir, {
         name: 'dinkuskit-pass-service', modules: true, modulesRoot: outDir, scriptPath: join(outDir, script),
         compatibilityDate: '2026-09-29', compatibilityFlags: ['nodejs_compat'],
         d1Databases: { MERCHANT_DB: 'pass' },
@@ -197,8 +264,14 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
           if (url.pathname === '/_emdash/api/plugins/plugins/store-proof' || !ALLOWED_PROOF_PATHS.has(url.pathname) || !receipt) return new Response('missing', { status: 404 });
           return Response.json(receipt);
         },
-      }],
-    }));
+    });
+    // Restarting the upgraded bundled Worker over the persisted D1 database
+    // preserves existing connections, keys and settings byte-identical.
+    assert.equal((await call('/.well-known/jwks.json')).status, 200);
+    const afterRestart = await snapshotD1(mf);
+    logRedactedSnapshot('bundled worker after persisted restart', afterRestart);
+    assert.deepEqual(afterRestart.counts, beforeRestart.counts, 'restart must not add or drop authority rows');
+    assert.equal(afterRestart.canonical, beforeRestart.canonical, 'existing connections, keys and settings must be byte-identical after restart');
     const rotatedStart = async () => {
       const verifier = randomBytes(32).toString('base64url');
       const request = {
@@ -217,6 +290,8 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
     };
     // The rotated-out token is rejected for approval and settings writes; the new token works.
     const pending = await rotatedStart();
+    const beforeRotatedOut = await snapshotD1(mf);
+    logRedactedSnapshot('bundled rotated-out owner token before', beforeRotatedOut);
     const staleConsent = await call('/api/store-connections/consent', {
       method: 'POST', headers: { authorization: `Bearer ${ownerToken}` },
       body: JSON.stringify({ connection_id: pending.body.connection_id, action: 'approve' }),
@@ -227,6 +302,17 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
       body: JSON.stringify({ site_id: pending.body.site_id, shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
     });
     assert.deepEqual([staleSettings.status, await staleSettings.json()], [401, { error: 'invalid_owner_token' }]);
+    await assertNoAuthorityWrites(mf, beforeRotatedOut, 'bundled rotated-out owner token consent and settings');
+    assert.deepEqual(
+      await storedRows(mf, 'SELECT status, consented_at FROM dinkuskit_store_connection WHERE connection_id = ?', pending.body.connection_id),
+      [{ status: 'pending', consented_at: null }],
+      'rotated-out token must leave the stored D1 connection pending',
+    );
+    assert.deepEqual(
+      await storedRows(mf, 'SELECT shipping_mode, shipping_minor, shipping_revision FROM dinkuskit_commerce_settings WHERE site_id = ?', pending.body.site_id),
+      [{ shipping_mode: 'flat', shipping_minor: 500, shipping_revision: 1 }],
+      'rotated-out token must not change the stored D1 settings row',
+    );
     assert.equal((await call('/api/store-connections/consent', {
       method: 'POST', headers: { authorization: `Bearer ${rotatedToken}` },
       body: JSON.stringify({ connection_id: pending.body.connection_id, action: 'approve' }),
@@ -264,6 +350,13 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
       method: 'POST', headers: { authorization: `Bearer ${rotatedIssued.store_key}` },
       body: JSON.stringify({ site_id: rotatedIssued.site_id }),
     })).status, 200);
+    assert.deepEqual(
+      await storedRows(mf, 'SELECT key_hash FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = ?', rotatedIssued.site_id, 'commerce'),
+      [],
+      'cancel must delete the stored D1 plugin key',
+    );
+    const beforeCancelled = await snapshotD1(mf);
+    logRedactedSnapshot('bundled cancelled key before', beforeCancelled);
     const cancelledTrade = await call('/api/store-passes', {
       method: 'POST', headers: { authorization: `Bearer ${rotatedIssued.store_key}` },
       body: JSON.stringify({ site_id: rotatedIssued.site_id, scope: 'store:connection', audience: 'dinkuskit' }),
@@ -271,6 +364,7 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
     assert.deepEqual([cancelledTrade.status, await cancelledTrade.json()], [401, { error: 'invalid_store_key' }]);
     const cancelledRead = await call('/api/store-connection', { headers: { authorization: `Bearer ${rotatedPass.access_token}` } });
     assert.deepEqual([cancelledRead.status, await cancelledRead.json()], [401, { error: 'invalid_pass' }]);
+    await assertNoAuthorityWrites(mf, beforeCancelled, 'bundled cancelled key trade and pass read');
     // Reconnecting mints a fresh key; the cancelled one acquires no new authority.
     const reconnect = await rotatedStart();
     assert.equal((await call('/api/store-connections/consent', {
@@ -282,11 +376,14 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
     })).json();
     assert.match(reconnected.store_key, /^dk_store_/);
     assert.notEqual(reconnected.store_key, rotatedIssued.store_key);
+    const beforeStaleAgain = await snapshotD1(mf);
+    logRedactedSnapshot('bundled cancelled key after reconnect before', beforeStaleAgain);
     const staleAgain = await call('/api/store-passes', {
       method: 'POST', headers: { authorization: `Bearer ${rotatedIssued.store_key}` },
       body: JSON.stringify({ site_id: rotatedIssued.site_id, scope: 'store:connection', audience: 'dinkuskit' }),
     });
     assert.deepEqual([staleAgain.status, await staleAgain.json()], [401, { error: 'invalid_store_key' }]);
+    await assertNoAuthorityWrites(mf, beforeStaleAgain, 'bundled cancelled key after reconnect');
     assert.equal((await call('/api/store-passes', {
       method: 'POST', headers: { authorization: `Bearer ${reconnected.store_key}` },
       body: JSON.stringify({ site_id: reconnected.site_id, scope: 'store:connection', audience: 'dinkuskit' }),
@@ -294,5 +391,6 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
   } finally {
     await mf?.dispose();
     await rm(outDir, { recursive: true, force: true });
+    await rm(persistDir, { recursive: true, force: true });
   }
 });

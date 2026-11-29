@@ -15,19 +15,21 @@ const isWaiting = simulation.gate === 'WAITING_FOR_HUMAN';
 <section class="sandbox-surface" data-sandbox-surface data-sandbox-status={isApproved ? 'approved' : isRejected ? 'rejected' : 'WAITING_FOR_HUMAN'} aria-labelledby="sandbox-plan-heading">
   <p class="sandbox-badge">Disposable sandbox twin. Zero live credentials, zero real payments, zero network side effects. Nothing here touches live stores, D1, Stripe, or Ship.</p>
   <h2 id="sandbox-plan-heading">Plan Surface: {simulation.title}</h2>
-  <ol>
-    {simulation.plan.map(step => <li><strong>{step.plugin}: {step.action}</strong> - {step.summary}</li>)}
-  </ol>
-  <h3>Trace Panel: plugin calls in order</h3>
-  <ol class="sandbox-trace">
-    {simulation.trace.map(entry => <li><strong>{entry.plugin}: {entry.action}</strong> - {entry.detail}</li>)}
-  </ol>
-  <h3>Invariants verified in this dry run</h3>
-  <ul>
-    {simulation.invariants.map(invariant => <li>{invariant}</li>)}
-  </ul>
+  <div data-sandbox-content>
+    <ol>
+      {simulation.plan.map(step => <li><strong>{step.plugin}: {step.action}</strong> - {step.summary}</li>)}
+    </ol>
+    <h3>Trace Panel: plugin calls in order</h3>
+    <ol class="sandbox-trace">
+      {simulation.trace.map(entry => <li><strong>{entry.plugin}: {entry.action}</strong> - {entry.detail}</li>)}
+    </ol>
+    <h3>Invariants verified in this dry run</h3>
+    <ul>
+      {simulation.invariants.map(invariant => <li>{invariant}</li>)}
+    </ul>
+  </div>
   <div class="sandbox-gate" role="status" data-sandbox-gate>
-    <p>Status: <strong data-sandbox-status-text>{isApproved ? 'approved' : isRejected ? 'rejected' : 'WAITING_FOR_HUMAN'}</strong>{!isApproved && !isRejected ? '. Nothing has committed yet.' : isApproved ? '. The sandboxed twin committed.' : '. The sandboxed twin was not committed.'}</p>
+    <p>Status: <strong data-sandbox-status-text>{isApproved ? 'approved' : isRejected ? 'rejected' : 'WAITING_FOR_HUMAN'}</strong><span data-sandbox-status-suffix>{!isApproved && !isRejected ? '. Nothing has committed yet.' : isApproved ? '. The sandboxed twin committed.' : '. The sandboxed twin was not committed.'}</span></p>
     {isWaiting ? (
       <p class="sandbox-gate-actions">
         <button type="button" data-sandbox-approve>Approve simulation</button>
@@ -35,19 +37,34 @@ const isWaiting = simulation.gate === 'WAITING_FOR_HUMAN';
       </p>
     ) : null}
     <p><button type="button" data-sandbox-reset>Reset sandbox to empty</button></p>
+    <p data-sandbox-restart-wrap hidden><button type="button" data-sandbox-restart>Simulate a Dinkus Run</button></p>
   </div>
   <p data-sandbox-empty-note hidden>The sandbox is empty again. Press Simulate a Dinkus Run to run it once more.</p>
 </section>
 <script>
-  // Gate demo: Approve/Reject flip only the twin's own status text, and Reset
-  // clears the surface back to the empty state. No fetch, no writes anywhere.
+  // Gate demo: Approve/Reject flip only the twin's own full status message,
+  // and Reset clears the surface back to the empty state with a restart
+  // control. No fetch, no writes anywhere.
   const surface = document.querySelector<HTMLElement>('[data-sandbox-surface]');
   const statusText = document.querySelector<HTMLElement>('[data-sandbox-status-text]');
+  const statusSuffix = document.querySelector<HTMLElement>('[data-sandbox-status-suffix]');
   const gate = document.querySelector<HTMLElement>('[data-sandbox-gate]');
+  const content = document.querySelector<HTMLElement>('[data-sandbox-content]');
   const emptyNote = document.querySelector<HTMLElement>('[data-sandbox-empty-note]');
-  const setStatus = (status: string) => {
+  const restartWrap = document.querySelector<HTMLElement>('[data-sandbox-restart-wrap]');
+  // One place owns the whole status message so the label and its
+  // explanatory suffix never drift apart; mirrors the SSR branches above.
+  const STATUS_MESSAGES = {
+    WAITING_FOR_HUMAN: { label: 'WAITING_FOR_HUMAN', suffix: '. Nothing has committed yet.' },
+    approved: { label: 'approved', suffix: '. The sandboxed twin committed.' },
+    rejected: { label: 'rejected', suffix: '. The sandboxed twin was not committed.' },
+    empty: { label: 'empty', suffix: '. Nothing has committed yet.' },
+  } as const;
+  const setStatus = (status: keyof typeof STATUS_MESSAGES) => {
+    const message = STATUS_MESSAGES[status];
     if (surface) surface.dataset.sandboxStatus = status;
-    if (statusText) statusText.textContent = status;
+    if (statusText) statusText.textContent = message.label;
+    if (statusSuffix) statusSuffix.textContent = message.suffix;
   };
   document.querySelector('[data-sandbox-approve]')?.addEventListener('click', () => {
     setStatus('approved');
@@ -59,9 +76,17 @@ const isWaiting = simulation.gate === 'WAITING_FOR_HUMAN';
   });
   document.querySelector('[data-sandbox-reset]')?.addEventListener('click', () => {
     setStatus('empty');
-    surface?.querySelectorAll('h2, h3, ol, ul').forEach(node => node.remove());
+    // Keep #sandbox-plan-heading in place so aria-labelledby stays valid;
+    // only the simulation contents are hidden.
+    content?.setAttribute('hidden', '');
     emptyNote?.removeAttribute('hidden');
+    restartWrap?.removeAttribute('hidden');
     gate?.querySelector('.sandbox-gate-actions')?.remove();
+  });
+  // Restart cleanly: a fresh reload re-renders the active scenario with
+  // fresh controls and the waiting state.
+  document.querySelector('[data-sandbox-restart]')?.addEventListener('click', () => {
+    location.reload();
   });
 </script>
 <style>

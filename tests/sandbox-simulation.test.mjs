@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 import {
   SCENARIOS,
@@ -22,6 +23,166 @@ const sandboxPageSource = readFileSync(new URL('../src/pages/sandbox.astro', imp
 const simulatorSource = readFileSync(new URL('../src/components/SandboxSimulator.astro', import.meta.url), 'utf8');
 const yourStoresSource = readFileSync(new URL('../src/components/account/YourStores.astro', import.meta.url), 'utf8');
 const startAccountSource = readFileSync(new URL('../src/components/StartAccount.astro', import.meta.url), 'utf8');
+
+// Minimal DOM stand-in so the component's own inline script runs unmodified
+// (minus its TypeScript annotations) against the waiting-state markup.
+class FakeElement {
+  constructor(tagName, { attrs = {}, className = '', text = '' } = {}) {
+    this.tagName = tagName.toUpperCase();
+    this.dataset = {};
+    this.attributes = new Map(Object.entries(attrs));
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.listeners = new Map();
+    this.removed = false;
+    this.parentNode = null;
+  }
+
+  get id() {
+    return this.attributes.get('id') ?? '';
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+
+  hasAttribute(name) {
+    return this.attributes.has(name);
+  }
+
+  addEventListener(type, listener) {
+    const listeners = this.listeners.get(type) ?? [];
+    listeners.push(listener);
+    this.listeners.set(type, listeners);
+  }
+
+  click() {
+    for (const listener of this.listeners.get('click') ?? []) {
+      listener({ type: 'click' });
+    }
+  }
+
+  append(...nodes) {
+    for (const node of nodes) {
+      node.parentNode = this;
+      this.children.push(node);
+    }
+  }
+
+  remove() {
+    this.removed = true;
+    if (this.parentNode) {
+      this.parentNode.children = this.parentNode.children.filter((child) => child !== this);
+    }
+    this.parentNode = null;
+  }
+
+  querySelector(selector) {
+    return queryFakeElementAll(this, selector)[0] ?? null;
+  }
+
+  querySelectorAll(selector) {
+    return queryFakeElementAll(this, selector);
+  }
+}
+
+function matchesFakeSelector(element, selector) {
+  const trimmed = selector.trim();
+  if (trimmed.startsWith('[')) {
+    const inner = trimmed.slice(1, -1);
+    const separator = inner.indexOf('=');
+    if (separator === -1) {
+      return element.hasAttribute(inner);
+    }
+    const name = inner.slice(0, separator);
+    const value = inner.slice(separator + 1).replace(/^["']|["']$/g, '');
+    return element.getAttribute(name) === value;
+  }
+  if (trimmed.startsWith('#')) {
+    return element.id === trimmed.slice(1);
+  }
+  if (trimmed.startsWith('.')) {
+    return element.className.split(/\s+/).includes(trimmed.slice(1));
+  }
+  return element.tagName === trimmed.toUpperCase();
+}
+
+function queryFakeElementAll(rootElement, selector) {
+  const found = [];
+  const walk = (node) => {
+    for (const child of node.children) {
+      if (matchesFakeSelector(child, selector)) {
+        found.push(child);
+      }
+      walk(child);
+    }
+  };
+  walk(rootElement);
+  return found;
+}
+
+function bootSandboxDom() {
+  const root = new FakeElement('body');
+  const surface = new FakeElement('section', {
+    attrs: { 'data-sandbox-surface': '', 'aria-labelledby': 'sandbox-plan-heading' },
+    className: 'sandbox-surface',
+  });
+  surface.dataset.sandboxStatus = 'WAITING_FOR_HUMAN';
+  const heading = new FakeElement('h2', { attrs: { id: 'sandbox-plan-heading' }, text: 'Plan Surface: Sandbox twin' });
+  const content = new FakeElement('div', { attrs: { 'data-sandbox-content': '' } });
+  content.append(new FakeElement('ol'), new FakeElement('h3'), new FakeElement('ol'), new FakeElement('h3'), new FakeElement('ul'));
+  const gate = new FakeElement('div', { attrs: { 'data-sandbox-gate': '' }, className: 'sandbox-gate' });
+  const statusParagraph = new FakeElement('p');
+  const statusText = new FakeElement('strong', { attrs: { 'data-sandbox-status-text': '' }, text: 'WAITING_FOR_HUMAN' });
+  const statusSuffix = new FakeElement('span', { attrs: { 'data-sandbox-status-suffix': '' }, text: '. Nothing has committed yet.' });
+  statusParagraph.append(statusText, statusSuffix);
+  const actions = new FakeElement('p', { className: 'sandbox-gate-actions' });
+  const approve = new FakeElement('button', { attrs: { 'data-sandbox-approve': '' }, text: 'Approve simulation' });
+  const reject = new FakeElement('button', { attrs: { 'data-sandbox-reject': '' }, text: 'Reject simulation' });
+  actions.append(approve, reject);
+  const reset = new FakeElement('button', { attrs: { 'data-sandbox-reset': '' }, text: 'Reset sandbox to empty' });
+  const restartWrap = new FakeElement('p', { attrs: { 'data-sandbox-restart-wrap': '', hidden: '' } });
+  const restart = new FakeElement('button', { attrs: { 'data-sandbox-restart': '' }, text: 'Simulate a Dinkus Run' });
+  restartWrap.append(restart);
+  gate.append(statusParagraph, actions, reset, restartWrap);
+  const emptyNote = new FakeElement('p', {
+    attrs: { 'data-sandbox-empty-note': '', hidden: '' },
+    text: 'The sandbox is empty again. Press Simulate a Dinkus Run to run it once more.',
+  });
+  surface.append(heading, content, gate, emptyNote);
+  root.append(surface);
+
+  const locationState = { reloads: 0 };
+  const document = {
+    querySelector: (selector) => root.querySelector(selector),
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
+  };
+  const location = {
+    reload: () => {
+      locationState.reloads += 1;
+    },
+  };
+
+  const scriptMatch = simulatorSource.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'simulator inline script block exists');
+  const scriptBody = scriptMatch[1]
+    .replace(/document\.querySelector<\w+>/g, 'document.querySelector')
+    .replace(/\(status: [^)]+\)/, '(status)')
+    .replace(/\s+as const;/g, ';');
+  assert.doesNotMatch(scriptBody, /<HTMLElement>|keyof|as const/, 'script type annotations stripped for the vm run');
+  runInNewContext(scriptBody, { document, location }, { filename: 'SandboxSimulator.script.js' });
+
+  return { root, surface, heading, content, gate, statusText, statusSuffix, actions, approve, reject, reset, restart, restartWrap, emptyNote, locationState };
+}
 
 test('storefront triad: order total equals test capture and the test label voids to zero', () => {
   const simulation = simulateScenario('storefront-triad');
@@ -150,6 +311,77 @@ test('engine performs zero network calls and never mutates a live store', () => 
   assert.doesNotMatch(engineSource, /stripe|authorize\.net|usps/i, 'engine must not name a live processor or carrier');
   assert.doesNotMatch(engineSource, /process\.env|SECRET|PASSWORD|TOKEN/, 'engine must not read credentials');
   assert.ok(engineSource.includes('sandbox-'), 'engine only uses sandbox fixture ids');
+});
+
+test('approve updates the full status message with no stale suffix', () => {
+  const dom = bootSandboxDom();
+  assert.equal(dom.statusText.textContent, 'WAITING_FOR_HUMAN');
+  assert.equal(dom.statusSuffix.textContent, '. Nothing has committed yet.');
+
+  dom.approve.click();
+
+  assert.equal(dom.statusText.textContent, 'approved');
+  assert.equal(dom.statusSuffix.textContent, '. The sandboxed twin committed.');
+  assert.equal(dom.surface.dataset.sandboxStatus, 'approved');
+  const statusMessage = `${dom.statusText.textContent}${dom.statusSuffix.textContent}`;
+  assert.equal(statusMessage, 'approved. The sandboxed twin committed.');
+  assert.doesNotMatch(statusMessage, /Nothing has committed yet/);
+  assert.equal(dom.actions.removed, true, 'approval removes the gate actions');
+});
+
+test('reject updates the full status message cleanly', () => {
+  const dom = bootSandboxDom();
+
+  dom.reject.click();
+
+  assert.equal(dom.statusText.textContent, 'rejected');
+  assert.equal(dom.statusSuffix.textContent, '. The sandboxed twin was not committed.');
+  assert.equal(dom.surface.dataset.sandboxStatus, 'rejected');
+  const statusMessage = `${dom.statusText.textContent}${dom.statusSuffix.textContent}`;
+  assert.equal(statusMessage, 'rejected. The sandboxed twin was not committed.');
+  assert.doesNotMatch(statusMessage, /Nothing has committed yet/);
+  assert.equal(dom.actions.removed, true, 'rejection removes the gate actions');
+});
+
+test('reset preserves the accessible label and exposes a working restart control', () => {
+  const dom = bootSandboxDom();
+  dom.approve.click();
+  dom.reset.click();
+
+  assert.equal(dom.surface.dataset.sandboxStatus, 'empty');
+  assert.equal(dom.statusText.textContent, 'empty');
+  assert.equal(dom.surface.getAttribute('aria-labelledby'), 'sandbox-plan-heading');
+  assert.equal(dom.heading.id, 'sandbox-plan-heading');
+  assert.equal(dom.heading.removed, false, 'reset keeps the labelled heading in the document');
+  assert.equal(dom.root.querySelector('#sandbox-plan-heading'), dom.heading, 'aria-labelledby still resolves after reset');
+  assert.equal(dom.content.hasAttribute('hidden'), true, 'reset hides the simulation contents');
+  assert.equal(dom.emptyNote.hasAttribute('hidden'), false, 'reset shows the empty note');
+  assert.equal(dom.restartWrap.hasAttribute('hidden'), false, 'reset reveals the restart control');
+  assert.equal(dom.restart.textContent, 'Simulate a Dinkus Run');
+
+  dom.restart.click();
+  assert.equal(dom.locationState.reloads, 1, 'restart reloads the active scenario with fresh controls');
+});
+
+test('status message source keeps SSR and client copy in lockstep', () => {
+  assert.match(simulatorSource, /data-sandbox-status-suffix/, 'status suffix lives in its own element');
+  assert.match(simulatorSource, /STATUS_MESSAGES = \{/, 'one client-side message table owns every state');
+  assert.match(simulatorSource, /WAITING_FOR_HUMAN: \{ label: 'WAITING_FOR_HUMAN', suffix: '\. Nothing has committed yet\.' \}/);
+  assert.match(simulatorSource, /approved: \{ label: 'approved', suffix: '\. The sandboxed twin committed\.' \}/);
+  assert.match(simulatorSource, /rejected: \{ label: 'rejected', suffix: '\. The sandboxed twin was not committed\.' \}/);
+  assert.match(simulatorSource, /empty: \{ label: 'empty', suffix: '\. Nothing has committed yet\.' \}/);
+  assert.match(simulatorSource, /statusSuffix\) statusSuffix\.textContent = message\.suffix;/, 'every transition writes the suffix too');
+  // The SSR branch renders the same three suffixes the table uses.
+  assert.match(simulatorSource, /data-sandbox-status-suffix>\{!isApproved && !isRejected \? '\. Nothing has committed yet\.' : isApproved \? '\. The sandboxed twin committed\.' : '\. The sandboxed twin was not committed\.'\}/);
+});
+
+test('reset source keeps the labelled heading and ships a real restart button', () => {
+  assert.doesNotMatch(simulatorSource, /querySelectorAll\('h2, h3, ol, ul'\)/, 'reset no longer removes the section heading');
+  assert.match(simulatorSource, /content\?\.setAttribute\('hidden', ''\)/, 'reset hides contents instead of deleting the heading');
+  assert.match(simulatorSource, /data-sandbox-restart-wrap hidden/, 'restart control starts hidden');
+  assert.match(simulatorSource, /<button type="button" data-sandbox-restart>Simulate a Dinkus Run<\/button>/);
+  assert.match(simulatorSource, /restartWrap\?\.removeAttribute\('hidden'\)/, 'reset reveals the restart control');
+  assert.match(simulatorSource, /location\.reload\(\);/, 'restart re-renders the active scenario');
 });
 
 test('sandbox surface exposes the plan, trace, gate, and reset without live wiring', () => {

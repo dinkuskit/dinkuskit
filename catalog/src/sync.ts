@@ -16,6 +16,7 @@ export const LIVE_SECONDS = 30;
 const LIVE_STORES = 8, LIVE_TIMEOUT_MS = 3000;
 
 export type ListedStore = { siteId: string; siteOrigin: string };
+export type StoreSnapshot = { feed_hash: string | null; validated_at: number | null };
 export type StoredVariant = {
   id: string; storeItemId: string; title: string; options: { name: string; label: string }[]; priceMinor: number; sellable: boolean;
 };
@@ -25,40 +26,102 @@ async function sha256(text: string): Promise<string> {
   return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** Writes one store's feed over what the catalog held for that store. */
-export async function storeFeed(db: D1Database, store: ListedStore, feed: ParsedFeed, feedHash: string, now: number): Promise<number> {
-  const statements: D1PreparedStatement[] = [
-    db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error)
+/** The store row as the in-flight read saw it, before the fetch replied. */
+async function readSnapshot(db: D1Database, siteId: string): Promise<StoreSnapshot | null> {
+  const row = await db.prepare('SELECT feed_hash, validated_at FROM catalog_store WHERE site_id = ?')
+    .bind(siteId).first<StoreSnapshot>();
+  return row ?? null;
+}
+
+/**
+ * Writes one store's feed over what the catalog held for that store.
+ * When `baseline` is given (the row as the in-flight read saw it before the
+ * fetch replied), the whole snapshot wins only if nothing newer was accepted
+ * meanwhile: the store row moves solely when the row still equals `baseline`,
+ * and every offer/text/variant write rides on that row holding the new
+ * `feedHash`/`now` inside the same batch. A stale completion therefore
+ * touches nothing and returns -1 so the caller can leave the newer snapshot
+ * (and `validated_at`) untouched.
+ */
+export async function storeFeed(
+  db: D1Database, store: ListedStore, feed: ParsedFeed, feedHash: string, now: number,
+  baseline?: StoreSnapshot | null,
+): Promise<number> {
+  const guarded = baseline !== undefined;
+  const baselineHash: string | null = baseline?.feed_hash ?? null;
+  const baselineValidated: number | null = baseline?.validated_at ?? null;
+  const guardedExists = `EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ?)`;
+  // Build the store-row statement, with the baseline gate when guarded.
+  const upsert = guarded
+    ? db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+      ON CONFLICT(site_id) DO UPDATE SET site_origin = excluded.site_origin, store_name = excluded.store_name,
+        policies = excluded.policies, feed_hash = excluded.feed_hash, read_at = excluded.read_at,
+        validated_at = excluded.validated_at, changed_at = excluded.changed_at, last_error = NULL
+      WHERE catalog_store.feed_hash IS ? AND catalog_store.validated_at IS ?`)
+        .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now, baselineHash, baselineValidated)
+    : db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
       ON CONFLICT(site_id) DO UPDATE SET site_origin = excluded.site_origin, store_name = excluded.store_name,
         policies = excluded.policies, feed_hash = excluded.feed_hash, read_at = excluded.read_at,
         validated_at = excluded.validated_at, changed_at = excluded.changed_at, last_error = NULL`)
-      .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now),
-    db.prepare('DELETE FROM catalog_text WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)').bind(store.siteId),
-    db.prepare('DELETE FROM catalog_variant WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)').bind(store.siteId),
-    db.prepare('DELETE FROM catalog_offer WHERE site_id = ?').bind(store.siteId),
-  ];
+        .bind(store.siteId, store.siteOrigin, feed.storeName, JSON.stringify(feed.policies), feedHash, now, now, now);
+  const deleteText = guarded
+    ? db.prepare(`DELETE FROM catalog_text WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)
+        AND ${guardedExists}`).bind(store.siteId, store.siteId, feedHash, now)
+    : db.prepare('DELETE FROM catalog_text WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)').bind(store.siteId);
+  const deleteVariant = guarded
+    ? db.prepare(`DELETE FROM catalog_variant WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)
+        AND ${guardedExists}`).bind(store.siteId, store.siteId, feedHash, now)
+    : db.prepare('DELETE FROM catalog_variant WHERE offer_id IN (SELECT offer_id FROM catalog_offer WHERE site_id = ?)').bind(store.siteId);
+  const deleteOffer = guarded
+    ? db.prepare(`DELETE FROM catalog_offer WHERE site_id = ? AND ${guardedExists}`).bind(store.siteId, store.siteId, feedHash, now)
+    : db.prepare('DELETE FROM catalog_offer WHERE site_id = ?').bind(store.siteId);
+  const statements: D1PreparedStatement[] = [upsert, deleteText, deleteVariant, deleteOffer];
   for (const offer of feed.offers) {
     const id = offerId(store.siteId, offer.storeProductId);
     const { upid, basis } = await universalProductId({ ...offer, siteId: store.siteId });
     const variants: StoredVariant[] = [];
     for (const variant of offer.variants) variants.push({ ...variant, id: await variantId(store.siteId, variant.storeItemId) });
     const prices = variants.map(variant => variant.priceMinor);
-    statements.push(
-      db.prepare(`INSERT INTO catalog_offer (offer_id, upid, upid_basis, site_id, store_product_id, title, description, url, brand, gtin, mpn,
+    const guardValues: [string, string, number] = [store.siteId, feedHash, now];
+    if (guarded) {
+      statements.push(
+        db.prepare(`INSERT INTO catalog_offer (offer_id, upid, upid_basis, site_id, store_product_id, title, description, url, brand, gtin, mpn,
           images, options, variants, highlights, price_min, price_max, currency, sellable, updated_at, category_id, category_name)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .bind(id, upid, basis, store.siteId, offer.storeProductId, offer.title, offer.description, offer.url, offer.brand, offer.gtin, offer.mpn,
-          JSON.stringify(offer.images), JSON.stringify(offer.options), JSON.stringify(variants), JSON.stringify(offer.highlights),
-          Math.min(...prices), Math.max(...prices), offer.currency, variants.some(variant => variant.sellable) ? 1 : 0, now,
-          offer.category?.id ?? null, offer.category?.name ?? null),
-      db.prepare('INSERT INTO catalog_text (offer_id, title, brand, body) VALUES (?, ?, ?, ?)')
-        .bind(id, offer.title, offer.brand ?? '', [offer.description, ...offer.highlights, ...offer.options.flatMap(option => option.values)].join(' ')),
-      ...variants.map(variant => db.prepare('INSERT OR REPLACE INTO catalog_variant (variant_id, offer_id) VALUES (?, ?)').bind(variant.id, id)),
-    );
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guardedExists}`)
+          .bind(id, upid, basis, store.siteId, offer.storeProductId, offer.title, offer.description, offer.url, offer.brand, offer.gtin, offer.mpn,
+            JSON.stringify(offer.images), JSON.stringify(offer.options), JSON.stringify(variants), JSON.stringify(offer.highlights),
+            Math.min(...prices), Math.max(...prices), offer.currency, variants.some(variant => variant.sellable) ? 1 : 0, now,
+            offer.category?.id ?? null, offer.category?.name ?? null, ...guardValues),
+        db.prepare(`INSERT INTO catalog_text (offer_id, title, brand, body) SELECT ?, ?, ?, ? WHERE ${guardedExists}`)
+          .bind(id, offer.title, offer.brand ?? '', [offer.description, ...offer.highlights, ...offer.options.flatMap(option => option.values)].join(' '), ...guardValues),
+        ...variants.map(variant => db.prepare(`INSERT OR REPLACE INTO catalog_variant (variant_id, offer_id) SELECT ?, ? WHERE ${guardedExists}`)
+          .bind(variant.id, id, ...guardValues)),
+      );
+    } else {
+      statements.push(
+        db.prepare(`INSERT INTO catalog_offer (offer_id, upid, upid_basis, site_id, store_product_id, title, description, url, brand, gtin, mpn,
+          images, options, variants, highlights, price_min, price_max, currency, sellable, updated_at, category_id, category_name)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .bind(id, upid, basis, store.siteId, offer.storeProductId, offer.title, offer.description, offer.url, offer.brand, offer.gtin, offer.mpn,
+            JSON.stringify(offer.images), JSON.stringify(offer.options), JSON.stringify(variants), JSON.stringify(offer.highlights),
+            Math.min(...prices), Math.max(...prices), offer.currency, variants.some(variant => variant.sellable) ? 1 : 0, now,
+            offer.category?.id ?? null, offer.category?.name ?? null),
+        db.prepare('INSERT INTO catalog_text (offer_id, title, brand, body) VALUES (?, ?, ?, ?)')
+          .bind(id, offer.title, offer.brand ?? '', [offer.description, ...offer.highlights, ...offer.options.flatMap(option => option.values)].join(' ')),
+        ...variants.map(variant => db.prepare('INSERT OR REPLACE INTO catalog_variant (variant_id, offer_id) VALUES (?, ?)').bind(variant.id, id)),
+      );
+    }
   }
   await db.batch(statements);
-  return feed.offers.length;
+  if (!guarded) return feed.offers.length;
+  // The batch is atomic: the offers moved only if the store row now holds this
+  // snapshot. A stale completion left the newer row in place.
+  const after = await readSnapshot(db, store.siteId);
+  if (!after) return -1;
+  if (after.feed_hash === feedHash && after.validated_at === now) return feed.offers.length;
+  return -1;
 }
 
 /** A store that is no longer listed leaves the catalog at once. */
@@ -92,12 +155,19 @@ export async function expireStale(db: D1Database, now: number, meaning?: Meaning
 /**
  * Reads one store's feed. A store that cannot be read keeps its last good products, for
  * at most FRESH_SECONDS since its last good read, and records why.
+ * The row is read before the fetch and every write carries that row as a
+ * compare-and-swap gate, so an older in-flight response never overwrites a
+ * newer accepted snapshot or moves `validated_at` backward.
  */
 export async function refreshStore(db: D1Database, store: ListedStore, fetcher: typeof fetch, now: number, timeoutMs = FEED_TIMEOUT_MS): Promise<RefreshResult> {
+  const baseline = await readSnapshot(db, store.siteId);
+  const baselineHash: string | null = baseline?.feed_hash ?? null;
+  const baselineValidated: number | null = baseline?.validated_at ?? null;
   const fail = async (error: string): Promise<RefreshResult> => {
     await db.prepare(`INSERT INTO catalog_store (site_id, site_origin, store_name, read_at, last_error) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error`)
-      .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error).run();
+      ON CONFLICT(site_id) DO UPDATE SET read_at = excluded.read_at, last_error = excluded.last_error
+      WHERE catalog_store.feed_hash IS ? AND catalog_store.validated_at IS ?`)
+      .bind(store.siteId, store.siteOrigin, new URL(store.siteOrigin).hostname, now, error, baselineHash, baselineValidated).run();
     return { siteId: store.siteId, outcome: 'failed', error };
   };
   let text: string;
@@ -117,14 +187,17 @@ export async function refreshStore(db: D1Database, store: ListedStore, fetcher: 
   const known = await db.prepare('SELECT feed_hash FROM catalog_store WHERE site_id = ? AND site_origin = ?')
     .bind(store.siteId, store.siteOrigin).first<{ feed_hash: string | null }>();
   if (known?.feed_hash === feedHash) {
-    await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL WHERE site_id = ?').bind(now, now, store.siteId).run();
+    await db.prepare('UPDATE catalog_store SET read_at = ?, validated_at = ?, last_error = NULL WHERE site_id = ? AND feed_hash IS ? AND validated_at IS ?')
+      .bind(now, now, store.siteId, baselineHash, baselineValidated).run();
     return { siteId: store.siteId, outcome: 'unchanged' };
   }
   let body: unknown;
   try { body = JSON.parse(text); } catch { return fail('feed_not_json'); }
   const feed = parseAgentCatalogFeed(body, store.siteOrigin);
   if ('error' in feed) return fail(feed.error);
-  return { siteId: store.siteId, outcome: 'updated', products: await storeFeed(db, store, feed, feedHash, now) };
+  const products = await storeFeed(db, store, feed, feedHash, now, baseline);
+  if (products === -1) return { siteId: store.siteId, outcome: 'unchanged' };
+  return { siteId: store.siteId, outcome: 'updated', products };
 }
 
 /** One pass over every listed store; stores that left the list are removed. With `meaning`, search vectors and categories follow. */

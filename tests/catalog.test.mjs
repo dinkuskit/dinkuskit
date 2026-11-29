@@ -8,7 +8,7 @@ import { listListedStores } from '../catalog/src/listing.ts';
 import { handleRpc } from '../catalog/src/mcp.ts';
 import { VECTOR_DIMENSIONS, fuseRanks, workersAiEmbedder } from '../catalog/src/meaning.ts';
 import { matchExpression } from '../catalog/src/search.ts';
-import { recheckStores, refreshCatalog } from '../catalog/src/sync.ts';
+import { recheckStores, refreshCatalog, refreshStore } from '../catalog/src/sync.ts';
 import { handleRequest } from '../catalog/src/worker.ts';
 import { categoryText, parseCategories } from '../catalog/scripts/seed-categories.mjs';
 
@@ -588,4 +588,84 @@ not a category line
 `);
   assert.deepEqual(rows, [{ id: 'aa', name: 'Apparel & Accessories' }, { id: 'aa-1-13', name: 'Apparel & Accessories > Clothing > Clothing Tops' }]);
   assert.equal(categoryText(rows[1].name), 'title: Clothing Tops | text: Apparel & Accessories > Clothing > Clothing Tops');
+});
+
+test('a delayed refresh cannot relist a catalog the merchant turned off, and a later re-enable does', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  clock = 1000;
+  const beforeValidate = (await snapshot()).validated_at;
+  assert.equal(beforeValidate, 1000);
+
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slowPopulated = async () => { await gate; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const fastEmpty = async () => new Response(JSON.stringify(empty), { status: 200 });
+
+  const stale = refreshStore(db, stores[0], slowPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = await refreshStore(db, stores[0], fastEmpty, 1200);
+  assert.equal(newer.outcome, 'updated', 'newer empty feed is accepted');
+  assert.equal(newer.products, 0);
+  assert.equal(await count(), 0, 'empty feed clears the offers');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1200);
+
+  release();
+  const staleResult = await stale;
+  assert.equal(staleResult.outcome, 'unchanged', 'older populated response is ignored as stale');
+  assert.equal(await count(), 0, 'stale populated response does not relist products');
+  const afterSnap = await snapshot();
+  assert.equal(afterSnap.validated_at, 1200, 'validated_at does not move backward');
+  assert.deepEqual(afterSnap.feed_hash, emptySnap.feed_hash, 'newer empty hash stays');
+
+  clock = 1200;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search still shows nothing');
+  const looked = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/hat`] });
+  assert.deepEqual(looked.products, []);
+  assert.deepEqual(looked.messages, [{ type: 'info', code: 'not_found', content: `${ALPHA}/products/hat` }]);
+  assert.equal((await call(db, 'get_product', { id: `${ALPHA}/products/hat` })).ucp.status, 'error', 'get_product refuses the turned-off store');
+
+  await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1300);
+  assert.equal(await count(), 3, 'a genuine later re-enable repopulates');
+  clock = 1300;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat' })).products.length, 1);
+
+  // Normal unchanged/changed controls through the same guarded path.
+  const unchanged = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1400);
+  assert.equal(unchanged.outcome, 'unchanged');
+  assert.equal((await snapshot()).validated_at, 1400);
+});
+
+test('a same-timestamp stall still cannot resurrect a turned-off store', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: populated, [BETA]: betaFeed() }), 1000);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slowPopulated = async () => { await gate; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const fastEmpty = async () => new Response(JSON.stringify(empty), { status: 200 });
+  const stale = refreshStore(db, stores[0], slowPopulated, 1000);
+  await new Promise((resolve) => setImmediate(resolve));
+  await refreshStore(db, stores[0], fastEmpty, 1000);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  assert.equal(await count(), 0);
+  release();
+  const staleResult = await stale;
+  assert.equal(staleResult.outcome, 'unchanged', 'same-second stale completion loses to the first commit');
+  assert.equal(await count(), 0, 'the turned-off store stays off on a clock tie');
+  const snap = await db.prepare('SELECT validated_at FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  assert.equal(snap.validated_at, 1000);
 });

@@ -9,21 +9,27 @@ import { WORK, resetDatabase, start, unusedPort } from './lib/docs-preview.mjs';
 // preview fixture's own EmDash SQLite database and the shipped Astro routes
 // (fixtures/docs-preview/astro.config.mjs injects src/pages/*.astro).
 //
-// Phase 1 starts from a database seeded exactly as before /sandbox existed:
-// the current seed with the sandbox page, its block type and the Start
-// page's sandbox_label removed. Existing pages are published, one page
-// carries an unpublished editor draft, and an unrelated draft page waits
-// beside them. The actual DEPLOY.md commands then run against that live
-// database: pages:import adds and publishes /sandbox, pages:sync refuses
-// while the editor draft waits, and only after the editor publishes does
-// pages:sync add the Start page's sandbox link. Phase 2 repeats the render
-// checks on a fresh database loaded from the current seed.
+// Phase 1 starts from a database seeded exactly as before /sandbox existed,
+// except Home, Getting started and Start already carry PUBLISHED custom
+// wording an editor published (custom title, description and body that
+// differ from the seed). The exact additive DEPLOY.md command
+// (pages:import --page sandbox --page start --publish, never pages:sync)
+// then runs against that live database. It must install /sandbox additively
+// while every published custom title/body stays byte-identical and pending
+// drafts stay untouched. The optional Start sandbox_label value is then set
+// by the editor in the CMS, as DEPLOY.md instructs. Phase 2 repeats the
+// render checks on a fresh database loaded from the current seed.
 const OLD_SEED = new URL('../.emdash/seed.json', import.meta.url);
 const seed = JSON.parse(readFileSync(new URL('../seed/seed.json', import.meta.url), 'utf8'));
 const sandboxSeedPage = seed.content.pages.find(page => page.slug === 'sandbox');
 const sandboxSeedBlock = sandboxSeedPage.data.layout.find(block => block._type === 'sandbox_simulator');
 const DRAFT_TITLE = 'Editor draft waiting in the admin';
 const NOTE_TITLE = 'Unpublished editor note';
+const CUSTOM_PUBLISHED = {
+  home: { title: 'Custom published Home title', description: 'Custom published Home description for the preserved-title regression.', heading: 'Custom published Home heading', body: 'Custom published Home body that pages:sync would have discarded.' },
+  'getting-started': { title: 'Custom published Getting started title', description: 'Custom published Getting started description for the preserved-title regression.', heading: 'Custom published Getting started heading', body: 'Custom published Getting started body that pages:sync would have discarded.' },
+  start: { title: 'Custom published Start title', description: 'Custom published Start description for the preserved-title regression.', heading: 'Custom published Start heading', body: 'Custom published Start body that pages:sync would have discarded.' },
+};
 
 function preUpgradeSeed() {
   const old = structuredClone(seed);
@@ -34,6 +40,16 @@ function preUpgradeSeed() {
   layout.validation.allowedTypes = layout.validation.allowedTypes.filter(slug => slug !== 'sandbox_simulator');
   old.content.pages = old.content.pages.filter(page => page.slug !== 'sandbox');
   delete old.content.pages.find(page => page.slug === 'start').data.layout.find(block => block._type === 'start_account').sandbox_label;
+  for (const [slug, custom] of Object.entries(CUSTOM_PUBLISHED)) {
+    const page = old.content.pages.find(entry => entry.slug === slug);
+    page.data.title = custom.title;
+    page.data.description = custom.description;
+    const section = page.data.layout.find(block => block._type === 'text_section');
+    if (section) {
+      if ('heading' in section) section.heading = custom.heading;
+      if ('body' in section) section.body = custom.body;
+    }
+  }
   return old;
 }
 
@@ -50,8 +66,10 @@ function runPages(base, token, args) {
   });
 }
 
-// The exact argument list of `npm run pages:sync` (package.json).
-const SYNC_ARGS = ['--page', 'home', '--page', 'getting-started', '--page', 'start', '--page', 'sandbox', '--sync-pages', '--publish'];
+// The exact documented additive upgrade command from DEPLOY.md ("Load the
+// Sandbox page"): schema/page import only, never broad pages:sync, so
+// published page data is preserved.
+const ADDITIVE_ARGS = ['--page', 'sandbox', '--page', 'start', '--publish'];
 
 async function boot() {
   await resetDatabase();
@@ -110,7 +128,7 @@ async function assertSandboxRendered(server, label) {
 
 // EmDash reads .emdash/seed.json before seed/seed.json; the copy is the
 // pre-upgrade site exactly as a database that finished setup before
-// /sandbox would hold it.
+// /sandbox would hold it, with published custom wording on the three pages.
 assert.ok(!existsSync(OLD_SEED), '.emdash/seed.json already exists; refusing to replace it');
 mkdirSync(new URL('./', OLD_SEED), { recursive: true });
 writeFileSync(OLD_SEED, JSON.stringify(preUpgradeSeed()));
@@ -119,8 +137,8 @@ let phase = await boot();
 try {
   const { server, token, api, getPage } = phase;
 
-  // Pre-upgrade state: published pages render through the shipped routes,
-  // /sandbox is the same 503 as a CMS page that was never loaded.
+  // Pre-upgrade state: published custom pages render through the shipped
+  // routes, /sandbox is the same 503 as a CMS page that was never loaded.
   const before = {};
   for (const slug of ['home', 'getting-started', 'start']) {
     const page = await getPage(slug);
@@ -128,6 +146,8 @@ try {
     assert.equal(page.item.status, 'published', `pre-upgrade ${slug} is published`);
     before[slug] = liveData(page.item);
     assert.ok(isDeepStrictEqual(before[slug], preUpgradeSeed().content.pages.find(entry => entry.slug === slug).data), `pre-upgrade ${slug} matches the old seed`);
+    assert.equal(before[slug].title, CUSTOM_PUBLISHED[slug].title, `pre-upgrade ${slug} carries the published custom title`);
+    assert.equal(before[slug].description, CUSTOM_PUBLISHED[slug].description, `pre-upgrade ${slug} carries the published custom description`);
   }
   assert.equal((await getPage('sandbox')).status, 404, 'pre-upgrade database has no sandbox page');
   const missing = await server.request('/sandbox');
@@ -138,10 +158,10 @@ try {
   const startBefore = await (await server.request('/start')).text();
   assert.match(startBefore, /href="\/account\/signup">Create account</, 'pre-upgrade /start keeps its account actions');
   assert.doesNotMatch(startBefore, /href="\/sandbox"/, 'pre-upgrade /start has no sandbox link yet');
-  console.log('PASS pre-upgrade: real EmDash SQLite database seeded without /sandbox serves /, /getting-started and /start; /sandbox is a clean 503');
+  console.log(`PASS pre-upgrade: real EmDash SQLite database seeded without /sandbox serves /, /getting-started and /start; /sandbox is a clean 503; published custom titles: home=${JSON.stringify(CUSTOM_PUBLISHED.home.title)} getting-started=${JSON.stringify(CUSTOM_PUBLISHED['getting-started'].title)} start=${JSON.stringify(CUSTOM_PUBLISHED.start.title)}`);
 
   // An unpublished editor draft on an existing page, plus an unrelated
-  // draft page the upgrade commands never name.
+  // draft page the additive upgrade never names.
   const gs = await getPage('getting-started');
   const drafted = await api(`/content/pages/${gs.item.id}`, {
     method: 'PUT', body: JSON.stringify({ data: { ...gs.item.data, title: DRAFT_TITLE }, _rev: gs.rev }),
@@ -162,74 +182,83 @@ try {
   };
   await assertDraftsPreserved('staged');
 
-  // DEPLOY.md step 1 for an existing database: pages:import adds the page.
-  const imported = await runPages(server.base, token, ['--page', 'sandbox', '--publish']);
+  // The exact documented additive upgrade command from DEPLOY.md:
+  // pages:import --page sandbox --page start --publish. It installs
+  // /sandbox and the optional Start sandbox_label schema field without
+  // ever running broad pages:sync across the four seeded pages.
+  const imported = await runPages(server.base, token, ADDITIVE_ARGS);
   assert.equal(imported.code, 0, imported.output);
   assert.match(imported.output, /^Added block type sandbox_simulator$/m, imported.output);
+  assert.match(imported.output, /^Added sandbox_label to block type start_account$/m, imported.output);
   assert.match(imported.output, /^Allowed sandbox_simulator in the pages layout$/m, imported.output);
   assert.match(imported.output, /^Added draft page sandbox$/m, imported.output);
   assert.match(imported.output, /^Published page sandbox$/m, imported.output);
-  for (const slug of ['home', 'start']) {
-    assert.ok(isDeepStrictEqual(liveData((await getPage(slug)).item), before[slug]), `pages:import leaves published ${slug} byte-identical`);
+  assert.match(imported.output, /^Kept existing page start$/m, imported.output);
+  assert.doesNotMatch(imported.output, /Updated page (home|getting-started|start|sandbox)/, 'additive import never updates a published page');
+  for (const slug of ['home', 'getting-started', 'start']) {
+    const after = liveData((await getPage(slug)).item);
+    assert.ok(isDeepStrictEqual(after, before[slug]), `additive upgrade leaves published ${slug} byte-identical`);
+    assert.equal(after.title, CUSTOM_PUBLISHED[slug].title, `additive upgrade preserves published ${slug} title ${JSON.stringify(CUSTOM_PUBLISHED[slug].title)}`);
+    assert.equal(after.description, CUSTOM_PUBLISHED[slug].description, `additive upgrade preserves published ${slug} description`);
+    console.log(`PASS preserved published ${slug} title byte-identical after additive upgrade: ${JSON.stringify(after.title)}`);
   }
-  await assertDraftsPreserved('after pages:import');
-  assert.equal((await server.request('/')).status, 200, 'upgraded / still renders');
-  await assertSandboxRendered(server, 'upgraded database after pages:import');
-  console.log('PASS upgrade step 1: actual pages:import added+published /sandbox on the pre-existing database; published pages byte-identical, editor draft and unrelated draft preserved');
-
-  // DEPLOY.md step 2: pages:sync must refuse while the editor draft waits,
-  // never clobbering it or the unrelated draft.
-  const refused = await runPages(server.base, token, SYNC_ARGS);
-  assert.notEqual(refused.code, 0, `pages:sync must refuse with a waiting draft:\n${refused.output}`);
-  assert.match(refused.output, /Page getting-started has unpublished edits waiting in the admin/, refused.output);
-  await assertDraftsPreserved('after refused pages:sync');
-  assert.ok(isDeepStrictEqual(liveData((await getPage('home')).item), before.home), 'refused pages:sync leaves published home untouched');
-  await assertSandboxRendered(server, 'upgraded database after refused pages:sync');
-  console.log('PASS upgrade guard: actual pages:sync refused on the waiting editor draft (revision check), leaving every draft and published page untouched');
-
-  // The editor publishes their draft; only then does pages:sync proceed and
-  // add the optional sandbox_label to the existing Start account block.
-  const toPublish = await getPage('getting-started');
-  const publishedDraft = await api(`/content/pages/${toPublish.item.id}/publish`, {
-    method: 'POST', body: JSON.stringify(toPublish.rev ? { _rev: toPublish.rev } : {}),
-  });
-  assert.equal(publishedDraft.status, 200, `publish editor draft: ${JSON.stringify(publishedDraft.payload).slice(0, 300)}`);
-  const synced = await runPages(server.base, token, SYNC_ARGS);
-  assert.equal(synced.code, 0, synced.output);
-  assert.match(synced.output, /^Updated page start$/m, synced.output);
-  assert.match(synced.output, /^Published page start$/m, synced.output);
-  assert.match(synced.output, /^Kept existing page sandbox$/m, synced.output);
+  await assertDraftsPreserved('after additive upgrade');
   const types = await api('/schema/block-types');
   const accountType = (types.payload?.data?.items ?? []).find(type => type.slug === 'start_account');
   const activeFields = accountType.versions.find(version => version.version === accountType.currentVersion).fields.map(field => field.slug);
-  assert.ok(activeFields.includes('sandbox_label'), 'pages:sync added the optional sandbox_label field to the existing block type');
-  const startSynced = await (await server.request('/start')).text();
-  assert.match(startSynced, /href="\/sandbox">Simulate a Dinkus Run</, 'synced /start renders the CMS sandbox link');
-  assert.match(startSynced, /href="\/account\/signup">Create account</, 'synced /start keeps its original account actions first');
-  const unrelatedAfterSync = await getPage('editor-note');
-  assert.equal(unrelatedAfterSync.item.status, 'draft', 'pages:sync never touched the unrelated draft page');
-  assert.equal(unrelatedAfterSync.item.data.title, NOTE_TITLE);
-  await assertSandboxRendered(server, 'upgraded database after pages:sync');
-  console.log('PASS upgrade step 2: after the editor published, actual pages:sync added sandbox_label, updated+published /start, kept /sandbox, and left the unrelated draft untouched');
+  assert.ok(activeFields.includes('sandbox_label'), 'additive import added the optional sandbox_label field to the existing block type');
+  assert.equal((await server.request('/')).status, 200, 'upgraded / still renders');
+  await assertSandboxRendered(server, 'upgraded database after additive upgrade');
+  const startBeforeLabel = await (await server.request('/start')).text();
+  assert.doesNotMatch(startBeforeLabel, /href="\/sandbox"/, 'additive import leaves the Start sandbox_label empty for the editor to set');
+  console.log('PASS upgrade: actual additive pages:import installed+published /sandbox, added the sandbox_label schema field, kept Home, Getting started and Start published custom titles byte-identical, and left the editor draft and unrelated draft untouched');
+
+  // The editor sets the optional sandbox_label on /start in the CMS, as
+  // DEPLOY.md instructs, without pages:sync overwriting published data.
+  const startPage = await getPage('start');
+  const editedStart = structuredClone(liveData(startPage.item));
+  editedStart.layout.find(block => block._type === 'start_account').sandbox_label = 'Simulate a Dinkus Run';
+  const savedStart = await api(`/content/pages/${startPage.item.id}`, {
+    method: 'PUT', body: JSON.stringify({ data: editedStart, _rev: startPage.rev }),
+  });
+  assert.equal(savedStart.status, 200, `editor sets sandbox_label: ${JSON.stringify(savedStart.payload).slice(0, 300)}`);
+  const toPublishStart = await getPage('start');
+  const publishedStart = await api(`/content/pages/${toPublishStart.item.id}/publish`, {
+    method: 'POST', body: JSON.stringify(toPublishStart.rev ? { _rev: toPublishStart.rev } : {}),
+  });
+  assert.equal(publishedStart.status, 200, `publish editor Start edit: ${JSON.stringify(publishedStart.payload).slice(0, 300)}`);
+  const startAfterLabel = await (await server.request('/start')).text();
+  assert.match(startAfterLabel, /href="\/sandbox">Simulate a Dinkus Run</, 'editor-set /start renders the CMS sandbox link');
+  assert.match(startAfterLabel, /href="\/account\/signup">Create account</, 'editor-set /start keeps its original account actions first');
+  const startLive = liveData((await getPage('start')).item);
+  assert.equal(startLive.title, CUSTOM_PUBLISHED.start.title, `editor label step preserves published Start title ${JSON.stringify(CUSTOM_PUBLISHED.start.title)}`);
+  assert.equal(startLive.description, CUSTOM_PUBLISHED.start.description, 'editor label step preserves published Start description');
+  for (const slug of ['home', 'getting-started']) {
+    assert.ok(isDeepStrictEqual(liveData((await getPage(slug)).item), before[slug]), `editor label step leaves published ${slug} byte-identical`);
+  }
+  await assertDraftsPreserved('after editor sandbox_label');
+  await assertSandboxRendered(server, 'upgraded database after editor sandbox_label');
+  console.log('PASS editor step: setting the optional sandbox_label in the CMS added the /start link while the published custom Start title stayed byte-identical and drafts stayed untouched');
 
   await server.stop();
 
   // Phase 2: a fresh database loads the current seed (with /sandbox) at
-  // setup, and the same pages:import command is a clean no-op there.
+  // setup, and the same additive command is a clean no-op there.
   rmSync(OLD_SEED, { force: true });
   phase = await boot();
   const fresh = phase;
   const freshSandbox = await fresh.getPage('sandbox');
   assert.equal(freshSandbox.item?.status, 'published', 'fresh database seeds /sandbox published');
   await assertSandboxRendered(fresh.server, 'fresh database from current seed');
-  const kept = await runPages(fresh.server.base, fresh.token, ['--page', 'sandbox', '--publish']);
+  const kept = await runPages(fresh.server.base, fresh.token, ADDITIVE_ARGS);
   assert.equal(kept.code, 0, kept.output);
   assert.match(kept.output, /^Kept existing block type sandbox_simulator$/m, kept.output);
   assert.match(kept.output, /^Kept existing page sandbox$/m, kept.output);
+  assert.match(kept.output, /^Kept existing page start$/m, kept.output);
   const freshStart = await (await fresh.server.request('/start')).text();
   assert.match(freshStart, /href="\/sandbox">Simulate a Dinkus Run</, 'fresh /start renders the seeded sandbox link');
-  await assertSandboxRendered(fresh.server, 'fresh database after no-op pages:import');
-  console.log('PASS fresh database: current seed installs /sandbox at setup and pages:import keeps it; the shipped route renders identically');
+  await assertSandboxRendered(fresh.server, 'fresh database after no-op additive pages:import');
+  console.log('PASS fresh database: current seed installs /sandbox at setup and the additive command keeps it; the shipped route renders identically');
 } finally {
   await phase.server.stop();
   rmSync(OLD_SEED, { force: true });

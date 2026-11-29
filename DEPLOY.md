@@ -405,16 +405,33 @@ once, right after the deploy that carries the `/sandbox` code:
 
 ```sh
 export CF_ACCESS_TOKEN="$(cloudflared access login https://dinkuskit.com/_emdash/admin >/dev/null && cloudflared access token -app=https://dinkuskit.com/_emdash/admin)"
-npm run pages:import -- --url https://dinkuskit.com --page sandbox --publish
-npm run pages:sync -- --url https://dinkuskit.com
+npm run pages:import -- --url https://dinkuskit.com --page sandbox --page start --publish
 unset CF_ACCESS_TOKEN
 ```
 
-The first command adds the block type and page as with Start above. The
-second adds the optional `sandbox_label` field to the existing Account
-buttons block type and syncs the seed's Start page wording, refusing while
-an unpublished admin draft is waiting. Until the page is published,
-`/sandbox` answers HTTP 503 "Content is not available yet".
+The owner signs in to Access: adding block types is an Admin action, and
+service tokens stay Editors. The command is additive only. It adds the
+Sandbox simulator block type and the `/sandbox` page, adds the optional
+`sandbox_label` field to the existing Account buttons block type, and
+allows the new block type in the pages layout. Every page that already
+exists (Home, Getting started and Start) prints "Kept existing" and keeps
+its published title, description and layout byte-identical; unpublished
+admin drafts are left untouched. `--publish` publishes only the `/sandbox`
+page this run added, never a page that was left untouched.
+
+Do not run `npm run pages:sync` to enable the sandbox. That command
+replaces published pages with the seed's page data and publishes them, so
+on a site whose editor has published custom Home, Getting started or Start
+wording it would discard that published wording. It is the explicit
+seed-to-CMS synchronization for reviewed page updates, not a schema-only
+install.
+
+The additive import adds the `sandbox_label` field but leaves its value
+empty on the existing Start page, so `/start` has no sandbox link yet. In
+`/_emdash/admin`, open the Start page, set the Account buttons block's
+optional sandbox label to `Simulate a Dinkus Run`, and press Publish.
+Until the editor sets it, `/start` simply omits the link. Until the page
+is published, `/sandbox` answers HTTP 503 "Content is not available yet".
 
 ## Add a footer link (existing website database)
 

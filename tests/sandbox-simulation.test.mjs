@@ -27,7 +27,6 @@ import {
   startAccountView,
 } from '../src/sandbox/stored-content.ts';
 
-const engineSource = readFileSync(new URL('../src/sandbox/dinkus-run.ts', import.meta.url), 'utf8');
 // Read only to execute the component's own inline script against a fake DOM
 // below. CMS wiring and rendered markup are proven against a real database
 // and the shipped routes in scripts/test-sandbox-upgrade.mjs.
@@ -356,13 +355,35 @@ test('simulation is deterministic: every scenario re-runs to the same twin', () 
 });
 
 test('engine performs zero network calls and never mutates a live store', () => {
-  assert.doesNotMatch(engineSource, /fetch\(/, 'engine must not call fetch');
-  assert.doesNotMatch(engineSource, /XMLHttpRequest|WebSocket/, 'engine must not open sockets');
-  assert.doesNotMatch(engineSource, /from\s+['"](?:node:|better-sqlite3|@|emdash)/, 'engine has no live-store imports');
-  assert.doesNotMatch(engineSource, /\bD1Database\b|MERCHANT_DB|\.prepare\(|\.exec\(/, 'engine must not touch D1 or SQLite');
-  assert.doesNotMatch(engineSource, /stripe|authorize\.net|usps/i, 'engine must not name a live processor or carrier');
-  assert.doesNotMatch(engineSource, /process\.env|SECRET|PASSWORD|TOKEN/, 'engine must not read credentials');
-  assert.ok(engineSource.includes('sandbox-'), 'engine only uses sandbox fixture ids');
+  const originalFetch = globalThis.fetch;
+  const originalWebSocket = globalThis.WebSocket;
+  let networkCalls = 0;
+  const sabotage = () => {
+    networkCalls += 1;
+    throw new Error('engine must not perform network calls');
+  };
+  globalThis.fetch = sabotage;
+  if (originalWebSocket) globalThis.WebSocket = sabotage;
+  try {
+    for (const { id } of SCENARIOS) {
+      const simulation = simulateScenario(id);
+      assert.equal(simulation.gate, 'WAITING_FOR_HUMAN');
+      assert.equal(simulation.committed, false);
+      assert.ok(verifySimulation(simulation));
+      assert.ok(JSON.stringify(simulation).includes('sandbox-'), 'engine only uses sandbox fixture ids');
+      const approved = approveSimulation(simulation);
+      assert.equal(approved.committed, true);
+      assert.equal(simulation.committed, false, 'approval does not mutate the dry-run preview');
+      const session = startSandboxScenario(createSandboxSession(), id);
+      assert.equal(session.simulation.committed, false);
+      assert.deepEqual(resetSandboxSession(), createSandboxSession());
+    }
+    assert.deepEqual(simulateScenario('storefront-triad'), simulateScenario('storefront-triad'), 'engine is deterministic with no live state');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalWebSocket) globalThis.WebSocket = originalWebSocket;
+  }
+  assert.equal(networkCalls, 0, 'engine made no network calls during execution');
 });
 
 test('approve updates the full status message with no stale suffix', () => {

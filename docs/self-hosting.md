@@ -52,14 +52,26 @@ Create a D1 database named `dinkuskit-pass-service` in the Cloudflare account th
 
 Put a custom domain on the worker that matches that issuer's host.
 
-Create the two secrets in a terminal. Do not write them into `wrangler.jsonc`, a `.env` file, or the database.
+Create the signing key and the owner token in a terminal. Do not write them into `wrangler.jsonc`, a `.env` file, or the database. Wrangler secrets cannot be read back, so any value you upload is gone unless you saved it first.
+
+> **Save the owner token first, then upload the saved value.** The owner token is the value you will type on the approve page and on the checkout-settings page. Generate it, copy it into a password manager (or hold it in a shell variable you control) right away, and only then run `wrangler secret put`. If you close the terminal before saving it, the value is lost — you have to generate and upload a new token.
+
+Generate the owner token, keep a copy, then upload the copy:
+
+```sh
+PASS_OWNER_TOKEN=$(openssl rand -hex 32)
+# Save $PASS_OWNER_TOKEN in your password manager NOW — before you upload it.
+# You cannot read it back from Cloudflare after `wrangler secret put`.
+printf '%s' "$PASS_OWNER_TOKEN" | npx wrangler secret put PASS_OWNER_TOKEN --config pass-service/wrangler.jsonc
+```
+
+Create the signing key:
 
 ```sh
 node scripts/generate-signing-key.mjs | npx wrangler secret put MERCHANT_JWT_PRIVATE_JWK --config pass-service/wrangler.jsonc
-printf '%s' "$(openssl rand -hex 32)" | npx wrangler secret put PASS_OWNER_TOKEN --config pass-service/wrangler.jsonc
 ```
 
-Keep the owner token in a password manager. You type it on the approve page and on the checkout-settings page. The signing key is not shown again. If you lose it, generate a new one and put the secret again; passes signed with the old key stop verifying once that public key is no longer published. Publishing happens when a pass is signed, and the worker keeps each public key it has published.
+You type the saved owner token on the approve page and on the checkout-settings page. The signing key is also never shown again — it lives only as `MERCHANT_JWT_PRIVATE_JWK` in Cloudflare. If you lose it, generate a new one and put the secret again; passes signed with the old key stop verifying once that public key is no longer published. Publishing happens when a pass is signed, and the worker keeps each public key it has published.
 
 Deploy when the settings and secrets are in place:
 
@@ -97,16 +109,27 @@ In the store's plugin screen, install the EmDash Registry listing **Commerce (se
 
 That listing is what presses Connect, stores the Commerce store key, trades it for passes, and reads checkout settings. Payments and Ship plugins on the same store Connect to this same pass service, after Commerce, the same way. Hosted Registry plugins that call dinkuskit.com are the wrong install for this path.
 
+### Register Commerce with the pass service before directing users
+
+Do this registration before you tell anyone to use the storefront or press **Connect** as a shopper.
+
+1. Point the listing at your pass service (step 4 above: `PASS_BASE_URL`, or the origin of `PASS_ISSUER`). Confirm the base is not `https://dinkuskit.com`.
+2. Register that store's site origin with the pass service: the listing sends `POST {pass}/api/store-connections` from the public https address in step 5. The pass service creates a pending connection and shows the approve link.
+3. You approve that connection as the owner at `{pass}/account/connect` with the saved owner token. The listing then fetches its `dk_store_` key at `POST {pass}/api/store-connections/token` and keeps it only in that plugin's encrypted setting. Only the hash lives in the pass service database.
+4. Save checkout settings at `{pass}/account/settings` with the same owner token, the store ID from the approval, and the shipping and Test/Live choice. Commerce's **Get checkout settings** then calls `GET {pass}/api/commerce-settings` with a short-lived `commerce:settings` pass.
+
+Only after step 3 has stored the Commerce store key and step 4 has saved settings may you direct users to **Connect** other plugins or to shop. Sending a shopper or the storefront to Connect, checkout, or `GET {pass}/api/commerce-settings` before Commerce is registered fails with `commerce_not_set_up`, `invalid_store_key`, or a pass service `401`/`409` — there is no registered Commerce store to sign a pass for. Keep the store in house until **Get checkout settings** returns `issuer`, `paymentsOrigin`, and `siteId` for your store.
+
 ## 5. The store
 
 Use an EmDash site served on its public https address. You are an Administrator there. The address must be the public origin Connect will check. A private address, or plain http, is refused.
 
-1. Install **Commerce (self-hosted)** from step 4.
-2. Open Commerce settings and press **Connect**.
-3. Open the approve link. It is on your pass service, at `/account/connect`. Type the owner token and press **Approve**. Go back to the store. The page finishes on its own and shows the store ID. Copy that ID.
-4. Connect Payments the same way, then Ship if you want labels. Commerce has to be connected first. Each plugin gets its own store key. Nothing is pasted.
-5. Open `https://passes.example.com/account/settings` on your pass service. Enter the owner token, the store ID, the shipping charge (free, or a flat amount in dollars), and **Test** or **Live**. Press **Save checkout settings**.
-6. In Commerce settings, press **Get checkout settings**. The page can say settings are current only after Payments is connected and its processor setup is far enough for `GET /v1/status` to name the account. Until then Commerce is told which step is left.
+1. Install **Commerce (self-hosted)** from step 4 and set its account base to your pass service origin.
+2. Register Commerce with the pass service first (step 4, Register Commerce). Open Commerce settings and press **Connect**. Do not invite shoppers to checkout until this registration is approved and checkout settings are saved.
+3. Open the approve link. It is on your pass service, at `/account/connect`. Type the saved owner token and press **Approve**. Go back to the store. The page finishes on its own and shows the store ID. Copy that ID.
+4. Connect Payments the same way, then Ship if you want labels. Commerce has to be connected and approved first — each plugin gets its own store key. Nothing is pasted.
+5. Open `https://passes.example.com/account/settings` on your pass service. Enter the saved owner token, the store ID, the shipping charge (free, or a flat amount in dollars), and **Test** or **Live**. Press **Save checkout settings**.
+6. In Commerce settings, press **Get checkout settings**. The page can say settings are current only after Payments is connected and its processor setup is far enough for `GET /v1/status` to name the account. Until then Commerce is told which step is left. Do not direct users to checkout until this returns settings for your `issuer`.
 
 Use **Test** until a real payment has been proved on purpose. **Live** is real money.
 

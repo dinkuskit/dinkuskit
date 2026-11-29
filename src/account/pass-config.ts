@@ -87,11 +87,12 @@ export function selfHostedCommerceRegistration(value: string | undefined): Regis
   let url: URL;
   try { url = new URL(value); } catch { return null; }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
-  if (!/^\/_emdash\/admin\/plugins\/[A-Za-z0-9_-]{1,128}\/settings$/.test(url.pathname)) return null;
+  const callback = url.pathname.match(/^\/_emdash\/admin\/plugins\/([^/]+)\/settings$/);
+  if (!callback) return null;
   const originCheck = parseCanonicalSiteOrigin(url.origin);
   if (!originCheck.ok) return null;
-  const pluginId = url.pathname.split('/')[3];
-  if (!pluginId || !/^[A-Za-z0-9_-]{1,128}$/.test(pluginId)) return null;
+  const pluginId = callback[1];
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(pluginId)) return null;
   return {
     clientId: COMMERCE_CLIENT_ID,
     service: COMMERCE_SERVICE,

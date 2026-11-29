@@ -7,6 +7,7 @@ import { checkoutSettingsJson } from '../src/account/commerce-settings.ts';
 import { ACCOUNT_ISSUER, PAYMENTS_ORIGIN } from '../src/account/config.ts';
 import { createLocalTestKeys, signServicePass } from '../src/account/jwt.ts';
 import { handlePassService } from '../src/account/pass-service.ts';
+import { proofUrlFor } from '../src/account/proof-fetch.ts';
 
 const STORE = 'https://store.example.test';
 const ISSUER = 'https://passes.example.test';
@@ -14,6 +15,10 @@ const COMMERCE = { client_id: 'dinkus-commerce-emdash', service: 'commerce', cal
 const SELF_HOSTED_COMMERCE_CALLBACK = STORE + COMMERCE.callback;
 const FOREIGN_COMMERCE_CALLBACK = 'https://store.example.test/_emdash/admin/plugins/r_unknown000000001/settings';
 const PAYMENTS = { client_id: 'dinkus-payments-emdash', service: 'payments', callback: '/_emdash/admin/plugins/r_3brsc2on3bu673rn/status' };
+const ALLOWED_PROOF_PATHS = new Set([
+  '/_emdash/api/plugins/r_selfhostedcomm01/store-proof',
+  '/_emdash/api/plugins/r_3brsc2on3bu673rn/store-proof',
+]);
 
 function openDb() {
   const sqlite = new Database(':memory:');
@@ -63,7 +68,14 @@ async function boot() {
     SELF_HOSTED_COMMERCE_CALLBACK,
   };
   const deps = {
-    proofFetch: async input => { proofCalls.push(input); return { ok: true, transport: 'simulation', receipt }; },
+    proofFetch: async input => {
+      proofCalls.push(input);
+      const url = proofUrlFor(input.siteOrigin, input.connectionId, input.clientId, input.service, input.callbackUri, input.extraRegistered);
+      if (url.pathname === '/_emdash/api/plugins/plugins/store-proof' || !ALLOWED_PROOF_PATHS.has(url.pathname)) {
+        return { ok: false, reason: 'proof_unavailable', transport: 'simulation' };
+      }
+      return { ok: true, transport: 'simulation', receipt };
+    },
     fetchStatus: async () => ({ status: 200, body: { state: 'ready', bindingRef: 'bind_test', connectionEvidence: { provider: 'stripe', accountRef: 'acct_teststore' } } }),
   };
   const call = (path, init = {}) => handlePassService(new Request(`${ISSUER}${path}`, init), env, deps);

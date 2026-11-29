@@ -15,6 +15,10 @@ const STORE = 'https://store.example.test';
 const COMMERCE = { client_id: 'dinkus-commerce-emdash', service: 'commerce', callback: '/_emdash/admin/plugins/r_selfhostedcomm01/settings' };
 const SELF_HOSTED_COMMERCE_CALLBACK = STORE + COMMERCE.callback;
 const PAYMENTS = { client_id: 'dinkus-payments-emdash', service: 'payments', callback: '/_emdash/admin/plugins/r_3brsc2on3bu673rn/status' };
+const ALLOWED_PROOF_PATHS = new Set([
+  '/_emdash/api/plugins/r_selfhostedcomm01/store-proof',
+  '/_emdash/api/plugins/r_3brsc2on3bu673rn/store-proof',
+]);
 
 test('the pass-service bundle connects a store and refuses a bad store key', async () => {
   const outDir = await mkdtemp(join(tmpdir(), 'dinkuskit-pass-service-'));
@@ -57,7 +61,7 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
             return Response.json({ state: 'ready', bindingRef: 'bind_test', connectionEvidence: { provider: 'stripe', accountRef: 'acct_teststore' } });
           }
           const receipt = receipts.get(url.searchParams.get('connection_id') ?? '');
-          if (!url.pathname.endsWith('/store-proof') || !receipt) return new Response('missing', { status: 404 });
+          if (url.pathname === '/_emdash/api/plugins/plugins/store-proof' || !ALLOWED_PROOF_PATHS.has(url.pathname) || !receipt) return new Response('missing', { status: 404 });
           return Response.json(receipt);
         },
       }],
@@ -190,7 +194,7 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
             return Response.json({ state: 'ready', bindingRef: 'bind_test', connectionEvidence: { provider: 'stripe', accountRef: 'acct_teststore' } });
           }
           const receipt = receipts.get(url.searchParams.get('connection_id') ?? '');
-          if (!url.pathname.endsWith('/store-proof') || !receipt) return new Response('missing', { status: 404 });
+          if (url.pathname === '/_emdash/api/plugins/plugins/store-proof' || !ALLOWED_PROOF_PATHS.has(url.pathname) || !receipt) return new Response('missing', { status: 404 });
           return Response.json(receipt);
         },
       }],

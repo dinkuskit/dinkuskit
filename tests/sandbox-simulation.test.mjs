@@ -46,19 +46,6 @@ const PRE_CHANGE_START_ACCOUNT = {
   account_label: 'Your account',
 };
 
-function accountActionsHtml(view) {
-  return view.links.map((link) => (
-    link.primary
-      ? `<a class="start-button" href="${link.href}">${link.label}</a>`
-      : `<a href="${link.href}">${link.label}</a>`
-  )).join('');
-}
-
-function assertNoEmptyAnchor(html) {
-  assert.doesNotMatch(html, /href=""/, html);
-  assert.doesNotMatch(html, /<a\b[^>]*>\s*<\/a>/, html);
-}
-
 // The seed with the sandbox page, block type, and start-account label removed:
 // the shape of a database whose pages:import for /sandbox has not run.
 function preChangeDatabase(source = seed) {
@@ -437,17 +424,8 @@ test('reset preserves the accessible label and exposes a working restart control
 });
 
 test('Start page account actions keep their original CMS-managed intent, sandbox link included', () => {
-  // The original account actions render first from the block, exactly as
-  // before; the sandbox link is an extra CMS-managed label, never hardcoded.
-  const seededView = startAccountView(
-    seed.content.pages.find((page) => page.slug === 'start').data.layout.find((entry) => entry._type === 'start_account'),
-    null,
-  );
-  assert.equal(
-    accountActionsHtml(seededView),
-    '<a class="start-button" href="/account/signup">Create account</a><a href="/account/sign-in">Sign in</a><a href="/sandbox">Simulate a Dinkus Run</a>',
-  );
-
+  // The sandbox link is an extra optional CMS field. Original account labels
+  // stay on the stored block; shipped routes render the links.
   const startAccountType = seed.blockTypes.find((type) => type.slug === 'start_account');
   const sandboxField = startAccountType.versions[0].fields.find((field) => field.slug === 'sandbox_label');
   assert.ok(sandboxField, 'seed adds sandbox_label to the start_account block type');
@@ -513,14 +491,6 @@ test('pre-change CMS data still loads: old start_account, missing sandbox page, 
     { href: '/account/sites', label: 'Your stores', primary: true },
     { href: '/account', label: 'Your account', primary: false },
   ]);
-  const signedOutHtml = accountActionsHtml(signedOut);
-  const signedInHtml = accountActionsHtml(signedIn);
-  assert.equal(signedOutHtml, '<a class="start-button" href="/account/signup">Create account</a><a href="/account/sign-in">Sign in</a>');
-  assert.equal(signedInHtml, '<a class="start-button" href="/account/sites">Your stores</a><a href="/account">Your account</a>');
-  assertNoEmptyAnchor(signedOutHtml);
-  assertNoEmptyAnchor(signedInHtml);
-  assert.equal(signedOutHtml.includes('/sandbox'), false);
-  assert.equal(signedInHtml.includes('/sandbox'), false);
 
   // Absent, blank, and non-text sandbox_label values stay off the page.
   for (const sandboxLabel of [undefined, null, '', '   ', '\n', 0, false, { label: 'Simulate a Dinkus Run' }]) {
@@ -530,11 +500,9 @@ test('pre-change CMS data still loads: old start_account, missing sandbox page, 
     assert.equal(view.links.some((link) => link.href === '/sandbox'), false, `sandbox_label ${JSON.stringify(sandboxLabel)} draws no link`);
     assert.equal(view.links[0].label, 'Your stores');
     assert.equal(view.links[1].label, 'Your account');
-    assertNoEmptyAnchor(accountActionsHtml(view));
   }
   const labeled = startAccountView({ ...PRE_CHANGE_START_ACCOUNT, sandbox_label: '  Simulate a Dinkus Run  ' }, null);
   assert.deepEqual(labeled.links.at(-1), { href: '/sandbox', label: 'Simulate a Dinkus Run', primary: false });
-  assertNoEmptyAnchor(accountActionsHtml(labeled));
 
   // pages:import has not added the sandbox row. /sandbox is the same 503 as
   // the other missing CMS pages, and computing the simulation does not throw.

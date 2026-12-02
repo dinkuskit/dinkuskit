@@ -181,11 +181,19 @@ async function proofRoutes(request, env, ctx) {
 
   if (url.pathname === '/__proof/session-expiry') {
     const email = url.searchParams.get('email');
+    const accountState = url.searchParams.get('account');
     const db = env.MERCHANT_DB;
     if (request.method === 'POST') {
       const agedAt = Date.now() - 2 * 86_400_000;
       await db.prepare('UPDATE session SET updatedAt = ?, expiresAt = ? WHERE userId = (SELECT id FROM "user" WHERE email = ?)')
         .bind(new Date(agedAt).toISOString(), new Date(agedAt + 7 * 86_400_000).toISOString(), email).run();
+      if (accountState === 'disabled') {
+        await db.prepare('UPDATE dinkuskit_account SET disabled = 1 WHERE user_id = (SELECT id FROM "user" WHERE email = ?)')
+          .bind(email).run();
+      } else if (accountState === 'missing') {
+        await db.prepare('DELETE FROM dinkuskit_account WHERE user_id = (SELECT id FROM "user" WHERE email = ?)')
+          .bind(email).run();
+      }
     } else if (request.method !== 'GET') {
       return json(405, { error: 'method_not_allowed' });
     }

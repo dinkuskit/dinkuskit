@@ -23,17 +23,25 @@ export async function resolveLogin(
   request: Request,
   forwardCookies?: (cookies: string[]) => void,
 ): Promise<AuthenticatedLogin | null> {
-  // Don't extend the database expiry unless this caller forwards the browser cookie.
-  const { headers, response: result } = await auth.api.getSession({
+  // Verify the session and active merchant account before allowing Better Auth to refresh D1 or emit cookies.
+  const initial = await auth.api.getSession({
     headers: request.headers,
-    query: { disableRefresh: !forwardCookies },
+    query: { disableRefresh: true },
+  });
+  if (!initial?.user?.id || !initial.session?.id) return null;
+  const account = await loadMerchantAccountByUserId(db, initial.user.id);
+  if (!account || account.disabled) return null;
+  if (!forwardCookies) {
+    return { userId: initial.user.id, email: initial.user.email, sessionId: initial.session.id };
+  }
+  const { headers, response: refreshed } = await auth.api.getSession({
+    headers: request.headers,
+    query: { disableRefresh: false },
     returnHeaders: true,
   });
-  forwardCookies?.(headers.getSetCookie());
-  if (!result?.user?.id) return null;
-  const account = await loadMerchantAccountByUserId(db, result.user.id);
-  if (!account || account.disabled) return null;
-  return { userId: result.user.id, email: result.user.email, sessionId: result.session.id };
+  if (!refreshed?.user?.id || refreshed.user.id !== initial.user.id || !refreshed.session?.id) return null;
+  forwardCookies(headers.getSetCookie());
+  return { userId: refreshed.user.id, email: refreshed.user.email, sessionId: refreshed.session.id };
 }
 
 export async function resolveMerchant(auth: MerchantAuth, db: D1Database, request: Request): Promise<ResolvedMerchant | null> {

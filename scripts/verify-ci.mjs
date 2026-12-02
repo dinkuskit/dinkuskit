@@ -24,6 +24,7 @@ const PARTS = {
     'test:agent-routes',
     'test:inventory-runner',
     'test:shared-store',
+    'test:pass-service',
     'test:foundation',
     'test:checkout-settings-browser',
     'test:organization-approvals',

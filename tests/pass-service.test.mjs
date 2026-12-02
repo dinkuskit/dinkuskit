@@ -881,6 +881,7 @@ test('security regression 6: empty {}, malformed, or mismatched-component signin
     const selfHostedPass = {
       issuer: ISSUER, paymentsOrigin: pass.env.PAYMENTS_ORIGIN, couponsOrigin: pass.env.COUPONS_ORIGIN, shipOrigin: pass.env.SHIP_ORIGIN,
     };
+    const ownerOrg = pass.sqlite.prepare('SELECT organization_id FROM dinkuskit_organization').get();
     for (const badExchangeJwk of ['{}', mismatchedPrivateJwk]) {
       const badExchange = await exchangeStoreConnectionToken({
         db: pass.env.MERCHANT_DB,
@@ -889,6 +890,7 @@ test('security regression 6: empty {}, malformed, or mismatched-component signin
         proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
         pass: selfHostedPass,
         extraRegistered,
+        expectedOrganizationId: ownerOrg.organization_id,
       });
       assert.deepEqual([badExchange.status, await badExchange.json()], [503, { error: 'invalid_signing_key' }]);
     }
@@ -899,6 +901,7 @@ test('security regression 6: empty {}, malformed, or mismatched-component signin
       proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
       pass: selfHostedPass,
       extraRegistered,
+      expectedOrganizationId: ownerOrg.organization_id,
     });
     assert.deepEqual([missingExchange.status, await missingExchange.json()], [503, { error: 'signing_key_unavailable' }]);
     // Connection remains approved and no store key was issued or overwritten.
@@ -909,19 +912,38 @@ test('security regression 6: empty {}, malformed, or mismatched-component signin
     assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_plugin_key').get().count, 0);
 
     // R2-6 & R3-5: Hosted key-only (grants: false, pass omitted) exchange with omitted, empty, or whitespace jwtPrivateJwk still succeeds without signing a JWT.
+    const nowSec = Math.floor(Date.now() / 1000);
+    pass.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('hosted-u', 'Hosted', 'hosted@example.test', nowSec, nowSec);
+    pass.sqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('hosted-u', 'hosted-p', nowSec, nowSec);
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_organization
+      (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+      VALUES ('hosted-org', 'Hosted Biz', 'active', 'hosted-u', 'hosted-biz', 'admitted', 'hosted-u', ?, ?)`).run(nowSec, nowSec);
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_membership
+      (organization_id, user_id, role, status, permissions, created_at, updated_at)
+      VALUES ('hosted-org', 'hosted-u', 'owner', 'active', '[]', ?, ?)`).run(nowSec, nowSec);
+    pass.sqlite.prepare('INSERT INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at) VALUES (?, ?, ?, ?)')
+      .run('hosted-site', 'https://hosted-keyonly.example.test', 'hosted-biz', nowSec);
+    const hostedExtra = [{
+      clientId: COMMERCE.client_id, service: 'commerce', exactOrigin: 'https://hosted-keyonly.example.test', callbackPath: COMMERCE.callback,
+      proofPath: '/_emdash/api/plugins/r_selfhostedcomm01/store-proof', audience: 'dinkuskit', scope: 'store:key',
+      plugin: 'commerce', grants: false, registersStore: true, turnsOn: false,
+    }];
+    let idx = 0;
     for (const blankSigner of [undefined, '', '   ']) {
+      idx += 1;
       const nextCommerce = connectBody(COMMERCE);
-      const nextStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(nextCommerce.request) })).json();
-      pass.remember(nextStart, nextCommerce.request);
-      assert.equal((await pass.call('/api/store-connections/consent', {
-        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: nextStart.connection_id, action: 'approve' }),
-      })).status, 200);
+      const connId = `hosted-keyonly-conn-${idx}`;
+      pass.sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+        (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+         expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+        VALUES (?, ?, 'commerce', 'hosted-site', 'https://hosted-keyonly.example.test', ?, ?, 'chal', 2, ?, 5, 'approved', 'hosted-biz', ?, NULL, ?, 'hosted-org')`)
+        .run(connId, COMMERCE.client_id, `https://hosted-keyonly.example.test${COMMERCE.callback}`, nextCommerce.request.code_challenge, Date.now() + 60_000, nowSec, nowSec);
       const hostedKeyOnly = await exchangeStoreConnectionToken({
         db: pass.env.MERCHANT_DB,
-        body: { client_id: COMMERCE.client_id, connection_id: nextStart.connection_id, code_verifier: nextCommerce.verifier },
+        body: { client_id: COMMERCE.client_id, connection_id: connId, code_verifier: nextCommerce.verifier },
         jwtPrivateJwk: blankSigner,
         proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
-        extraRegistered,
+        extraRegistered: hostedExtra,
       });
       assert.equal(hostedKeyOnly.status, 200);
       const hostedIssued = await hostedKeyOnly.json();
@@ -1691,12 +1713,24 @@ test('security regression R5-1..R5-8: issuer-stamped pending connections, atomic
     assert.equal(deadline.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_commerce_settings').get().count, 0);
 
     // R5-8: Hosted sandbox issueStorePass reads key currency and dinkuskit_commerce_settings.live in ONE atomic SQL query.
-    deadline.sqlite.prepare("UPDATE dinkuskit_organization SET admission_status = 'admitted'").run();
     const nowSec = Math.floor(Date.now() / 1000);
-    deadline.sqlite.prepare("INSERT OR REPLACE INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at) VALUES (?, 'ship', 0, ?, NULL)")
-      .run(liveExchanged.site_id, nowSec);
-    deadline.sqlite.prepare("INSERT OR REPLACE INTO dinkuskit_commerce_settings (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at) VALUES (?, 'free', 0, NULL, 1, 1, 'u', ?)")
-      .run(liveExchanged.site_id, nowSec);
+    const hostedSandboxKey = `dk_store_${'a'.repeat(43)}`;
+    deadline.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('sb-u', 'SB', 'sb@example.test', nowSec, nowSec);
+    deadline.sqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('sb-u', 'sb-p', nowSec, nowSec);
+    deadline.sqlite.prepare(`INSERT INTO dinkuskit_organization
+      (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+      VALUES ('hosted-sb-org', 'Hosted SB', 'active', 'sb-u', 'hosted-sb-biz', 'admitted', 'sb-u', ?, ?)`).run(nowSec, nowSec);
+    deadline.sqlite.prepare(`INSERT INTO dinkuskit_membership
+      (organization_id, user_id, role, status, permissions, created_at, updated_at)
+      VALUES ('hosted-sb-org', 'sb-u', 'owner', 'active', '[]', ?, ?)`).run(nowSec, nowSec);
+    deadline.sqlite.prepare('INSERT INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at) VALUES (?, ?, ?, ?)')
+      .run('hosted-sb-site', 'https://hosted-sb.example.test', 'hosted-sb-biz', nowSec);
+    deadline.sqlite.prepare("INSERT INTO dinkuskit_plugin_key (site_id, plugin, key_hash, created_by_user_id, created_at, last_used_at, window_start, window_count) VALUES ('hosted-sb-site', 'commerce', ?, 'sb-u', ?, NULL, 0, 0)")
+      .run(sha256Hex(hostedSandboxKey), nowSec);
+    deadline.sqlite.prepare("INSERT OR REPLACE INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at) VALUES ('hosted-sb-site', 'ship', 0, ?, NULL)")
+      .run(nowSec);
+    deadline.sqlite.prepare("INSERT OR REPLACE INTO dinkuskit_commerce_settings (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at) VALUES ('hosted-sb-site', 'free', 0, NULL, 1, 1, 'sb-u', ?)")
+      .run(nowSec);
     const { issueStorePass } = await import('../src/account/store-passes.ts');
     let sandboxRaceTriggered = false;
     let separateCommerceSettingsReads = 0;
@@ -1706,10 +1740,10 @@ test('security regression R5-1..R5-8: issuer-stamped pending connections, atomic
         if (!sandboxRaceTriggered && sql.includes('LEFT JOIN dinkuskit_commerce_settings cs ON cs.site_id = i.site_id')) {
           sandboxRaceTriggered = true;
           // Simultaneously replace Commerce key AND enter test mode (live = 0) before the single atomic SELECT.
-          deadline.sqlite.prepare("UPDATE dinkuskit_plugin_key SET key_hash = ? WHERE site_id = ? AND plugin = 'commerce'")
-            .run(sha256Hex(`dk_store_${'s'.repeat(43)}`), liveExchanged.site_id);
-          deadline.sqlite.prepare('UPDATE dinkuskit_commerce_settings SET live = 0 WHERE site_id = ?')
-            .run(liveExchanged.site_id);
+          deadline.sqlite.prepare("UPDATE dinkuskit_plugin_key SET key_hash = ? WHERE site_id = 'hosted-sb-site' AND plugin = 'commerce'")
+            .run(sha256Hex(`dk_store_${'s'.repeat(43)}`));
+          deadline.sqlite.prepare("UPDATE dinkuskit_commerce_settings SET live = 0 WHERE site_id = 'hosted-sb-site'")
+            .run();
         }
         return baseDb.prepare(sql);
       },
@@ -1717,13 +1751,246 @@ test('security regression R5-1..R5-8: issuer-stamped pending connections, atomic
     };
     const sandboxRaceRes = await issueStorePass({
       db: sandboxRaceDb,
-      authorization: `Bearer ${liveExchanged.store_key}`,
-      body: { site_id: liveExchanged.site_id, scope: 'ship:orders', audience: 'dinkus-ship-sandbox', generation: 'gen-1' },
+      authorization: `Bearer ${hostedSandboxKey}`,
+      body: { site_id: 'hosted-sb-site', scope: 'ship:orders', audience: 'dinkus-ship-sandbox', generation: 'gen-1' },
       privateJwkJson: deadline.env.MERCHANT_JWT_PRIVATE_JWK,
-      registration: { siteId: liveExchanged.site_id, generation: 'gen-1' },
+      registration: { siteId: 'hosted-sb-site', generation: 'gen-1' },
     });
     assert.equal(sandboxRaceTriggered, true);
     assert.equal(separateCommerceSettingsReads, 0, 'issueStorePass must not query dinkuskit_commerce_settings separately from key currency');
     assert.deepEqual([sandboxRaceRes.status, await sandboxRaceRes.json()], [401, { error: 'invalid_store_key' }]);
   } finally { deadline.close(); }
+});
+
+test('security regression R6-1..R6-6: single-clock bootstrap batch, hosted refusal of self-hosted keys, zero-org pre-16 DDL refusal, unconditional foreign-pending insert guard, atomic suspend guard on deny/cancel, and concurrent immediate redemption', async () => {
+  // R6-1: Bootstrap batch evaluates SQLITE_NOW_MS only in Statement 0 (UPDATE); expiring between statements never leaves a half-bootstrapped org.
+  const singleClock = await boot();
+  try {
+    const commerce = connectBody(COMMERCE);
+    const pending = await (await singleClock.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
+    singleClock.remember(pending, commerce.request);
+    const seenBatchSql = [];
+    let expiredMidBatch = false;
+    const baseSqlite = singleClock.sqlite;
+    const inspectDb = {
+      prepare(sql) {
+        const stmt = baseSqlite.prepare(sql);
+        let values = [];
+        const ran = () => (stmt.reader
+          ? { success: true, results: stmt.all(...values) }
+          : { success: true, meta: { changes: stmt.run(...values).changes } });
+        return {
+          sql,
+          bind(...args) { values = args; return this; },
+          async first() { return stmt.get(...values) ?? null; },
+          async all() { return { success: true, results: stmt.all(...values) }; },
+          async run() { return ran(); },
+          execute() { return ran(); },
+        };
+      },
+      async batch(queries) {
+        const isApprovalBatch = queries.some(q => q.sql.includes("SET status = 'approved'"));
+        if (isApprovalBatch) {
+          seenBatchSql.push(...queries.map(q => q.sql));
+          // Simulate wall-clock passing expires_at right after Statement 0 (UPDATE) runs, before membership/selection inserts!
+          return baseSqlite.transaction(() => queries.map((q, index) => {
+            const res = q.execute();
+            if (index === 0 && !expiredMidBatch) {
+              expiredMidBatch = true;
+              baseSqlite.prepare('UPDATE dinkuskit_store_connection SET expires_at = 1 WHERE connection_id = ?').run(pending.connection_id);
+            }
+            return res;
+          }))();
+        }
+        return baseSqlite.transaction(() => queries.map(q => q.execute()))();
+      },
+    };
+    const receipt = {
+      version: 2, connection_id: pending.connection_id, challenge: pending.challenge, client_id: commerce.request.client_id,
+      service: commerce.request.service, site_id: pending.site_id, site_origin: STORE, callback_uri: commerce.request.callback_uri,
+      code_challenge: commerce.request.code_challenge, expires_at: pending.expires_at,
+    };
+    const approved = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: singleClock.owner, body: JSON.stringify({ connection_id: pending.connection_id, action: 'approve' }),
+      }),
+      { ...singleClock.env, MERCHANT_DB: inspectDb },
+      { proofFetch: async () => ({ ok: true, transport: 'simulation', receipt }) },
+    );
+    assert.equal(expiredMidBatch, true);
+    assert.deepEqual([approved.status, await approved.json()], [200, { approved: true }]);
+    assert.ok(seenBatchSql.length >= 7, 'expected single atomic approve+bootstrap batch');
+    assert.ok(seenBatchSql[0].includes("SET status = 'approved'"), 'Statement 0 must perform the atomic pending->approved transition');
+    for (const sql of seenBatchSql.slice(1)) {
+      assert.equal(sql.includes('unixepoch'), false, 'subsequent batch statements must not re-evaluate SQLite live clock');
+    }
+    assert.equal(baseSqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 1);
+    assert.equal(baseSqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_membership').get().count, 1);
+    assert.equal(baseSqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_user_selection').get().count, 1);
+    assert.equal(baseSqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_store_identity').get().count, 1);
+  } finally { singleClock.close(); }
+
+  // R6-3: Pre-existing schema-15 merchant DB with 0 orgs and EVEN 0 pending connections must NEVER be auto-migrated (eliminates DDL TOCTOU).
+  const emptyPre16 = new Database(':memory:');
+  const { MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
+  const emptyPre16Pass = await boot(emptyPre16);
+  try {
+    for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 15)) {
+      emptyPre16.exec(migration.sql);
+    }
+    const res = await emptyPre16Pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+    assert.deepEqual([res.status, await res.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(
+      emptyPre16.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get().count,
+      0,
+      'pre-16 zero-org merchant DB must never receive migration 16 DDL',
+    );
+  } finally { emptyPre16Pass.close(); }
+
+  // R6-2, R6-4, R6-5, R6-6 on a real self-hosted pass service.
+  const pass = await boot();
+  try {
+    const first = connectBody(COMMERCE);
+    const firstStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(first.request) })).json();
+    pass.remember(firstStart, first.request);
+
+    // R6-6: Immediate concurrent /token redemption right after approval batch commits must still return 200 { approved: true } to owner.
+    const baseDb = pass.env.MERCHANT_DB;
+    let immediateTokenStatus = 0;
+    let immediateStoreKey = '';
+    const immediateRedeemDb = {
+      prepare: sql => baseDb.prepare(sql),
+      async batch(queries) {
+        const res = await baseDb.batch(queries);
+        if (immediateTokenStatus === 0 && queries.length >= 6) {
+          const tokRes = await pass.call('/api/store-connections/token', {
+            method: 'POST',
+            body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: firstStart.connection_id, code_verifier: first.verifier }),
+          });
+          immediateTokenStatus = tokRes.status;
+          immediateStoreKey = (await tokRes.json()).store_key ?? '';
+        }
+        return res;
+      },
+    };
+    const firstReceipt = {
+      version: 2, connection_id: firstStart.connection_id, challenge: firstStart.challenge, client_id: first.request.client_id,
+      service: first.request.service, site_id: firstStart.site_id, site_origin: STORE, callback_uri: first.request.callback_uri,
+      code_challenge: first.request.code_challenge, expires_at: firstStart.expires_at,
+    };
+    const ownerApproveRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: firstStart.connection_id, action: 'approve' }),
+      }),
+      { ...pass.env, MERCHANT_DB: immediateRedeemDb },
+      { proofFetch: async () => ({ ok: true, transport: 'simulation', receipt: firstReceipt }) },
+    );
+    assert.equal(immediateTokenStatus, 200);
+    assert.ok(immediateStoreKey.startsWith('dk_store_'));
+    assert.deepEqual([ownerApproveRes.status, await ownerApproveRes.json()], [200, { approved: true }]);
+    assert.equal(
+      pass.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get(firstStart.connection_id).status,
+      'redeemed',
+    );
+
+    // R6-2: Hosted /api/store-passes, /api/store-keys/cancel, and /api/store-connections/lookup reject self-hosted keys/stores on shared D1.
+    const { issueStorePass, cancelPluginKey } = await import('../src/account/store-passes.ts');
+    const { lookupStoreConnection } = await import('../src/account/connect.ts');
+    const hostedPassAttempt = await issueStorePass({
+      db: pass.env.MERCHANT_DB,
+      authorization: `Bearer ${immediateStoreKey}`,
+      body: { site_id: firstStart.site_id, scope: 'commerce:settings', audience: 'dinkuskit' },
+      privateJwkJson: pass.env.MERCHANT_JWT_PRIVATE_JWK,
+    });
+    assert.deepEqual([hostedPassAttempt.status, await hostedPassAttempt.json()], [401, { error: 'invalid_store_key' }]);
+    const hostedCancelAttempt = await cancelPluginKey({
+      db: pass.env.MERCHANT_DB,
+      authorization: `Bearer ${immediateStoreKey}`,
+      body: { site_id: firstStart.site_id },
+    });
+    assert.deepEqual([hostedCancelAttempt.status, await hostedCancelAttempt.json()], [401, { error: 'invalid_store_key' }]);
+    assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_plugin_key WHERE site_id = ?').get(firstStart.site_id).count, 1);
+    const hostedLookup = await lookupStoreConnection(pass.env.MERCHANT_DB, {
+      protocol_version: 2, client_id: PAYMENTS.client_id, service: PAYMENTS.service,
+      site_origin: STORE, callback_uri: `${STORE}${PAYMENTS.callback}`,
+    });
+    assert.deepEqual([hostedLookup.status, await hostedLookup.json()], [200, { finish_setup: false }]);
+
+    // R6-4: Active issuer org still refuses insertStoreConnection when a live hosted (organization_id IS NULL) pending row exists.
+    let hostedPendingInjected = false;
+    const hostedPendingDb = {
+      prepare(sql) {
+        if (!hostedPendingInjected && sql.includes('INSERT INTO dinkuskit_store_connection')) {
+          hostedPendingInjected = true;
+          pass.sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+            (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+             expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+            VALUES ('hosted-null-pending', 'dinkus-commerce', 'commerce', 'h-site', 'https://h.example.test',
+              'https://h.example.test/_emdash/admin/plugins/r_hosted000000001/settings', ?, 'chal-h', 2,
+              ?, 5, 'pending', NULL, NULL, NULL, ?, NULL)`)
+            .run(createHash('sha256').update('x'.repeat(43)).digest('base64url'), Date.now() + 60_000, Math.floor(Date.now() / 1000));
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const startWithHostedPending = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(PAYMENTS).request) }),
+      { ...pass.env, MERCHANT_DB: hostedPendingDb },
+    );
+    assert.equal(hostedPendingInjected, true);
+    assert.deepEqual([startWithHostedPending.status, await startWithHostedPending.json()], [403, { error: 'owner_unavailable' }]);
+    pass.sqlite.prepare("DELETE FROM dinkuskit_store_connection WHERE connection_id = 'hosted-null-pending'").run();
+
+    // R6-5: Suspended / pending_operator org cannot Deny connection or cancel/delete plugin key atomically after precheck.
+    const denyConn = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(PAYMENTS).request) })).json();
+    let suspendedBeforeDeny = false;
+    const suspendDenyDb = {
+      prepare(sql) {
+        if (!suspendedBeforeDeny && sql.includes("SET status = 'denied'")) {
+          suspendedBeforeDeny = true;
+          pass.sqlite.prepare("UPDATE dinkuskit_organization SET admission_status = 'pending_operator'").run();
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const denyWhileSuspended = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: denyConn.connection_id, action: 'deny' }),
+      }),
+      { ...pass.env, MERCHANT_DB: suspendDenyDb },
+    );
+    assert.equal(suspendedBeforeDeny, true);
+    assert.deepEqual([denyWhileSuspended.status, await denyWhileSuspended.json()], [403, { error: 'not_owner' }]);
+    assert.equal(
+      pass.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get(denyConn.connection_id).status,
+      'pending',
+    );
+
+    // Restore org, then suspend right before cancelPluginKey batch -> 403 owner_unavailable and key stays intact.
+    pass.sqlite.prepare("UPDATE dinkuskit_organization SET admission_status = 'admitted'").run();
+    let suspendedBeforeCancel = false;
+    const suspendCancelDb = {
+      prepare: sql => baseDb.prepare(sql),
+      async batch(queries) {
+        if (!suspendedBeforeCancel) {
+          suspendedBeforeCancel = true;
+          pass.sqlite.prepare("UPDATE dinkuskit_organization SET status = 'suspended'").run();
+        }
+        return baseDb.batch(queries);
+      },
+    };
+    const cancelWhileSuspended = await handlePassService(
+      new Request(`${ISSUER}/api/store-keys/cancel`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${immediateStoreKey}` },
+        body: JSON.stringify({ site_id: firstStart.site_id }),
+      }),
+      { ...pass.env, MERCHANT_DB: suspendCancelDb },
+    );
+    assert.equal(suspendedBeforeCancel, true);
+    assert.deepEqual([cancelWhileSuspended.status, await cancelWhileSuspended.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_plugin_key WHERE site_id = ?').get(firstStart.site_id).count, 1);
+  } finally { pass.close(); }
 });

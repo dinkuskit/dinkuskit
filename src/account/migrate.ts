@@ -116,6 +116,11 @@ async function settledMerchantSchemaVersion(db: D1Database): Promise<number | nu
   return Number(recorded?.n) === CURRENT_MERCHANT_SCHEMA_VERSION && latest.length === 1 ? Number(recorded?.v) : null;
 }
 
+/** True when the database already has every current merchant migration recorded and present (no DDL needed). */
+export async function isMerchantSchemaSettled(db: D1Database): Promise<boolean> {
+  return (await settledMerchantSchemaVersion(db)) === CURRENT_MERCHANT_SCHEMA_VERSION;
+}
+
 export async function applyPendingMerchantMigrations(db: D1Database): Promise<{ from: number; to: number }> {
   const settled = await settledMerchantSchemaVersion(db);
   if (settled !== null) return { from: settled, to: settled };

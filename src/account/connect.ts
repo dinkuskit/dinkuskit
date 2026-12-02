@@ -6,6 +6,7 @@ import {
 import {
   approveConnectionAndBind, commerceConnected, denyOwnedStoreConnection, insertStoreConnection, loadActiveBinding,
   loadMerchantAccountBySubject, loadStoreConnection, persistPublicJwk, redeemStoreConnection,
+  SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX,
   type BootstrapOwnerInput, type StoreConnection,
 } from './store.ts';
 import { compareProofReceipt, parseCanonicalSiteOrigin, type ProofFetchFn, type StoreProofReceipt } from './proof-fetch.ts';
@@ -116,7 +117,14 @@ export async function exchangeStoreConnectionToken(input: {
   if (connection.status === 'denied') return json(400, { error: 'access_denied' });
   if (connection.status === 'redeemed') return json(400, { error: 'already_redeemed' });
   if (connection.status !== 'approved' || !connection.accountSubject) return json(400, { error: 'invalid_grant' });
-  if (input.expectedOrganizationId && connection.organizationId !== input.expectedOrganizationId) return json(403, { error: 'owner_unavailable' });
+  if (input.expectedOrganizationId) {
+    if (connection.organizationId !== input.expectedOrganizationId) return json(403, { error: 'owner_unavailable' });
+  } else if (
+    connection.organizationId?.startsWith(SELF_HOSTED_ORG_PREFIX)
+    || connection.accountSubject.startsWith(SELF_HOSTED_BUSINESS_PREFIX)
+  ) {
+    return json(403, { error: 'organization_forbidden' });
+  }
   const account = await loadMerchantAccountBySubject(input.db, connection.accountSubject);
   if (!account || account.disabled) return json(400, { error: 'account_disabled' });
   if (connection.organizationId) {
@@ -197,7 +205,12 @@ export async function consentStoreConnection(input: {
   if (Date.now() >= connection.expiresAt) return { ok: false, reason: 'expired_token', status: 400 };
   if (connection.status !== 'pending') return { ok: false, reason: 'not_pending', status: 400 };
   if (input.action === 'deny') {
-    if (!await denyOwnedStoreConnection(input.db, connection.connectionId, authoritySubject, input.singleOrganization ? input.organizationId : undefined)) {
+    if (!await denyOwnedStoreConnection(
+      input.db,
+      connection.connectionId,
+      authoritySubject,
+      input.singleOrganization ? { expectedOrganizationId: input.organizationId } : undefined,
+    )) {
       return { ok: false, reason: 'not_owner', status: 403 };
     }
     return { ok: true, redirect: connection.callbackUri };
@@ -246,18 +259,27 @@ type Joinable = { ok: true; store: JoinableStore } | { ok: false; reason: 'owner
  * disconnected this plugin or turned its service off (connect-finish-setup-disconnect-137),
  * or an operator cut the service off.
  */
-export async function joinableStore(db: D1Database, siteOrigin: string, registered: { service: string; plugin: string | null; registersStore: boolean }): Promise<Joinable> {
+export async function joinableStore(
+  db: D1Database,
+  siteOrigin: string,
+  registered: { service: string; plugin: string | null; registersStore: boolean },
+  expectedOrganizationId?: string,
+): Promise<Joinable> {
   if (!registered.plugin) return { ok: false, reason: 'owner_approval_required' };
+  const orgFence = expectedOrganizationId
+    ? ' AND o.organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1'
+    : ` AND o.organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%' AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%'`;
   const store = await db.prepare(`SELECT i.site_id, o.organization_id, o.authority_subject, o.owner_user_id, o.name, u.email, u.emailVerified AS verified
     FROM dinkuskit_store_identity i
     JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
     JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
     JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
     LEFT JOIN "user" u ON u.id = o.owner_user_id
-    WHERE i.site_origin = ? AND o.status = 'active' AND o.admission_status <> 'pending_operator'
-      AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
+    WHERE i.site_origin = ? AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+      AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0${orgFence}
       AND EXISTS (SELECT 1 FROM dinkuskit_plugin_key k WHERE k.site_id = i.site_id)`)
-    .bind(siteOrigin).first<{ site_id: string; organization_id: string; authority_subject: string; owner_user_id: string; name: string; email: string | null; verified: number | null }>();
+    .bind(siteOrigin, ...(expectedOrganizationId ? [expectedOrganizationId] : []))
+    .first<{ site_id: string; organization_id: string; authority_subject: string; owner_user_id: string; name: string; email: string | null; verified: number | null }>();
   if (!store) return { ok: false, reason: 'owner_approval_required' };
   if (!registered.registersStore && !await commerceConnected(db, store.site_id)) return { ok: false, reason: 'connect_commerce_first' };
   const [disconnected, grant] = await Promise.all([
@@ -281,7 +303,12 @@ export async function joinableStore(db: D1Database, siteOrigin: string, register
 export async function lookupStoreConnection(
   db: D1Database,
   body: unknown,
-  options: { allowExactOrigin?: string; extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[] } = {},
+  options: {
+    allowExactOrigin?: string;
+    extraRegistered?: readonly RegisteredStoreService[];
+    disableHostedServices?: readonly StoreService[];
+    expectedOrganizationId?: string;
+  } = {},
 ): Promise<Response> {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return json(400, { error: 'invalid_request' });
   const input = body as Record<string, unknown>;
@@ -293,7 +320,7 @@ export async function lookupStoreConnection(
   if (options.allowExactOrigin && origin.origin !== options.allowExactOrigin) return json(400, { error: 'test_origin_not_admitted' });
   const registered = findRegistered(input.client_id, input.service, origin.origin, input.callback_uri, options.extraRegistered, options.disableHostedServices);
   if (!registered) return json(400, { error: 'invalid_callback' });
-  const joinable = await joinableStore(db, origin.origin, registered);
+  const joinable = await joinableStore(db, origin.origin, registered, options.expectedOrganizationId);
   return json(200, { finish_setup: joinable.ok });
 }
 
@@ -319,14 +346,18 @@ export async function finishStoreSetup(input: {
   const connection = await loadStoreConnection(input.db, body.connection_id);
   if (!connection) return json(400, { error: 'invalid_grant' });
   if (connection.protocolVersion !== STORE_CONNECTION_PROTOCOL_VERSION) return json(400, { error: 'unsupported_protocol' });
-  if (input.expectedOrganizationId && connection.organizationId !== input.expectedOrganizationId) return json(403, { error: 'owner_unavailable' });
+  if (input.expectedOrganizationId) {
+    if (connection.organizationId !== input.expectedOrganizationId) return json(403, { error: 'owner_unavailable' });
+  } else if (connection.organizationId?.startsWith(SELF_HOSTED_ORG_PREFIX)) {
+    return json(403, { error: 'organization_forbidden' });
+  }
   const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
   if (!registered || body.client_id !== connection.clientId) return json(400, { error: 'invalid_client' });
   if (Date.now() >= connection.expiresAt) return json(400, { error: 'expired_token' });
   // The verifier first: only the plugin that started this connection may finish it.
   if (await sha256Base64Url(body.code_verifier) !== connection.codeChallenge) return json(400, { error: 'invalid_grant' });
   if (connection.status !== 'pending') return json(400, { error: 'not_pending' });
-  const joinable = await joinableStore(input.db, connection.siteOrigin, registered);
+  const joinable = await joinableStore(input.db, connection.siteOrigin, registered, input.expectedOrganizationId);
   if (!joinable.ok) return json(409, { error: joinable.reason });
   const store = joinable.store;
   if (input.expectedOrganizationId && store.organizationId !== input.expectedOrganizationId) return json(403, { error: 'owner_unavailable' });

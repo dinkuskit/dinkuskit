@@ -7,9 +7,12 @@ import { DEFAULT_ORGANIZATION_NAME } from './organizations.ts';
 import { canonicalAccountId } from './identity.ts';
 import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassServiceRuntime } from './pass-config.ts';
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
-import { applyPendingMerchantMigrations } from './migrate.ts';
+import { applyPendingMerchantMigrations, isMerchantSchemaSettled } from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
-import { denyOwnedStoreConnection, hasForeignPendingConnections, loadStoreConnection } from './store.ts';
+import {
+  denyOwnedStoreConnection, hasForeignPendingConnections, loadStoreConnection,
+  SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX,
+} from './store.ts';
 import { cancelPluginKey, issueStorePass, serveStoreConnection } from './store-passes.ts';
 
 /**
@@ -31,9 +34,9 @@ async function ownerIdsForIssuer(issuer: string): Promise<PassOwnerIds> {
   const tag = [...digest.slice(0, 12)].map(byte => byte.toString(16).padStart(2, '0')).join('');
   return {
     userId: `pass-owner-${tag}`,
-    organizationId: `pass-owner-org-${tag}`,
+    organizationId: `${SELF_HOSTED_ORG_PREFIX}${tag}`,
     personSubject: `pass-owner-person-${tag}`,
-    businessSubject: `pass-owner-business-${tag}`,
+    businessSubject: `${SELF_HOSTED_BUSINESS_PREFIX}${tag}`,
   };
 }
 
@@ -147,21 +150,30 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
   const tableNames = (tables.results ?? [])
     .map(row => row.name)
     .filter(name => !name.startsWith('sqlite_') && !name.startsWith('_cf_'));
-  if (tableNames.length > 0) {
-    if (!tableNames.includes('dinkuskit_organization')) return false;
-    const existing = await db.prepare('SELECT organization_id FROM dinkuskit_organization LIMIT 2')
-      .all<{ organization_id: string }>();
-    const rows = existing.results ?? [];
-    if (rows.length > 1 || (rows.length === 1 && rows[0]!.organization_id !== ids.organizationId)) {
+  if (tableNames.length === 0) {
+    await applyPendingMerchantMigrations(db);
+    migrated.add(db);
+    return true;
+  }
+  if (!tableNames.includes('dinkuskit_organization')) return false;
+  const existing = await db.prepare('SELECT organization_id FROM dinkuskit_organization LIMIT 2')
+    .all<{ organization_id: string }>();
+  const rows = existing.results ?? [];
+  if (rows.length > 1 || (rows.length === 1 && rows[0]!.organization_id !== ids.organizationId)) {
+    return false;
+  }
+  if (rows.length === 0) {
+    // Never auto-migrate a pre-existing 0-org merchant database (eliminates DDL TOCTOU against foreign pre-16 DBs):
+    // a fresh dedicated self-hosted D1 starts with 0 tables above, and an already-initialized D1 either owns
+    // this issuer's sole org row or is already settled at CURRENT_MERCHANT_SCHEMA_VERSION with zero DDL needed.
+    if (!await isMerchantSchemaSettled(db)) return false;
+    try {
+      if (await hasForeignPendingConnections(db, ids.organizationId)) return false;
+    } catch {
       return false;
     }
-    if (rows.length === 0 && tableNames.includes('dinkuskit_store_connection')) {
-      try {
-        if (await hasForeignPendingConnections(db, ids.organizationId)) return false;
-      } catch {
-        return false;
-      }
-    }
+    migrated.add(db);
+    return true;
   }
   await applyPendingMerchantMigrations(db);
   migrated.add(db);
@@ -354,7 +366,10 @@ async function postConsent(
     if (await organizationCount(runtime.db) !== 0 || await hasForeignPendingConnections(runtime.db, ownerIds.organizationId)) {
       return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
     }
-    if (!await denyOwnedStoreConnection(runtime.db, pending.connectionId, ownerIds.businessSubject, ownerIds.organizationId)) {
+    if (!await denyOwnedStoreConnection(runtime.db, pending.connectionId, ownerIds.businessSubject, {
+      expectedOrganizationId: ownerIds.organizationId,
+      allowOwnerless: true,
+    })) {
       return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: 'not_owner' });
     }
     if (fromForm) {
@@ -455,6 +470,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     return lookupStoreConnection(runtime.db, body.value, {
       extraRegistered: runtime.extraRegistered,
       disableHostedServices: runtime.disableHostedServices,
+      expectedOrganizationId: ownerIds.organizationId,
     });
   }
   if (url.pathname === '/api/store-connections/token' && request.method === 'POST') {

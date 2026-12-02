@@ -6,7 +6,10 @@ import {
 import { HOSTED_PASS_CONFIG, type PassServiceConfig } from './pass-config.ts';
 import { shipRecipient, shipClaims, SHIP_SANDBOX_AUDIENCE, type ShipSandboxRegistration } from './ship-recipient.ts';
 import { signServicePass } from './jwt.ts';
-import { listPublicJwks, persistPublicJwk, revokeServiceGrant } from './store.ts';
+import {
+  listPublicJwks, persistPublicJwk, revokeServiceGrant,
+  SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX,
+} from './store.ts';
 
 /**
  * Store keys and the passes plugins trade them for. Each plugin gets its own key at
@@ -105,10 +108,18 @@ export async function cancelPluginKey(input: {
   }
   if (row.site_id !== fields.site_id) return json(403, { error: 'site_mismatch' });
   const scopeGuard = scoped
-    ? ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
-        WHERE i.site_id = ? AND i.account_subject = ? AND o.organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
-    : '';
-  const scopeArgs = scoped ? [row.site_id, input.expectedSubject!, input.expectedOrganizationId!] : [];
+    ? ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i
+        JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+        JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+        WHERE i.site_id = ? AND i.account_subject = ? AND o.organization_id = ?
+          AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+          AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'
+          AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
+    : ` AND NOT EXISTS (SELECT 1 FROM dinkuskit_store_identity i
+        LEFT JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        WHERE i.site_id = ? AND (i.account_subject LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' OR o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%'))`;
+  const scopeArgs = scoped ? [row.site_id, input.expectedSubject!, input.expectedOrganizationId!] : [row.site_id];
   // One transaction, and only while this exact key is still current: a key the owner already
   // disconnected (or replaced) cancels nothing, so it cannot deny a Connect approved since.
   const [, deleted] = await input.db.batch([
@@ -120,8 +131,9 @@ export async function cancelPluginKey(input: {
   ]) as { meta?: { changes?: number } }[];
   if ((deleted?.meta?.changes ?? 0) === 0) {
     if (scoped) {
-      const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
-      if (Number(countRow?.count ?? 0) !== 1) return json(403, { error: 'owner_unavailable' });
+      const stillExists = await input.db.prepare('SELECT 1 AS yes FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?')
+        .bind(hash, row.site_id, row.plugin).first<{ yes: number }>();
+      if (stillExists) return json(403, { error: 'owner_unavailable' });
     }
     return json(401, { error: 'invalid_store_key' });
   }
@@ -162,7 +174,7 @@ export async function serveStoreConnection(input: {
   if (input.expectedSubject && subject !== input.expectedSubject) return json(403, { error: 'owner_unavailable' });
   const orgFence = input.expectedOrganizationId
     ? ' AND o.organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1'
-    : '';
+    : ` AND o.organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%' AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%'`;
   const store = await input.db.prepare(`SELECT i.site_origin, o.name, ${STORE_ACTIVE} AS active FROM dinkuskit_store_identity i
     JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
     WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
@@ -283,7 +295,10 @@ export async function issueStorePass(input: {
     ? ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
         WHERE i.site_id = dinkuskit_plugin_key.site_id AND i.account_subject = ? AND o.organization_id = ?
           AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
-    : '';
+    : ` AND NOT EXISTS (SELECT 1 FROM dinkuskit_store_identity i
+        LEFT JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        WHERE i.site_id = dinkuskit_plugin_key.site_id
+          AND (i.account_subject LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' OR o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%'))`;
   // Only a plugin's own key from Connect: a key pasted before Connect no longer works (store-connect-no-paste-082).
   const used = await input.db.prepare(`UPDATE dinkuskit_plugin_key SET
       window_count = CASE WHEN window_start = ? THEN window_count + 1 ELSE 1 END,
@@ -305,7 +320,7 @@ export async function issueStorePass(input: {
 
   const storeScopeGuard = scoped
     ? ` AND i.account_subject = ? AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ? AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
-    : '';
+    : ` AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' AND NOT EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.authority_subject = i.account_subject AND o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%')`;
   // Atomically verify this exact key is still current alongside store, business, service-grant, and checkout test-mode state.
   const store = await input.db.prepare(`SELECT i.account_subject, i.site_origin, g.revoked, g.revoked_by,
       cs.live AS commerce_live, ${STORE_ACTIVE} AS store_active

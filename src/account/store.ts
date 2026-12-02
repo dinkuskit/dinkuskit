@@ -23,6 +23,8 @@ export type BootstrapOwnerInput = {
   organizationId: string;
   organizationName: string;
 };
+export const SELF_HOSTED_ORG_PREFIX = 'pass-owner-org-';
+export const SELF_HOSTED_BUSINESS_PREFIX = 'pass-owner-business-';
 /** Exact integer Unix milliseconds from SQLite's live clock (avoids Julian-day float rounding). */
 export const SQLITE_NOW_MS = "CAST(round(unixepoch('subsec') * 1000) AS INTEGER)";
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -144,14 +146,12 @@ export async function insertStoreConnection(
             AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
             AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
         )
-        OR (
-          NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-          AND NOT EXISTS (
-            SELECT 1 FROM dinkuskit_store_connection
-            WHERE status = 'pending' AND expires_at > ${SQLITE_NOW_MS}
-              AND (organization_id IS NULL OR organization_id <> ?)
-          )
-        )
+        OR NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM dinkuskit_store_connection
+        WHERE status = 'pending' AND expires_at > ${SQLITE_NOW_MS}
+          AND (organization_id IS NULL OR organization_id <> ?)
       )`)
       .bind(row.connectionId, row.clientId, row.service, row.siteId, row.siteOrigin, row.callbackUri, row.codeChallenge,
         row.challenge, row.protocolVersion, row.expiresAt, row.intervalSeconds, row.status, row.accountSubject,
@@ -201,13 +201,52 @@ export async function denyOwnedStoreConnection(
   db: D1Database,
   connectionId: string,
   subject: string,
-  expectedOrganizationId?: string,
+  options?: { expectedOrganizationId?: string; allowOwnerless?: boolean },
 ): Promise<boolean> {
-  const orgGuard = expectedOrganizationId ? ' AND organization_id = ?' : '';
+  const expectedOrg = options?.expectedOrganizationId;
+  if (expectedOrg) {
+    const orgClause = options?.allowOwnerless
+      ? 'AND NOT EXISTS (SELECT 1 FROM dinkuskit_organization)'
+      : `AND EXISTS (
+          SELECT 1 FROM dinkuskit_organization o
+          JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+          JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+          JOIN dinkuskit_user_selection s ON s.user_id = o.owner_user_id AND s.organization_id = o.organization_id
+          WHERE o.organization_id = ? AND o.authority_subject = ?
+            AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+            AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
+            AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+        )`;
+    const result = await db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied', account_subject = COALESCE(account_subject, ?)
+      WHERE connection_id = ? AND status = 'pending' AND protocol_version = 2 AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}
+        AND (account_subject IS NULL OR account_subject = ?) AND organization_id = ?
+        ${orgClause}
+        AND NOT EXISTS (
+          SELECT 1 FROM dinkuskit_store_connection f
+          WHERE f.status = 'pending' AND f.expires_at > ${SQLITE_NOW_MS}
+            AND (f.organization_id IS NULL OR f.organization_id <> ?)
+        )`)
+      .bind(
+        subject, connectionId, Date.now(), subject, expectedOrg,
+        ...(options?.allowOwnerless ? [] : [expectedOrg, subject]),
+        expectedOrg,
+      )
+      .run() as { meta?: { changes?: number } };
+    return (result.meta?.changes ?? 0) > 0;
+  }
   const result = await db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied', account_subject = COALESCE(account_subject, ?)
     WHERE connection_id = ? AND status = 'pending' AND protocol_version = 2 AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}
-      AND (account_subject IS NULL OR account_subject = ?)${orgGuard}`)
-    .bind(subject, connectionId, Date.now(), subject, ...(expectedOrganizationId ? [expectedOrganizationId] : []))
+      AND (account_subject IS NULL OR account_subject = ?)
+      AND (organization_id IS NULL OR organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%')
+      AND EXISTS (
+        SELECT 1 FROM dinkuskit_organization o
+        JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+        JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+        WHERE o.authority_subject = ? AND o.organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%'
+          AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+          AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
+      )`)
+    .bind(subject, connectionId, Date.now(), subject, subject)
     .run() as { meta?: { changes?: number } };
   return (result.meta?.changes ?? 0) > 0;
 }
@@ -238,7 +277,6 @@ export async function approveConnectionAndBind(db: D1Database, input: {
   const ownerPresent = input.ownerPresent ?? true;
   const selected = ownerPresent ? 'JOIN dinkuskit_user_selection s ON s.user_id = m.user_id AND s.organization_id = m.organization_id' : '';
   const singleOrgGuard = input.singleOrganization ? ' AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1' : '';
-  const singleOrgConnGuard = input.singleOrganization ? ' AND c.organization_id = ?' : '';
   const singleOrgUpdateGuard = input.singleOrganization ? ' AND organization_id = ?' : '';
   // Ship turns on when it connects (store-connect-ship-on-at-setup-126): the same grant row its switch used.
   const writesGrant = grant || Boolean(input.turnsOn);
@@ -276,107 +314,137 @@ export async function approveConnectionAndBind(db: D1Database, input: {
   if (existingGrant?.revoked && existingGrant.revokedBy === 'operator') return { ok: false, reason: 'grant_revoked' };
   const expiresAt = Date.now();
   const boot = input.bootstrapOwner;
-  const bootstrapGuardSql = `AND EXISTS (
-      SELECT 1 FROM dinkuskit_store_connection c
-      WHERE c.connection_id = ? AND c.status = 'pending' AND c.protocol_version = 2
-        AND c.expires_at > ? AND c.expires_at > ${SQLITE_NOW_MS}
-        AND (c.account_subject IS NULL OR c.account_subject = ?)
-        AND c.organization_id = ? AND c.site_id = ? AND c.site_origin = ? AND c.service = ?
-    ) AND NOT EXISTS (
-      SELECT 1 FROM dinkuskit_store_connection f
-      WHERE f.status = 'pending' AND f.expires_at > ${SQLITE_NOW_MS}
-        AND (f.organization_id IS NULL OR f.organization_id <> ?)
-    ) AND NOT EXISTS (
-      SELECT 1 FROM dinkuskit_service_grant g WHERE g.site_id = ? AND g.service = ? AND g.revoked = 1 AND g.revoked_by = 'operator'
-    ) AND NOT EXISTS (
-      SELECT 1 FROM dinkuskit_store_identity i
-      WHERE (i.site_id = ? OR i.site_origin = ?) AND (i.site_id <> ? OR i.site_origin <> ? OR i.account_subject <> ?)
-    )`;
-  const bootstrapGuardArgs = [
-    input.connectionId, expiresAt, input.subject, input.organizationId, input.siteId, input.siteOrigin, input.service,
-    input.organizationId,
-    input.siteId, input.service,
-    input.siteId, input.siteOrigin, input.siteId, input.siteOrigin, input.subject,
-  ];
-  const bootstrapStatements = boot ? [
-    db.prepare(`INSERT OR IGNORE INTO "user" (id, name, email, emailVerified, createdAt, updatedAt)
-      SELECT ?, 'Owner', ?, 1, ?, ?
-      WHERE NOT EXISTS (SELECT 1 FROM dinkuskit_organization) ${bootstrapGuardSql}`)
-      .bind(boot.userId, boot.email, now, now, ...bootstrapGuardArgs),
-    db.prepare(`INSERT OR IGNORE INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at)
-      SELECT ?, ?, 0, ?, ?
-      WHERE NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-        AND EXISTS (SELECT 1 FROM "user" WHERE id = ?) ${bootstrapGuardSql}`)
-      .bind(boot.userId, boot.personSubject, now, now, boot.userId, ...bootstrapGuardArgs),
-    db.prepare(`INSERT OR IGNORE INTO dinkuskit_organization
-      (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
-      SELECT ?, ?, 'active', ?, ?, 'admitted', ?, ?, ?
-      WHERE NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-        AND EXISTS (SELECT 1 FROM dinkuskit_account WHERE user_id = ? AND disabled = 0) ${bootstrapGuardSql}`)
-      .bind(boot.organizationId, boot.organizationName, boot.userId, boot.businessSubject, boot.userId, now, now, boot.userId, ...bootstrapGuardArgs),
-    db.prepare(`INSERT OR IGNORE INTO dinkuskit_membership
-      (organization_id, user_id, role, status, permissions, created_at, updated_at)
-      SELECT ?, ?, 'owner', 'active', '[]', ?, ?
-      WHERE EXISTS (SELECT 1 FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?)
-        AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 ${bootstrapGuardSql}`)
-      .bind(boot.organizationId, boot.userId, now, now, boot.organizationId, boot.userId, ...bootstrapGuardArgs),
-    db.prepare(`INSERT OR IGNORE INTO dinkuskit_user_selection (user_id, organization_id, updated_at)
-      SELECT ?, ?, ?
-      WHERE EXISTS (SELECT 1 FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?)
-        AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 ${bootstrapGuardSql}`)
-      .bind(boot.userId, boot.organizationId, now, boot.organizationId, boot.userId, ...bootstrapGuardArgs),
-  ] : [];
-  try {
-    const statements = [
-      ...bootstrapStatements,
-      ...(registersStore && ownerPresent ? [db.prepare(`INSERT OR IGNORE INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at)
-        SELECT ?, ?, ?, ? WHERE EXISTS (
-          SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_membership m ON m.organization_id = o.organization_id
-          JOIN dinkuskit_account a ON a.user_id = m.user_id ${selected}
-          WHERE o.organization_id = ? AND o.authority_subject = ? AND o.owner_user_id = ? AND m.user_id = o.owner_user_id
-            AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND a.disabled = 0${singleOrgGuard}
-        ) AND EXISTS (
-          SELECT 1 FROM dinkuskit_store_connection c
-          WHERE c.connection_id = ? AND c.status = 'pending' AND c.protocol_version = 2
-            AND c.expires_at > ? AND c.expires_at > ${SQLITE_NOW_MS}
-            AND (c.account_subject IS NULL OR c.account_subject = ?) AND c.site_id = ? AND c.site_origin = ? AND c.service = ?${singleOrgConnGuard}
-        ) AND NOT EXISTS (
-          SELECT 1 FROM dinkuskit_service_grant g WHERE g.site_id = ? AND g.service = ? AND g.revoked = 1 AND g.revoked_by = 'operator'
-        )`).bind(input.siteId, input.siteOrigin, input.subject, now, input.organizationId, input.subject, input.actorUserId,
-          input.connectionId, expiresAt, input.subject, input.siteId, input.siteOrigin, input.service,
-          ...(input.singleOrganization ? [input.organizationId] : []),
-          input.siteId, input.service)] : []),
-      db.prepare(`UPDATE dinkuskit_store_connection SET status = 'approved', account_subject = ?, organization_id = ?, consented_at = ?
+  const approvedConnGuard = `EXISTS (
+    SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ? AND status = 'approved' AND protocol_version = 2
+      AND account_subject = ? AND organization_id = ? AND site_id = ? AND site_origin = ? AND service = ?
+  )`;
+  const approvedConnArgs = [input.connectionId, input.subject, input.organizationId, input.siteId, input.siteOrigin, input.service];
+  // Statement 0: atomically transition pending -> approved with ONE live-clock check for the entire batch.
+  // All subsequent bootstrap/identity/grant statements check status = 'approved' with zero clock re-evaluation.
+  const approveUpdate = boot
+    ? db.prepare(`UPDATE dinkuskit_store_connection SET status = 'approved', account_subject = ?, organization_id = ?, consented_at = ?
+        WHERE connection_id = ? AND status = 'pending' AND protocol_version = 2
+          AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}
+          AND (account_subject IS NULL OR account_subject = ?)
+          AND organization_id = ? AND site_id = ? AND site_origin = ? AND service = ?
+          AND NOT EXISTS (SELECT 1 FROM dinkuskit_service_grant WHERE site_id = ? AND service = ? AND revoked = 1 AND revoked_by = 'operator')
+          AND NOT EXISTS (
+            SELECT 1 FROM dinkuskit_store_identity
+            WHERE (site_id = ? OR site_origin = ?) AND (site_id <> ? OR site_origin <> ? OR account_subject <> ?)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM dinkuskit_store_connection f
+            WHERE f.status = 'pending' AND f.expires_at > ${SQLITE_NOW_MS}
+              AND (f.organization_id IS NULL OR f.organization_id <> ?)
+          )
+          AND (
+            EXISTS (
+              SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_membership m ON m.organization_id = o.organization_id
+              JOIN dinkuskit_account a ON a.user_id = m.user_id ${selected}
+              WHERE o.organization_id = ? AND o.authority_subject = ? AND o.owner_user_id = ? AND m.user_id = o.owner_user_id
+                AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND a.disabled = 0
+                AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+            )
+            OR (
+              NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
+              AND NOT EXISTS (SELECT 1 FROM "user" WHERE email = ? AND id <> ?)
+              AND NOT EXISTS (SELECT 1 FROM dinkuskit_account WHERE user_id = ? AND disabled = 1)
+            )
+          )`)
+        .bind(
+          input.subject, input.organizationId, now,
+          input.connectionId, expiresAt, input.subject,
+          input.organizationId, input.siteId, input.siteOrigin, input.service,
+          input.siteId, input.service,
+          input.siteId, input.siteOrigin, input.siteId, input.siteOrigin, input.subject,
+          input.organizationId,
+          input.organizationId, input.subject, input.actorUserId,
+          boot.email, boot.userId, boot.userId,
+        )
+    : db.prepare(`UPDATE dinkuskit_store_connection SET status = 'approved', account_subject = ?, organization_id = ?, consented_at = ?
         WHERE connection_id = ? AND status = 'pending' AND protocol_version = 2 AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}
           AND (account_subject IS NULL OR account_subject = ?) AND site_id = ? AND site_origin = ? AND service = ?${singleOrgUpdateGuard}
-          AND EXISTS (SELECT 1 FROM dinkuskit_store_identity WHERE site_id = ? AND site_origin = ? AND account_subject = ?)
+          AND ${registersStore && ownerPresent
+            ? 'NOT EXISTS (SELECT 1 FROM dinkuskit_store_identity WHERE (site_id = ? OR site_origin = ?) AND (site_id <> ? OR site_origin <> ? OR account_subject <> ?))'
+            : 'EXISTS (SELECT 1 FROM dinkuskit_store_identity WHERE site_id = ? AND site_origin = ? AND account_subject = ?)'}
           AND NOT EXISTS (SELECT 1 FROM dinkuskit_service_grant WHERE site_id = ? AND service = ? AND revoked = 1 AND revoked_by = 'operator')
           AND EXISTS (SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_membership m ON m.organization_id = o.organization_id
             JOIN dinkuskit_account a ON a.user_id = m.user_id ${selected}
             WHERE o.organization_id = ? AND o.authority_subject = ? AND o.owner_user_id = ? AND m.user_id = o.owner_user_id
-              AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND a.disabled = 0${singleOrgGuard})${ownerWordStands}`)
-        .bind(input.subject, input.organizationId, now, input.connectionId, expiresAt, input.subject, input.siteId, input.siteOrigin, input.service,
+              AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND a.disabled = 0${singleOrgGuard})
+          ${input.singleOrganization
+            ? `AND NOT EXISTS (SELECT 1 FROM dinkuskit_store_connection f WHERE f.status = 'pending' AND f.expires_at > ${SQLITE_NOW_MS} AND (f.organization_id IS NULL OR f.organization_id <> ?))`
+            : ''}${ownerWordStands}`)
+        .bind(
+          input.subject, input.organizationId, now,
+          input.connectionId, expiresAt, input.subject, input.siteId, input.siteOrigin, input.service,
           ...(input.singleOrganization ? [input.organizationId] : []),
-          input.siteId, input.siteOrigin, input.subject, input.siteId, input.service, input.organizationId, input.subject, input.actorUserId,
-          ...(ownerPresent ? [] : [input.siteId, input.service, input.siteId, input.service])),
-      ...(writesGrant ? [db.prepare(`INSERT INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at)
-        SELECT ?, ?, 0, ?, NULL WHERE EXISTS (
-          SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ? AND status = 'approved' AND protocol_version = 2
-            AND account_subject = ? AND organization_id = ? AND site_id = ? AND site_origin = ? AND service = ?
-        ) ON CONFLICT(site_id, service) DO UPDATE SET revoked = 0, granted_at = excluded.granted_at, revoked_at = NULL, revoked_by = NULL
-          WHERE dinkuskit_service_grant.revoked = 0 OR dinkuskit_service_grant.revoked_by IS NOT 'operator'`)
-        .bind(input.siteId, input.service, now, input.connectionId, input.subject, input.organizationId, input.siteId, input.siteOrigin, input.service)] : []),
-      // The owner's own Approve brings back a plugin they disconnected (connect-finish-setup-disconnect-137).
-      ...(ownerPresent ? [db.prepare(`DELETE FROM dinkuskit_plugin_disconnect WHERE site_id = ? AND plugin = ? AND EXISTS (
-          SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ? AND status = 'approved' AND account_subject = ? AND site_id = ? AND service = ?)`)
-        .bind(input.siteId, input.service, input.connectionId, input.subject, input.siteId, input.service)] : []),
+          ...(registersStore && ownerPresent
+            ? [input.siteId, input.siteOrigin, input.siteId, input.siteOrigin, input.subject]
+            : [input.siteId, input.siteOrigin, input.subject]),
+          input.siteId, input.service, input.organizationId, input.subject, input.actorUserId,
+          ...(input.singleOrganization ? [input.organizationId] : []),
+          ...(ownerPresent ? [] : [input.siteId, input.service, input.siteId, input.service]),
+        );
+  const bootstrapStatements = boot ? [
+    db.prepare(`INSERT OR IGNORE INTO "user" (id, name, email, emailVerified, createdAt, updatedAt)
+      SELECT ?, 'Owner', ?, 1, ?, ?
+      WHERE NOT EXISTS (SELECT 1 FROM dinkuskit_organization) AND ${approvedConnGuard}`)
+      .bind(boot.userId, boot.email, now, now, ...approvedConnArgs),
+    db.prepare(`INSERT OR IGNORE INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at)
+      SELECT ?, ?, 0, ?, ?
+      WHERE NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
+        AND EXISTS (SELECT 1 FROM "user" WHERE id = ?) AND ${approvedConnGuard}`)
+      .bind(boot.userId, boot.personSubject, now, now, boot.userId, ...approvedConnArgs),
+    db.prepare(`INSERT OR IGNORE INTO dinkuskit_organization
+      (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+      SELECT ?, ?, 'active', ?, ?, 'admitted', ?, ?, ?
+      WHERE NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
+        AND EXISTS (SELECT 1 FROM dinkuskit_account WHERE user_id = ? AND disabled = 0) AND ${approvedConnGuard}`)
+      .bind(boot.organizationId, boot.organizationName, boot.userId, boot.businessSubject, boot.userId, now, now, boot.userId, ...approvedConnArgs),
+    db.prepare(`INSERT OR IGNORE INTO dinkuskit_membership
+      (organization_id, user_id, role, status, permissions, created_at, updated_at)
+      SELECT ?, ?, 'owner', 'active', '[]', ?, ?
+      WHERE EXISTS (SELECT 1 FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?)
+        AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${approvedConnGuard}`)
+      .bind(boot.organizationId, boot.userId, now, now, boot.organizationId, boot.userId, ...approvedConnArgs),
+    db.prepare(`INSERT OR IGNORE INTO dinkuskit_user_selection (user_id, organization_id, updated_at)
+      SELECT ?, ?, ?
+      WHERE EXISTS (SELECT 1 FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?)
+        AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${approvedConnGuard}`)
+      .bind(boot.userId, boot.organizationId, now, boot.organizationId, boot.userId, ...approvedConnArgs),
+  ] : [];
+  let batchResults: { meta?: { changes?: number } }[];
+  let grantStatementIndex = -1;
+  try {
+    const statements: ReturnType<D1Database['prepare']>[] = [
+      approveUpdate,
+      ...bootstrapStatements,
+      ...(registersStore && ownerPresent ? [db.prepare(`INSERT OR IGNORE INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at)
+        SELECT ?, ?, ?, ? WHERE ${approvedConnGuard}`)
+        .bind(input.siteId, input.siteOrigin, input.subject, now, ...approvedConnArgs)] : []),
     ];
-    await db.batch(statements);
+    if (writesGrant) {
+      grantStatementIndex = statements.length;
+      statements.push(db.prepare(`INSERT INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at)
+        SELECT ?, ?, 0, ?, NULL WHERE ${approvedConnGuard}
+        ON CONFLICT(site_id, service) DO UPDATE SET revoked = 0, granted_at = excluded.granted_at, revoked_at = NULL, revoked_by = NULL
+          WHERE dinkuskit_service_grant.revoked = 0 OR dinkuskit_service_grant.revoked_by IS NOT 'operator'`)
+        .bind(input.siteId, input.service, now, ...approvedConnArgs));
+    }
+    if (ownerPresent) {
+      // The owner's own Approve brings back a plugin they disconnected (connect-finish-setup-disconnect-137).
+      statements.push(db.prepare(`DELETE FROM dinkuskit_plugin_disconnect WHERE site_id = ? AND plugin = ? AND EXISTS (
+          SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ? AND status = 'approved' AND account_subject = ? AND site_id = ? AND service = ?)`)
+        .bind(input.siteId, input.service, input.connectionId, input.subject, input.siteId, input.service));
+    }
+    batchResults = await db.batch(statements) as { meta?: { changes?: number } }[];
   } catch {
     return { ok: false, reason: 'ownership_conflict' };
   }
-  const approved = await loadStoreConnection(db, input.connectionId);
-  if (approved?.status !== 'approved' || approved.accountSubject !== input.subject) {
+  const approvedChanges = batchResults[0]?.meta?.changes ?? 0;
+  if (approvedChanges === 0) {
+    const approved = await loadStoreConnection(db, input.connectionId);
     if (input.singleOrganization) {
       const countRow = await db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
       const orgCount = Number(countRow?.count ?? 0);
@@ -385,7 +453,8 @@ export async function approveConnectionAndBind(db: D1Database, input: {
         const ownOrg = await db.prepare('SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ?')
           .bind(input.organizationId).first<{ yes: number }>();
         if (!ownOrg) return { ok: false, reason: 'owner_unavailable' };
-      } else if (await hasForeignPendingConnections(db, input.organizationId)) {
+      }
+      if (await hasForeignPendingConnections(db, input.organizationId)) {
         return { ok: false, reason: 'owner_unavailable' };
       }
     }
@@ -400,6 +469,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
     return { ok: false, reason: 'approval_failed' };
   }
   if (!grant) return { ok: true };
+  if (grantStatementIndex >= 0 && (batchResults[grantStatementIndex]?.meta?.changes ?? 0) > 0) return { ok: true };
   const bound = await loadActiveBinding(db, input.siteId, input.service);
   if (!bound || bound.accountSubject !== input.subject || bound.siteOrigin !== input.siteOrigin || bound.revoked) return { ok: false, reason: 'approval_failed' };
   return { ok: true };
@@ -422,8 +492,10 @@ export async function redeemStoreConnection(db: D1Database, input: {
     : `EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.site_origin = ? AND i.account_subject = ?)`;
   const orgScope = input.expectedOrganizationId
     ? ' AND organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1'
-    : '';
-  const orgMatch = input.expectedOrganizationId ? ' AND o.organization_id = ?' : '';
+    : ` AND (organization_id IS NULL OR organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%') AND account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%'`;
+  const orgMatch = input.expectedOrganizationId
+    ? ' AND o.organization_id = ?'
+    : ` AND o.organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%'`;
   const redeem = db.prepare(`UPDATE dinkuskit_store_connection SET status = 'redeemed', redeemed_at = ?
     WHERE connection_id = ? AND status = 'approved' AND protocol_version = 2 AND account_subject = ? AND service = ? AND site_id = ? AND site_origin = ?
       AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}${orgScope}

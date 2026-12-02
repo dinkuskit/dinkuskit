@@ -3,7 +3,7 @@ import { createLocalJWKSet, jwtVerify } from 'jose';
 import { COMMERCE_SETTINGS_PASS, STORE_PASS_SERVICES } from './config.ts';
 import { HOSTED_PASS_CONFIG, type PassServiceConfig } from './pass-config.ts';
 import { prepareServiceAccess } from './jwt.ts';
-import { listPublicJwks, persistPublicJwk } from './store.ts';
+import { listPublicJwks, persistPublicJwk, SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX } from './store.ts';
 import { listStoreSetup, STORE_ACTIVE } from './store-passes.ts';
 
 /**
@@ -243,7 +243,7 @@ export async function serveCommerceSettings(input: {
   // anything here signs a Payments pass on its behalf.
   const orgFence = input.expectedOrganizationId
     ? ' AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ? AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)'
-    : '';
+    : ` AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' AND NOT EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.authority_subject = i.account_subject AND o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%')`;
   const active = await input.db.prepare(`SELECT ${STORE_ACTIVE} AS active FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
     .bind(siteId, subject, ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []))
     .first<{ active: number }>();

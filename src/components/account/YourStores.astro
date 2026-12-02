@@ -39,7 +39,7 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
           ))}
         </ul>
       )
-    ) : visibleBindings.length === 0 ? (visibleStores.length === 0 ? <p>No store is connected yet. Install the DinkusKit Commerce plugin in your EmDash store, open Commerce Settings and press Connect. You'll come back here to approve it. Then do the same in Payments and Ship.</p> : null) : (
+    ) : visibleBindings.length === 0 ? (visibleStores.length === 0 ? <><p>No store is connected yet. Install the DinkusKit Commerce plugin in your EmDash store, open Commerce Settings and press Connect. You'll come back here to approve it. Then do the same in Payments and Ship.</p><p><a class="start-button" href="/sandbox">Simulate a Dinkus Run</a></p><p>Not ready to connect anything? A disposable sandbox plays one full run with test data only and touches nothing live.</p></> : null) : (
       <ul class="store-rows binding-rows">
         {visibleBindings.map(binding => (
           <li class="store-row">

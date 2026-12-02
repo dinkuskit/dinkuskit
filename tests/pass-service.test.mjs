@@ -4317,7 +4317,10 @@ test('security regression R16-1..R16-4: premature v16 ledger row cannot skip v6 
 
 test('security regression R17-1..R17-5: premature v6 ledger clearing, complete milestone checks, Connect owner binding, pending cap & covering index, and atomic Deny diagnostics', async () => {
   const { applyPendingMerchantMigrations, MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
-  const { MAX_SELF_HOSTED_PENDING_CONNECTIONS, NO_FOREIGN_PENDING_SQL } = await import('../src/account/store.ts');
+  const {
+    MAX_SELF_HOSTED_PENDING_CONNECTIONS, MAX_SELF_HOSTED_PENDING_PER_INSTALLATION,
+    MAX_SELF_HOSTED_PENDING_UNREGISTERED, NO_FOREIGN_PENDING_SQL,
+  } = await import('../src/account/store.ts');
   const nowSec = Math.floor(Date.now() / 1000);
 
   // R17-1: Physical v5 with BOTH premature v6 and v16 ledger rows + orphaned FK clears v6 from ledger
@@ -4361,7 +4364,16 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       missingIdSqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_store_identity'").get(),
       undefined,
     );
-    // Cold Worker detects missing dinkuskit_store_identity, repairs it cleanly, and Connect returns 200.
+    // R18-1 (R17-2 warm binding): Warm cached Worker ALSO detects missing dinkuskit_store_identity,
+    // evicts its cache, repairs migration 7 cleanly, and lets Connect succeed immediately!
+    const warmAfterRepair = await seeded.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+    assert.equal(warmAfterRepair.status, 200);
+    assert.ok(
+      missingIdSqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_store_identity'").get(),
+      'warm binding must detect missing dinkuskit_store_identity and restore it via migration 7 gap repair',
+    );
+    // Drop again and verify a cold Worker also detects and repairs it cleanly.
+    missingIdSqlite.exec('PRAGMA foreign_keys = OFF; DROP TABLE dinkuskit_store_identity; PRAGMA foreign_keys = ON;');
     const cold = await boot(missingIdSqlite);
     const afterRepair = await cold.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
     assert.equal(afterRepair.status, 200);
@@ -4371,10 +4383,13 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
     );
 
     // If dinkuskit_service_grant held an orphaned row when dinkuskit_store_identity was missing,
-    // gap repair detects the FK violation and fails BOTH the first call AND retry!
+    // gap repair detects the FK violation and fails BOTH the first call AND retry —
+    // even if a restored ledger adds an extra version 17 so recordedVersions.size === 16 (R18-2)!
     missingIdSqlite.exec("PRAGMA foreign_keys = OFF; INSERT INTO dinkuskit_service_grant (site_id, service, revoked, granted_at) VALUES ('orphan-site', 'payments', 0, 1); DROP TABLE dinkuskit_store_identity; PRAGMA foreign_keys = ON;");
     const orphanDb = wrapDb(missingIdSqlite);
     await assert.rejects(() => applyPendingMerchantMigrations(orphanDb), /merchant_migration_foreign_key_check_failed/);
+    missingIdSqlite.prepare(`INSERT OR REPLACE INTO dinkuskit_schema_migrations (version, name, applied_at) VALUES (17, '0017_extra.sql', ?)`).run(nowSec);
+    assert.equal(missingIdSqlite.prepare('SELECT COUNT(*) AS c FROM dinkuskit_schema_migrations').get().c, 16);
     await assert.rejects(() => applyPendingMerchantMigrations(orphanDb), /merchant_migration_foreign_key_check_failed/);
   } finally { missingIdSqlite.close(); }
 
@@ -4461,25 +4476,29 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
     assert.equal(pass.sqlite.prepare("SELECT COUNT(*) AS c FROM dinkuskit_store_connection WHERE status = 'pending'").get().c, beforePendingCount);
     restoreOwner();
 
-    // R17-5a: Owned Deny when dinkuskit_pass_service_owner is dropped right before denyOwnedStoreConnection
-    // AND a concurrent cold Worker immediately backfills it before consentStoreConnection resumes
-    // STILL returns 403 owner_unavailable (never 403 not_owner)!
+    // R17-5a / R18-7: Owned Deny when dinkuskit_pass_service_owner is dropped right before the Deny
+    // UPDATE batch specifically AND a concurrent cold Worker immediately backfills it before
+    // consentStoreConnection resumes STILL returns 403 owner_unavailable (never 403 not_owner)!
     const denyBackfillStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) })).json();
     let droppedAndBackfilled = false;
+    let denyThrewMissingMarker = false;
+    let backfilledMarker = false;
     const backfillRaceDb = {
       prepare(sql) {
-        return baseDb.prepare(sql);
+        return Object.assign(baseDb.prepare(sql), { _sql: sql });
       },
       async batch(queries) {
-        if (!droppedAndBackfilled && queries.length === 2) {
+        if (!droppedAndBackfilled && queries.some(q => typeof q._sql === 'string' && q._sql.includes("SET status = 'denied'"))) {
           droppedAndBackfilled = true;
           pass.sqlite.exec('DROP TABLE dinkuskit_pass_service_owner');
           try {
             return await baseDb.batch(queries);
           } catch (error) {
+            denyThrewMissingMarker = true;
             // Simulate a concurrent cold Worker backfilling the marker immediately after the missing-table error!
             pass.sqlite.exec(`CREATE TABLE dinkuskit_pass_service_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), organization_id TEXT NOT NULL)`);
             pass.sqlite.prepare('INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id) VALUES (1, ?)').run(ownerRow.organization_id);
+            backfilledMarker = true;
             throw error;
           }
         }
@@ -4494,11 +4513,50 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       { ...pass.env, MERCHANT_DB: backfillRaceDb },
     );
     assert.equal(droppedAndBackfilled, true);
+    assert.equal(denyThrewMissingMarker, true);
+    assert.equal(backfilledMarker, true);
     assert.deepEqual([backfillRaceRes.status, await backfillRaceRes.json()], [403, { error: 'owner_unavailable' }]);
     assert.equal(
       pass.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get(denyBackfillStart.connection_id).status,
       'pending',
     );
+
+    // R18-3: Owned Deny when a pending connection expires right after Deny reads it AND another
+    // Connect prunes the expired row before the Deny batch runs returns 400 expired_token (not 400 not_pending).
+    const prunedDenyStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) })).json();
+    // Set expires_at 15ms in the future so preflight reads it as unexpired, then expire + prune via real Connect before Deny batch runs!
+    pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = ?')
+      .run(Date.now() + 15, prunedDenyStart.connection_id);
+    let prunedBeforeDeny = false;
+    const prunedDenyDb = {
+      prepare(sql) {
+        return Object.assign(baseDb.prepare(sql), { _sql: sql });
+      },
+      async batch(queries) {
+        if (!prunedBeforeDeny && queries.some(q => typeof q._sql === 'string' && q._sql.includes("SET status = 'denied'"))) {
+          prunedBeforeDeny = true;
+          await new Promise(resolve => setTimeout(resolve, 25));
+          // Another Connect prunes the now-expired pending row before Deny's batch runs!
+          const otherRes = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+          assert.equal(otherRes.status, 200);
+          assert.equal(
+            pass.sqlite.prepare('SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ?').get(prunedDenyStart.connection_id),
+            undefined,
+            'expired connection must be pruned by the concurrent Connect before Deny runs',
+          );
+        }
+        return baseDb.batch(queries);
+      },
+    };
+    const prunedDenyRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: pass.owner,
+        body: JSON.stringify({ connection_id: prunedDenyStart.connection_id, action: 'deny' }),
+      }),
+      { ...pass.env, MERCHANT_DB: prunedDenyDb },
+    );
+    assert.equal(prunedBeforeDeny, true);
+    assert.deepEqual([prunedDenyRes.status, await prunedDenyRes.json()], [400, { error: 'expired_token' }]);
 
     // R17-5b: Owned Deny when connection expires while Deny update is queued returns 400 expired_token (not 403 not_owner).
     let expiredForDeny = false;
@@ -4547,17 +4605,206 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
     assert.equal(approvedBeforeDeny, true);
     assert.deepEqual([concurrentDenyRes.status, await concurrentDenyRes.json()], [400, { error: 'not_pending' }]);
 
-    // R17-4c: Self-hosted Connect enforces MAX_SELF_HOSTED_PENDING_CONNECTIONS cap (429 too_many_pending_connections)
+    // R18-5: Missing owner table with immediate concurrent backfill preserves 403 owner_unavailable
+    // on BOTH POST /api/commerce-settings (saveOwnedCommerceSettings) and GET /api/commerce-settings (serveCommerceSettings)!
+    const payments = await connectPlugin(PAYMENTS);
+    assert.equal(payments.exchanged.status, 200);
+    const siteId = commerce.started.site_id;
+    assert.equal((await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: pass.owner,
+      body: JSON.stringify({ site_id: siteId, shipping_mode: 'free', payments_mode: 'test' }),
+    })).status, 200);
+    const settingsPass = (await (await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${commerce.token.store_key}` },
+      body: JSON.stringify({ audience: 'dinkuskit', scope: 'commerce:settings', site_id: siteId }),
+    })).json()).access_token;
+
+    // 5a) POST /api/commerce-settings with missing marker + immediate backfill -> 403 owner_unavailable (not 403 forbidden)
+    let saveDropFired = false, saveThrewMissing = false, saveBackfilled = false;
+    const saveBackfillDb = {
+      prepare(sql) { return Object.assign(baseDb.prepare(sql), { _sql: sql }); },
+      async batch(queries) {
+        if (!saveDropFired && queries.some(q => typeof q._sql === 'string' && q._sql.includes('INSERT INTO dinkuskit_commerce_settings'))) {
+          saveDropFired = true;
+          pass.sqlite.exec('DROP TABLE dinkuskit_pass_service_owner');
+          try {
+            return await baseDb.batch(queries);
+          } catch (error) {
+            saveThrewMissing = true;
+            pass.sqlite.exec(`CREATE TABLE dinkuskit_pass_service_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), organization_id TEXT NOT NULL)`);
+            pass.sqlite.prepare('INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id) VALUES (1, ?)').run(ownerRow.organization_id);
+            saveBackfilled = true;
+            throw error;
+          }
+        }
+        return baseDb.batch(queries);
+      },
+    };
+    const saveBackfillRes = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, {
+        method: 'POST', headers: pass.owner,
+        body: JSON.stringify({ site_id: siteId, shipping_mode: 'flat', shipping_amount: '5.00', payments_mode: 'test' }),
+      }),
+      { ...pass.env, MERCHANT_DB: saveBackfillDb },
+    );
+    assert.equal(saveDropFired, true);
+    assert.equal(saveThrewMissing, true);
+    assert.equal(saveBackfilled, true);
+    assert.deepEqual([saveBackfillRes.status, await saveBackfillRes.json()], [403, { error: 'owner_unavailable' }]);
+
+    // 5b) GET /api/commerce-settings with missing marker + immediate backfill -> 403 owner_unavailable (not 401 invalid_pass)
+    let snapDropFired = false, snapThrewMissing = false, snapBackfilled = false;
+    const snapBackfillDb = {
+      prepare(sql) {
+        const inner = baseDb.prepare(sql);
+        if (!snapDropFired && sql.includes('AS payments_granted_at') && sql.includes('LEFT JOIN dinkuskit_commerce_settings')) {
+          return {
+            bind(...args) {
+              const bound = inner.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  if (!snapDropFired) {
+                    snapDropFired = true;
+                    pass.sqlite.exec('DROP TABLE dinkuskit_pass_service_owner');
+                    try {
+                      return await bound.first();
+                    } catch (error) {
+                      snapThrewMissing = true;
+                      pass.sqlite.exec(`CREATE TABLE dinkuskit_pass_service_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), organization_id TEXT NOT NULL)`);
+                      pass.sqlite.prepare('INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id) VALUES (1, ?)').run(ownerRow.organization_id);
+                      snapBackfilled = true;
+                      throw error;
+                    }
+                  }
+                  return bound.first();
+                },
+              };
+            },
+          };
+        }
+        return inner;
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const snapBackfillRes = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, { headers: { authorization: `Bearer ${settingsPass}` } }),
+      { ...pass.env, MERCHANT_DB: snapBackfillDb },
+    );
+    assert.equal(snapDropFired, true);
+    assert.equal(snapThrewMissing, true);
+    assert.equal(snapBackfilled, true);
+    assert.deepEqual([snapBackfillRes.status, await snapBackfillRes.json()], [403, { error: 'owner_unavailable' }]);
+
+    // R18-6a: Post-preflight same-org owner transfer right before joinableStore on /lookup returns finish_setup: false.
+    let xferLookup = false;
+    const lookupRaceDb = {
+      prepare(sql) {
+        if (!xferLookup && sql.includes('FROM dinkuskit_store_identity i') && sql.includes('dinkuskit_plugin_key')) {
+          xferLookup = true;
+          transferOwner();
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const lookupRaceRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/lookup`, {
+        method: 'POST',
+        body: JSON.stringify({
+          protocol_version: 2, client_id: SHIP.client_id, service: 'ship',
+          site_origin: STORE, callback_uri: STORE + SHIP.callback,
+        }),
+      }),
+      { ...pass.env, MERCHANT_DB: lookupRaceDb },
+    );
+    assert.equal(xferLookup, true);
+    assert.deepEqual([lookupRaceRes.status, await lookupRaceRes.json()], [200, { finish_setup: false }]);
+    restoreOwner();
+
+    // R18-6b: Post-preflight same-org owner transfer right before approveConnectionAndBind returns 403 owner_unavailable (not 409 approval_failed).
+    const approveXferBody = connectBody(SHIP);
+    const approveXferStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(approveXferBody.request) })).json();
+    pass.remember(approveXferStart, approveXferBody.request);
+    let xferApprove = false;
+    const approveRaceDb = {
+      prepare(sql) {
+        if (!xferApprove && sql.includes('SET status = ?, account_subject = ?, organization_id = ?, consented_at =')) {
+          xferApprove = true;
+          transferOwner();
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const approveRaceRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: pass.owner,
+        body: JSON.stringify({ connection_id: approveXferStart.connection_id, action: 'approve' }),
+      }),
+      { ...pass.env, MERCHANT_DB: approveRaceDb },
+      {
+        proofFetch: async () => ({
+          ok: true, transport: 'simulation',
+          receipt: {
+            version: 2, connection_id: approveXferStart.connection_id, challenge: approveXferStart.challenge,
+            client_id: SHIP.client_id, service: 'ship', site_id: approveXferStart.site_id, site_origin: STORE,
+            callback_uri: STORE + SHIP.callback, code_challenge: approveXferBody.request.code_challenge, expires_at: approveXferStart.expires_at,
+          },
+        }),
+      },
+    );
+    assert.equal(xferApprove, true);
+    assert.deepEqual([approveRaceRes.status, await approveRaceRes.json()], [403, { error: 'owner_unavailable' }]);
+    restoreOwner();
+
+    // R17-4c / R18-4: Self-hosted Connect enforces per-installation (4), unregistered (16), and global (64)
+    // live pending caps atomically, isolating legitimate plugins & registered stores from single-origin floods,
     // and prunes expired same-org pending rows atomically on the next Connect start.
+    const INVENTORY = { client_id: 'dinkus-inventory-emdash', service: 'inventory', callback: '/_emdash/admin/plugins/dinkus-inventory/inventory' };
+    const connectBodyFor = (install, origin) => {
+      const b = connectBody(install);
+      return { ...b, request: { ...b.request, site_origin: origin, callback_uri: origin + install.callback } };
+    };
     pass.sqlite.prepare("DELETE FROM dinkuskit_store_connection WHERE status = 'pending'").run();
-    for (let i = 0; i < MAX_SELF_HOSTED_PENDING_CONNECTIONS; i += 1) {
-      const res = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
-      assert.equal(res.status, 200, `pending connection ${i + 1} should succeed`);
+    // 1) One unregistered origin hits the per-installation cap at 4 rows (5th -> 429), while another origin succeeds!
+    for (let i = 0; i < MAX_SELF_HOSTED_PENDING_PER_INSTALLATION; i += 1) {
+      const res = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, 'https://spam-0.example.test').request) });
+      assert.equal(res.status, 200);
     }
-    const capped = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
-    assert.equal(capped.status, 429);
-    assert.equal(capped.headers.get('retry-after'), '60');
-    assert.deepEqual(await capped.json(), { error: 'too_many_pending_connections' });
+    const perInstallCapped = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, 'https://spam-0.example.test').request) });
+    assert.equal(perInstallCapped.status, 429);
+    assert.equal(perInstallCapped.headers.get('retry-after'), '60');
+    assert.deepEqual(await perInstallCapped.json(), { error: 'too_many_pending_connections' });
+    // 2) Fill remaining unregistered slots across distinct origins up to MAX_SELF_HOSTED_PENDING_UNREGISTERED (16).
+    for (let origIdx = 1; origIdx < MAX_SELF_HOSTED_PENDING_UNREGISTERED / MAX_SELF_HOSTED_PENDING_PER_INSTALLATION; origIdx += 1) {
+      for (let i = 0; i < MAX_SELF_HOSTED_PENDING_PER_INSTALLATION; i += 1) {
+        const res = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, `https://spam-${origIdx}.example.test`).request) });
+        assert.equal(res.status, 200);
+      }
+    }
+    // 17th unregistered origin is rejected with 429!
+    const unregCapped = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, 'https://spam-over.example.test').request) });
+    assert.equal(unregCapped.status, 429);
+    // Meanwhile the registered store's Commerce, Payments, and Ship ALL STILL SUCCEED!
+    for (const install of [COMMERCE, PAYMENTS, SHIP]) {
+      const res = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(install).request) });
+      assert.equal(res.status, 200, `registered store ${install.service} must not be starved by unregistered flood`);
+    }
+    // 3) Global cap (64) across registered stores rejects the 65th row with 429!
+    const existingLive = pass.sqlite.prepare("SELECT COUNT(*) AS c FROM dinkuskit_store_connection WHERE status = 'pending'").get().c;
+    const needed = MAX_SELF_HOSTED_PENDING_CONNECTIONS - existingLive;
+    for (let i = 0; i < needed; i += 1) {
+      const extraOrigin = `https://reg-${i}.example.test`;
+      pass.sqlite.prepare('INSERT INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at) VALUES (?, ?, ?, ?)')
+        .run(`reg-site-${i}`, extraOrigin, ownerRow.authority_subject, nowSec);
+      const res = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, extraOrigin).request) });
+      assert.equal(res.status, 200);
+    }
+    const globalCapped = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(PAYMENTS).request) });
+    assert.equal(globalCapped.status, 429);
+    assert.equal(globalCapped.headers.get('retry-after'), '60');
+    assert.deepEqual(await globalCapped.json(), { error: 'too_many_pending_connections' });
     assert.equal(
       pass.sqlite.prepare("SELECT COUNT(*) AS c FROM dinkuskit_store_connection WHERE status = 'pending'").get().c,
       MAX_SELF_HOSTED_PENDING_CONNECTIONS,

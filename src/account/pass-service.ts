@@ -4,14 +4,15 @@ import {
 import {
   CURRENT_MERCHANT_SCHEMA_VERSION, resolveRegisteredInstallation, STORE_CONNECTION_PROTOCOL_VERSION,
 } from './config.ts';
-import { dollarsToMinor, loadCommerceSettings, saveCommerceSettings, serveCommerceSettings, type CommerceChoices } from './commerce-settings.ts';
+import { dollarsToMinor, loadCommerceSettings, saveOwnedCommerceSettings, serveCommerceSettings, type CommerceChoices } from './commerce-settings.ts';
 import { DEFAULT_ORGANIZATION_NAME } from './organizations.ts';
 import { canonicalAccountId } from './identity.ts';
 import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassServiceRuntime } from './pass-config.ts';
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
 import {
   applyPendingMerchantMigrations, backfillPassServiceOwner, claimPassServiceDatabase,
-  matchesPassServiceOwner, PassServiceOwnerGuardError, verifyPassServiceOwnerState,
+  matchesPassServiceOwner, PassServiceOwnerGuardError, settledMerchantSchemaVersion,
+  verifyPassServiceOwnerState,
 } from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
 import {
@@ -156,7 +157,10 @@ async function runGuardedMigrations(db: D1Database, organizationId: string): Pro
 }
 
 async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
-  if (migrated.get(db) === ids.organizationId) return true;
+  if (migrated.get(db) === ids.organizationId) {
+    if (await settledMerchantSchemaVersion(db, true) === CURRENT_MERCHANT_SCHEMA_VERSION) return true;
+    migrated.delete(db);
+  }
   // Never run migrations against a mistakenly bound foreign (merchant or non-merchant) or multi-organization D1 database.
   // Filter SQLite/Cloudflare internal object prefixes in JS and inspect tables, views, and triggers.
   const objects = await db
@@ -303,25 +307,12 @@ async function saveOwnedSettings(
 ): Promise<{ ok: true; revision: number; live: boolean } | { ok: false; status: number; error: string }> {
   const parsed = parseChoices(body);
   if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
-  const saved = await saveCommerceSettings(runtime.db, {
+  const saved = await saveOwnedCommerceSettings(runtime.db, {
     subject: owner.subject, siteId: body.site_id, organizationId: owner.organizationId, actorUserId: owner.userId, choices: parsed.choices,
-    section, singleOrganization: true,
+    section,
   });
-  if (!saved) {
-    const ownerMatches = Boolean(await runtime.db.prepare(
-      'SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?',
-    ).bind(owner.organizationId, owner.userId).first<{ yes: number }>());
-    if (
-      await organizationCount(runtime.db) !== 1
-      || !ownerMatches
-      || !await matchesPassServiceOwner(runtime.db, owner.organizationId)
-      || await hasForeignPendingConnections(runtime.db, owner.organizationId)
-    ) {
-      return { ok: false, status: 403, error: 'owner_unavailable' };
-    }
-    return { ok: false, status: 403, error: 'forbidden' };
-  }
-  return { ok: true, revision: saved.shippingRevision, live: saved.live };
+  if (!saved.ok) return { ok: false, status: 403, error: saved.reason };
+  return { ok: true, revision: saved.settings.shippingRevision, live: saved.settings.live };
 }
 
 async function postJsonSettings(request: Request, runtime: PassServiceRuntime, ownerIds: PassOwnerIds): Promise<Response> {
@@ -457,6 +448,7 @@ async function postConsent(
         organizationId: ownerIds.organizationId,
         actorUserId: ownerIds.userId,
         allowOwnerless: true,
+        expectedExpiresAt: pending.expiresAt,
       });
       if (denied === 'owner_unavailable') {
         // A concurrent first-owner approval may have bootstrapped our sole owner after organizationCount returned 0.
@@ -466,6 +458,7 @@ async function postConsent(
             mode: 'self-hosted',
             organizationId: bootstrapped.organizationId,
             actorUserId: bootstrapped.userId,
+            expectedExpiresAt: pending.expiresAt,
           });
         }
       }
@@ -590,6 +583,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
       extraRegistered: runtime.extraRegistered,
       disableHostedServices: runtime.disableHostedServices,
       expectedOrganizationId: ownerIds.organizationId,
+      expectedOwnerUserId: ownerIds.userId,
     });
   }
   if (url.pathname === '/api/store-connections/token' && request.method === 'POST') {

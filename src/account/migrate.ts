@@ -265,7 +265,7 @@ function buildLedgerStatements(
  * no writes: the ledger lists every migration and the column the latest one adds exists (the first
  * thing detectedAppliedMerchantSchemaVersion checks). Otherwise null.
  */
-async function settledMerchantSchemaVersion(db: D1Database, requirePendingOrgIndex = false): Promise<number | null> {
+export async function settledMerchantSchemaVersion(db: D1Database, requirePendingOrgIndex = false): Promise<number | null> {
   const results = await db.batch([
     db.prepare('SELECT MAX(version) AS v, COUNT(*) FILTER (WHERE version BETWEEN 1 AND ?) AS n FROM dinkuskit_schema_migrations')
       .bind(CURRENT_MERCHANT_SCHEMA_VERSION),
@@ -424,7 +424,7 @@ export async function applyPendingMerchantMigrations(
       const pending = MERCHANT_MIGRATIONS.filter(m => !milestones[m.version - 1]);
       const isGapRepair = pending.some(m => milestones.slice(m.version).some(Boolean));
       if (pending.length === 0) {
-        if (milestones.some(Boolean) && recordedVersions.size > 0 && recordedVersions.size < CURRENT_MERCHANT_SCHEMA_VERSION) {
+        if (milestones.some(Boolean) && MERCHANT_MIGRATIONS.some(m => !recordedVersions.has(m.version))) {
           await verifyForeignKeys(db);
         }
         await runBatch([], CURRENT_MERCHANT_SCHEMA_VERSION, tables);

@@ -27,6 +27,10 @@ export const SELF_HOSTED_ORG_PREFIX = 'pass-owner-org-';
 export const SELF_HOSTED_BUSINESS_PREFIX = 'pass-owner-business-';
 /** Maximum concurrent live pending Connect rows per self-hosted issuer (bounds D1 storage & NO_FOREIGN_PENDING_SQL index scan). */
 export const MAX_SELF_HOSTED_PENDING_CONNECTIONS = 64;
+/** Maximum concurrent live pending Connect rows for one (site_origin, client_id) installation. */
+export const MAX_SELF_HOSTED_PENDING_PER_INSTALLATION = 4;
+/** Maximum concurrent live pending Connect rows across all unregistered site origins (reserving headroom for registered stores). */
+export const MAX_SELF_HOSTED_PENDING_UNREGISTERED = 16;
 /** Exact integer Unix milliseconds from SQLite's live clock (avoids Julian-day float rounding). */
 export const SQLITE_NOW_MS = "CAST(round(unixepoch('subsec') * 1000) AS INTEGER)";
 export const NO_FOREIGN_PENDING_SQL = `NOT EXISTS (
@@ -193,15 +197,24 @@ export async function insertStoreConnection(
         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE ${ownerGuardSql}
           AND (
-            SELECT COUNT(*) FROM dinkuskit_store_connection p
+            SELECT COUNT(*) < ?
+              AND COALESCE(SUM(CASE WHEN p.client_id = ? AND p.site_origin = ? THEN 1 ELSE 0 END), 0) < ?
+              AND (
+                EXISTS (SELECT 1 FROM dinkuskit_store_identity si WHERE si.site_origin = ?)
+                OR COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM dinkuskit_store_identity si2 WHERE si2.site_origin = p.site_origin) THEN 1 ELSE 0 END), 0) < ?
+              )
+            FROM dinkuskit_store_connection p
             WHERE p.status = 'pending' AND p.expires_at > ${SQLITE_NOW_MS} AND p.organization_id = ?
-          ) < ?`)
+          )`)
         .bind(
           row.connectionId, row.clientId, row.service, row.siteId, row.siteOrigin, row.callbackUri, row.codeChallenge,
           row.challenge, row.protocolVersion, row.expiresAt, row.intervalSeconds, row.status, row.accountSubject,
           row.consentedAt, row.redeemedAt, row.createdAt, orgId,
           ...ownerGuardArgs,
-          orgId, MAX_SELF_HOSTED_PENDING_CONNECTIONS,
+          MAX_SELF_HOSTED_PENDING_CONNECTIONS,
+          row.clientId, row.siteOrigin, MAX_SELF_HOSTED_PENDING_PER_INSTALLATION,
+          row.siteOrigin, MAX_SELF_HOSTED_PENDING_UNREGISTERED,
+          orgId,
         );
       const diagnose = db.prepare(`SELECT CASE
         WHEN (${ownerGuardSql}) THEN 'too_many_pending'
@@ -279,8 +292,8 @@ export async function claimPendingConnection(db: D1Database, connectionId: strin
 }
 
 export type DenyConnectionOptions =
-  | { mode: 'hosted'; organizationId: string; actorUserId: string }
-  | { mode: 'self-hosted'; organizationId: string; actorUserId: string; allowOwnerless?: boolean };
+  | { mode: 'hosted'; organizationId: string; actorUserId: string; expectedExpiresAt?: number }
+  | { mode: 'self-hosted'; organizationId: string; actorUserId: string; allowOwnerless?: boolean; expectedExpiresAt?: number };
 
 export type DenyConnectionResult = 'denied' | 'owner_unavailable' | 'expired' | 'not_pending' | 'not_owner';
 
@@ -291,6 +304,7 @@ export async function denyOwnedStoreConnection(
   options: DenyConnectionOptions,
 ): Promise<DenyConnectionResult> {
   const nowMs = Date.now();
+  const expectedExpiresAt = options.expectedExpiresAt ?? null;
   const siteOwnershipGuard = `AND NOT EXISTS (
     SELECT 1 FROM dinkuskit_store_identity si
     WHERE (si.site_id = dinkuskit_store_connection.site_id OR si.site_origin = dinkuskit_store_connection.site_origin)
@@ -329,7 +343,8 @@ export async function denyOwnedStoreConnection(
         );
       const diagStmt = db.prepare(`SELECT CASE
         WHEN NOT (${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL} AND ${orgCondition}) THEN 'owner_unavailable'
-        WHEN NOT EXISTS (SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ?) THEN 'not_pending'
+        WHEN NOT EXISTS (SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ?) THEN
+          CASE WHEN (? IS NOT NULL AND (? <= ? OR ? <= ${SQLITE_NOW_MS})) THEN 'expired' ELSE 'not_pending' END
         WHEN EXISTS (SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ? AND (organization_id IS NULL OR organization_id <> ?)) THEN 'owner_unavailable'
         WHEN EXISTS (SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ? AND status <> 'pending') THEN 'not_pending'
         WHEN EXISTS (SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ? AND (expires_at <= ? OR expires_at <= ${SQLITE_NOW_MS})) THEN 'expired'
@@ -340,6 +355,7 @@ export async function denyOwnedStoreConnection(
           options.organizationId,
           ...orgConditionArgs,
           connectionId,
+          expectedExpiresAt, expectedExpiresAt, nowMs, expectedExpiresAt,
           connectionId, options.organizationId,
           connectionId,
           connectionId, nowMs,
@@ -380,7 +396,15 @@ export async function denyOwnedStoreConnection(
     FROM dinkuskit_store_connection WHERE connection_id = ?`)
     .bind(connectionId)
     .first<{ status: string; expires_at: number; expired: number }>();
-  if (!row || row.status !== 'pending') return 'not_pending';
+  if (!row) {
+    if (expectedExpiresAt !== null) {
+      const exp = await db.prepare(`SELECT CASE WHEN ? <= ${SQLITE_NOW_MS} THEN 1 ELSE 0 END AS expired`)
+        .bind(expectedExpiresAt).first<{ expired: number }>();
+      if (nowMs >= expectedExpiresAt || Number(exp?.expired ?? 0) === 1) return 'expired';
+    }
+    return 'not_pending';
+  }
+  if (row.status !== 'pending') return 'not_pending';
   if (nowMs >= row.expires_at || Number(row.expired) === 1) return 'expired';
   return 'not_owner';
 }
@@ -617,21 +641,21 @@ export async function approveConnectionAndBind(db: D1Database, input: {
       const orgCount = Number(countRow?.count ?? 0);
       if (orgCount > 1) return { ok: false, reason: 'owner_unavailable' };
       if (orgCount === 1) {
-        const ownOrg = await db.prepare('SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ?')
-          .bind(input.organizationId).first<{ yes: number }>();
+        const ownOrg = await db.prepare(
+          'SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?',
+        ).bind(input.organizationId, input.actorUserId).first<{ yes: number }>();
         if (!ownOrg) return { ok: false, reason: 'owner_unavailable' };
       }
       if (!await matchesPassServiceOwner(db, input.organizationId) || await hasForeignPendingConnections(db, input.organizationId)) {
         return { ok: false, reason: 'owner_unavailable' };
       }
     }
-    if (approved) {
-      const expiredRow = await db
-        .prepare(`SELECT CASE WHEN ? <= ${SQLITE_NOW_MS} THEN 1 ELSE 0 END AS expired`)
-        .bind(approved.expiresAt).first<{ expired: number }>();
-      if (Date.now() >= approved.expiresAt || Number(expiredRow?.expired ?? 0) === 1) {
-        return { ok: false, reason: 'expired_token' };
-      }
+    const checkExpiresAt = approved?.expiresAt ?? connection.expiresAt;
+    const expiredRow = await db
+      .prepare(`SELECT CASE WHEN ? <= ${SQLITE_NOW_MS} THEN 1 ELSE 0 END AS expired`)
+      .bind(checkExpiresAt).first<{ expired: number }>();
+    if (Date.now() >= checkExpiresAt || Number(expiredRow?.expired ?? 0) === 1) {
+      return { ok: false, reason: 'expired_token' };
     }
     return { ok: false, reason: 'approval_failed' };
   }

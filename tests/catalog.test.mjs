@@ -247,6 +247,77 @@ test('availability-filtered lookup accounts for each exact variant, not its buya
   assert.deepEqual(otherSeller.messages, [{ type: 'info', code: 'not_found', content: betaHat.id }]);
 });
 
+test('a buyable result links to the seller actually shown when a cheaper seller is sold out', async () => {
+  const db = await catalogDb(); clock = 1000;
+  const OUTLET = 'https://outlet.example', SHOP = 'https://shop.example';
+  const mug = (origin, price, sellable, description, highlight) => ({
+    id: 'creekside-camp-mug', sku: 'MUG-1', title: 'Creekside Camp Mug', mpn: 'MUG-1', brand: 'Creekside',
+    canonicalUrl: `${origin}/products/creekside-camp-mug`, description,
+    imageUrls: [`${origin}/media/creekside-camp-mug.jpg`], price: usd(price),
+    availability: { status: sellable ? 'in_stock' : 'out_of_stock', sellable },
+    aiProjection: { highlights: [highlight] },
+  });
+  const feeds = {
+    [OUTLET]: feedFor(OUTLET, 'Fixture Outlet', [mug(OUTLET, 1600, false, 'Listed by the outlet.', 'Outlet shelf')]),
+    [SHOP]: feedFor(SHOP, 'Backroad Bum', [mug(SHOP, 1800, true, 'Listed by the shop.', 'Shop shelf')]),
+  };
+  const pair = [{ siteId: 'site-outlet', siteOrigin: OUTLET }, { siteId: 'site-shop', siteOrigin: SHOP }];
+  await refreshCatalog(db, pair, fetcher(feeds), clock);
+  const outletPage = `${OUTLET}/products/creekside-camp-mug`, shopPage = `${SHOP}/products/creekside-camp-mug`;
+  const face = (product) => ({
+    url: product.url,
+    description: product.description.plain,
+    image: product.media.map(item => item.url),
+    highlights: product.metadata.highlights,
+    price: [product.price_range.min.amount, product.price_range.min.currency, product.price_range.max.amount, product.price_range.max.currency],
+    variants: product.variants.map(variant => [variant.seller.name, variant.availability.available, variant.price.amount, variant.url]),
+  });
+  const shopFace = {
+    url: shopPage, description: 'Listed by the shop.', image: [`${SHOP}/media/creekside-camp-mug.jpg`], highlights: ['Shop shelf'],
+    price: [1800, 'USD', 1800, 'USD'], variants: [['Backroad Bum', true, 1800, shopPage]],
+  };
+  const outletFace = {
+    url: outletPage, description: 'Listed by the outlet.', image: [`${OUTLET}/media/creekside-camp-mug.jpg`], highlights: ['Outlet shelf'],
+    price: [1600, 'USD', 1800, 'USD'],
+    variants: [['Fixture Outlet', false, 1600, outletPage], ['Backroad Bum', true, 1800, shopPage]],
+  };
+
+  const searched = (await call(db, 'search_catalog', { query: 'Creekside' })).products[0];
+  const looked = (await call(db, 'lookup_catalog', { ids: [searched.id] })).products[0];
+  assert.deepEqual(face(searched), shopFace, 'default search links to the in-stock seller, matching its price');
+  assert.deepEqual(face(looked), shopFace, 'default product-id lookup does the same');
+  assert.deepEqual(looked.variants.map(variant => variant.id), searched.variants.map(variant => variant.id));
+
+  const open = (await call(db, 'lookup_catalog', { ids: [searched.id], filters: { available: false } })).products[0];
+  const searchedOpen = (await call(db, 'search_catalog', { query: 'Creekside', filters: { available: false } })).products[0];
+  assert.deepEqual(face(open), outletFace, 'asking for unavailable offers still lets the cheaper sold-out seller lead');
+  assert.deepEqual(face(searchedOpen), outletFace);
+  assert.deepEqual(searchedOpen.variants.map(variant => variant.id), open.variants.map(variant => variant.id));
+  const [soldOutId, shopId] = open.variants.map(variant => variant.id);
+  assert.equal(searched.variants[0].id, shopId, 'the buyable variant is the in-stock seller');
+  const detail = await call(db, 'get_product', { id: searched.id });
+  assert.equal(detail.product.url, outletPage, 'full detail still leads with the cheaper seller');
+  assert.deepEqual(detail.product.variants.map(variant => [variant.id, variant.availability.available]), [[soldOutId, false], [shopId, true]]);
+
+  const exact = await call(db, 'lookup_catalog', { ids: [soldOutId] });
+  assert.deepEqual(exact.products, [], 'an exact sold-out variant stays not_found with the default filters');
+  assert.deepEqual(exact.messages, [{ type: 'info', code: 'not_found', content: soldOutId }]);
+
+  feeds[OUTLET].products[0].availability = { status: 'in_stock', sellable: true };
+  await refreshCatalog(db, pair, fetcher(feeds), clock);
+  const restocked = {
+    ...outletFace,
+    variants: [['Fixture Outlet', true, 1600, outletPage], ['Backroad Bum', true, 1800, shopPage]],
+  };
+  for (const name of ['search_catalog', 'lookup_catalog']) {
+    const args = name === 'search_catalog' ? { query: 'Creekside' } : { ids: [searched.id] };
+    const again = (await call(db, name, args)).products[0];
+    assert.equal(again.id, searched.id, `${name} keeps the same product id after restock`);
+    assert.deepEqual(again.variants.map(variant => variant.id), [soldOutId, shopId], `${name} keeps the same variant ids`);
+    assert.deepEqual(face(again), restocked, `${name} links to the restocked cheaper seller again`);
+  }
+});
+
 test('a store that changes, fails or leaves the list is kept right', async () => {
   const db = await catalogDb();
   const feeds = { [ALPHA]: alphaFeed(), [BETA]: betaFeed() };

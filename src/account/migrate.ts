@@ -116,12 +116,25 @@ async function settledMerchantSchemaVersion(db: D1Database): Promise<number | nu
   return Number(recorded?.n) === CURRENT_MERCHANT_SCHEMA_VERSION && latest.length === 1 ? Number(recorded?.v) : null;
 }
 
+async function matchesPassServiceOwner(db: D1Database, organizationId: string): Promise<boolean> {
+  try {
+    const owners = await db
+      .prepare('SELECT singleton, organization_id FROM dinkuskit_pass_service_owner LIMIT 2')
+      .all<{ singleton: number; organization_id: string }>();
+    const rows = owners.results ?? [];
+    return rows.length === 1 && rows[0]!.singleton === 1 && rows[0]!.organization_id === organizationId;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Atomically claims a brand-new empty D1 database for one self-hosted pass-service issuer.
  * Creates dinkuskit_pass_service_owner WITHOUT IF NOT EXISTS and inserts (1, organizationId)
- * only when zero other non-internal tables exist in sqlite_master. If ANY table (merchant or
- * unrelated, e.g. posts or acf_orders) raced in concurrently, NULL violates NOT NULL and SQLite
- * rolls back the entire batch atomically with zero tables left behind on the foreign database.
+ * only when zero other non-internal objects (tables, views, triggers) exist in sqlite_master.
+ * If any foreign object raced in concurrently, NULL violates NOT NULL and SQLite rolls back
+ * the entire batch atomically with zero tables left behind. If a concurrent first request from
+ * the exact same issuer won the CREATE TABLE race, re-reads the committed marker and accepts it.
  */
 export async function claimPassServiceDatabase(db: D1Database, organizationId: string): Promise<boolean> {
   try {
@@ -136,7 +149,7 @@ export async function claimPassServiceDatabase(db: D1Database, organizationId: s
           CASE
             WHEN (
               SELECT COUNT(*) FROM sqlite_master
-              WHERE type = 'table'
+              WHERE type IN ('table', 'view', 'trigger')
                 AND substr(name, 1, 7) <> 'sqlite_'
                 AND substr(name, 1, 4) <> '_cf_'
                 AND name <> 'dinkuskit_pass_service_owner'
@@ -147,7 +160,37 @@ export async function claimPassServiceDatabase(db: D1Database, organizationId: s
     ]);
     return true;
   } catch {
-    return false;
+    return matchesPassServiceOwner(db, organizationId);
+  }
+}
+
+/**
+ * Atomically backfills dinkuskit_pass_service_owner onto an established pre-upgrade self-hosted
+ * database whose sole dinkuskit_organization row matches organizationId. If the sole org disappears
+ * or a second org appears before commit, NULL violates NOT NULL and SQLite rolls back the CREATE TABLE
+ * cleanly so an empty marker table is never left behind.
+ */
+export async function backfillPassServiceOwner(db: D1Database, organizationId: string): Promise<boolean> {
+  try {
+    await db.batch([
+      db.prepare(`CREATE TABLE dinkuskit_pass_service_owner (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        organization_id TEXT NOT NULL
+      )`),
+      db.prepare(`INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id)
+        VALUES (
+          1,
+          CASE
+            WHEN EXISTS (SELECT 1 FROM dinkuskit_organization WHERE organization_id = ?)
+              AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+            THEN ?
+            ELSE NULL
+          END
+        )`).bind(organizationId, organizationId),
+    ]);
+    return true;
+  } catch {
+    return matchesPassServiceOwner(db, organizationId);
   }
 }
 

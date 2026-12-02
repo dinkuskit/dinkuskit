@@ -496,6 +496,13 @@ export async function approveConnectionAndBind(db: D1Database, input: {
       statements.push(db.prepare(`DELETE FROM dinkuskit_plugin_disconnect WHERE site_id = ? AND plugin = ? AND ${attemptConnGuard}`)
         .bind(input.siteId, input.service, ...attemptConnArgs));
     }
+    // Supersede any earlier unredeemed approval for the same (site_id, service) so an older reconnect
+    // can never redeem later and overwrite a newer live key.
+    statements.push(
+      db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied'
+        WHERE site_id = ? AND service = ? AND status = 'approved' AND connection_id <> ? AND ${attemptConnGuard}`)
+        .bind(input.siteId, input.service, input.connectionId, ...attemptConnArgs),
+    );
     // Final statement: transition attemptStatus -> 'approved' before commit.
     statements.push(
       db.prepare(`UPDATE dinkuskit_store_connection SET status = 'approved' WHERE connection_id = ? AND status = ?`)

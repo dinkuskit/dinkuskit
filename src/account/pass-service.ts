@@ -7,7 +7,7 @@ import { DEFAULT_ORGANIZATION_NAME } from './organizations.ts';
 import { canonicalAccountId } from './identity.ts';
 import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassServiceRuntime } from './pass-config.ts';
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
-import { applyPendingMerchantMigrations, claimPassServiceDatabase } from './migrate.ts';
+import { applyPendingMerchantMigrations, backfillPassServiceOwner, claimPassServiceDatabase } from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
 import {
   denyOwnedStoreConnection, hasForeignPendingConnections, loadStoreConnection,
@@ -143,16 +143,16 @@ async function selectOwner(db: D1Database, ids: PassOwnerIds): Promise<PassOwner
 async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
   if (migrated.get(db) === ids.organizationId) return true;
   // Never run migrations against a mistakenly bound foreign (merchant or non-merchant) or multi-organization D1 database.
-  // Filter SQLite/Cloudflare internal table prefixes in JS so LIKE '_' wildcards never hide foreign tables like acf_orders.
-  const tables = await db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-    .all<{ name: string }>();
-  const tableNames = (tables.results ?? [])
-    .map(row => row.name)
-    .filter(name => !name.startsWith('sqlite_') && !name.startsWith('_cf_'));
-  if (tableNames.length === 0) {
+  // Filter SQLite/Cloudflare internal object prefixes in JS and inspect tables, views, and triggers.
+  const objects = await db
+    .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')")
+    .all<{ type: string; name: string }>();
+  const userObjects = (objects.results ?? [])
+    .filter(row => !row.name.startsWith('sqlite_') && !row.name.startsWith('_cf_'));
+  const tableNames = userObjects.filter(row => row.type === 'table').map(row => row.name);
+  if (userObjects.length === 0) {
     // Atomically claim the empty database with a singleton ownership marker before applying migrations.
-    // If any table (merchant or unrelated) raced in, SQLite rolls back the claim with zero tables left behind.
+    // If any foreign table/view/trigger raced in, SQLite rolls back the claim with zero tables left behind.
     if (!await claimPassServiceDatabase(db, ids.organizationId)) return false;
     await applyPendingMerchantMigrations(db);
     migrated.set(db, ids.organizationId);
@@ -188,17 +188,8 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
   if (rows.length !== 1 || rows[0]!.organization_id !== ids.organizationId) {
     return false;
   }
+  if (!await backfillPassServiceOwner(db, ids.organizationId)) return false;
   await applyPendingMerchantMigrations(db);
-  await db.batch([
-    db.prepare(`CREATE TABLE IF NOT EXISTS dinkuskit_pass_service_owner (
-      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-      organization_id TEXT NOT NULL
-    )`),
-    db.prepare(`INSERT OR IGNORE INTO dinkuskit_pass_service_owner (singleton, organization_id)
-      SELECT 1, ? WHERE EXISTS (SELECT 1 FROM dinkuskit_organization WHERE organization_id = ?)
-        AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1`)
-      .bind(ids.organizationId, ids.organizationId),
-  ]);
   migrated.set(db, ids.organizationId);
   return true;
 }

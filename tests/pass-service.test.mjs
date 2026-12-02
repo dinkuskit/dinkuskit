@@ -2481,3 +2481,195 @@ test('security regression R8-1..R8-6: shipping_mode form preservation, interrupt
     );
   } finally { crossOrgSqlite.close(); }
 });
+
+test('security regression R9-1..R9-4: supersede older approved reconnect, same-issuer concurrent empty-DB claim, atomic markerless backfill rollback, and view-aware empty-DB check', async () => {
+  const { MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
+
+  // R9-1: Approving a newer reconnect supersedes any earlier unredeemed approval for the same (site_id, service).
+  const pass = await boot();
+  try {
+    const initial = connectBody(COMMERCE);
+    const initStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(initial.request) })).json();
+    pass.remember(initStart, initial.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: initStart.connection_id, action: 'approve' }),
+    })).status, 200);
+    assert.equal((await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: initStart.connection_id, code_verifier: initial.verifier }),
+    })).status, 200);
+
+    // Approve reconnect #1 without redeeming, then approve reconnect #2.
+    const r1 = connectBody(COMMERCE);
+    const s1 = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(r1.request) })).json();
+    pass.remember(s1, r1.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: s1.connection_id, action: 'approve' }),
+    })).status, 200);
+
+    const r2 = connectBody(COMMERCE);
+    const s2 = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(r2.request) })).json();
+    pass.remember(s2, r2.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: s2.connection_id, action: 'approve' }),
+    })).status, 200);
+    assert.equal(
+      pass.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get(s1.connection_id).status,
+      'denied',
+      'approving a newer reconnect must atomically deny earlier unredeemed approvals for the same store and service',
+    );
+
+    const k2Res = await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: s2.connection_id, code_verifier: r2.verifier }),
+    });
+    assert.equal(k2Res.status, 200);
+    const k2 = (await k2Res.json()).store_key;
+
+    // Older superseded approval can no longer redeem or overwrite k2.
+    const staleRedeem = await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: s1.connection_id, code_verifier: r1.verifier }),
+    });
+    assert.deepEqual([staleRedeem.status, await staleRedeem.json()], [400, { error: 'access_denied' }]);
+    const tradeWithK2 = await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${k2}` },
+      body: JSON.stringify({ site_id: initStart.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
+    });
+    assert.equal(tradeWithK2.status, 200, 'live key from newer reconnect must stay active');
+  } finally { pass.close(); }
+
+  // R9-2: Concurrent first requests from the same issuer on an empty D1 both succeed cleanly.
+  const sameIssuerSqlite = new Database(':memory:');
+  const sameIssuerPass = await boot(sameIssuerSqlite);
+  try {
+    const baseDb = sameIssuerPass.env.MERCHANT_DB;
+    let firstWinnerRan = false;
+    const racingSameIssuerDb = {
+      prepare(sql) {
+        const q = baseDb.prepare(sql);
+        if (!firstWinnerRan && sql.includes('CREATE TABLE dinkuskit_pass_service_owner')) {
+          firstWinnerRan = true;
+          // Simulate Request A from the exact same issuer winning the claim & schema init first.
+          const winnerDb = wrapDb(sameIssuerSqlite);
+          return {
+            ...q,
+            execute() {
+              // Run synchronously inside batch? No — we trigger winner right before batch() runs below.
+              return q.execute();
+            },
+          };
+        }
+        return q;
+      },
+      async batch(queries) {
+        if (firstWinnerRan && queries.length === 2) {
+          firstWinnerRan = false;
+          const winnerRes = await handlePassService(
+            new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+            { ...sameIssuerPass.env, MERCHANT_DB: wrapDb(sameIssuerSqlite) },
+          );
+          assert.equal(winnerRes.status, 200);
+        }
+        return baseDb.batch(queries);
+      },
+    };
+    const loserSameIssuerRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+      { ...sameIssuerPass.env, MERCHANT_DB: racingSameIssuerDb },
+    );
+    assert.equal(loserSameIssuerRes.status, 200, 'second concurrent first request from the same issuer must succeed after matching marker re-read');
+  } finally { sameIssuerPass.close(); }
+
+  // R9-3: Markerless pre-upgrade compat backfill rolls back CREATE TABLE when sole org disappears after preflight.
+  const compatSource = await boot();
+  const compatSqlite = new Database(':memory:');
+  try {
+    const c = connectBody(COMMERCE);
+    const s = await (await compatSource.call('/api/store-connections', { method: 'POST', body: JSON.stringify(c.request) })).json();
+    compatSource.remember(s, c.request);
+    assert.equal((await compatSource.call('/api/store-connections/consent', {
+      method: 'POST', headers: compatSource.owner, body: JSON.stringify({ connection_id: s.connection_id, action: 'approve' }),
+    })).status, 200);
+    for (const migration of MERCHANT_MIGRATIONS) compatSqlite.exec(migration.sql);
+    compatSqlite.pragma('foreign_keys = OFF');
+    for (const table of ['user', 'dinkuskit_account', 'dinkuskit_organization', 'dinkuskit_membership', 'dinkuskit_user_selection']) {
+      for (const row of compatSource.sqlite.prepare(`SELECT * FROM "${table}"`).all()) {
+        const cols = Object.keys(row);
+        compatSqlite.prepare(`INSERT INTO "${table}" (${cols.map(col => `"${col}"`).join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
+          .run(...cols.map(col => row[col]));
+      }
+    }
+    compatSqlite.pragma('foreign_keys = ON');
+    const compatPass = await boot(compatSqlite);
+    try {
+      const baseDb = compatPass.env.MERCHANT_DB;
+      let removedOrgBeforeBackfill = false;
+      const racingCompatDb = {
+        prepare(sql) {
+          const q = baseDb.prepare(sql);
+          if (!removedOrgBeforeBackfill && sql.includes('CREATE TABLE dinkuskit_pass_service_owner')) {
+            removedOrgBeforeBackfill = true;
+            compatSqlite.pragma('foreign_keys = OFF');
+            compatSqlite.prepare('DELETE FROM dinkuskit_organization').run();
+            compatSqlite.pragma('foreign_keys = ON');
+          }
+          return q;
+        },
+        batch: queries => baseDb.batch(queries),
+      };
+      const res = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        { ...compatPass.env, MERCHANT_DB: racingCompatDb },
+      );
+      assert.equal(removedOrgBeforeBackfill, true);
+      assert.deepEqual([res.status, await res.json()], [403, { error: 'owner_unavailable' }]);
+      assert.equal(
+        compatSqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_pass_service_owner'").get().count,
+        0,
+        'failed markerless backfill must roll back CREATE TABLE so no empty marker table is left behind',
+      );
+    } finally { compatPass.close(); }
+  } finally {
+    compatSqlite.close();
+    compatSource.close();
+  }
+
+  // R9-4: Foreign D1 with existing view OR concurrently created view is never treated as empty.
+  const viewSqlite = new Database(':memory:');
+  viewSqlite.exec('CREATE VIEW app_view AS SELECT 1 AS ok');
+  const viewPass = await boot(viewSqlite);
+  try {
+    const res = await viewPass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+    assert.deepEqual([res.status, await res.json()], [403, { error: 'owner_unavailable' }]);
+    const objs = viewSqlite
+      .prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all();
+    assert.deepEqual(objs, [{ type: 'view', name: 'app_view' }], 'foreign D1 with a view must never be migrated');
+  } finally { viewPass.close(); }
+
+  const racedViewSqlite = new Database(':memory:');
+  const racedViewPass = await boot(racedViewSqlite);
+  try {
+    const baseDb = racedViewPass.env.MERCHANT_DB;
+    let viewRaced = false;
+    const racingViewDb = {
+      prepare(sql) {
+        const q = baseDb.prepare(sql);
+        if (!viewRaced && sql.includes('CREATE TABLE dinkuskit_pass_service_owner')) {
+          viewRaced = true;
+          racedViewSqlite.exec('CREATE VIEW raced_view AS SELECT 1 AS ok');
+        }
+        return q;
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const res = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+      { ...racedViewPass.env, MERCHANT_DB: racingViewDb },
+    );
+    assert.equal(viewRaced, true);
+    assert.deepEqual([res.status, await res.json()], [403, { error: 'owner_unavailable' }]);
+    const objs = racedViewSqlite
+      .prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all();
+    assert.deepEqual(objs, [{ type: 'view', name: 'raced_view' }], 'raced view must roll back dinkuskit_pass_service_owner cleanly');
+  } finally { racedViewPass.close(); }
+});

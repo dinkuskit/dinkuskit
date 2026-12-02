@@ -52,3 +52,5 @@ Two things are proven in the build before the courier is relied on:
 - WordPress runs timed jobs on page load, at most once every 60 seconds.
 
 The store-run courier is the closest equivalent available inside EmDash today.
+
+For third-party and standalone adapters building against these seams (Courier doors, Commerce's inline Add-Ons door, and provider ports), see [Building Third-Party & Standalone Adapters (`BYO Plugins`)](./byo-adapters.md).

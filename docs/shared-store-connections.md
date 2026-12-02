@@ -24,7 +24,8 @@ accepts independently useful peer tools without a mandatory Commerce hub. The
 standalone registration, authentication, and merchant-hosted endpoint mechanism
 still needs its own accepted design and proof. Preserve the current guard until
 that replacement is implemented and verified; this document grants no new
-runtime authority.
+runtime authority. For how third-party and standalone adapters integrate across
+today's seams and open roadmap gaps, see [byo-adapters.md](./byo-adapters.md).
 
 ## Registered contract
 

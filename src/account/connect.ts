@@ -6,7 +6,7 @@ import {
 import {
   approveConnectionAndBind, commerceConnected, denyOwnedStoreConnection, insertStoreConnection, loadActiveBinding,
   loadMerchantAccountBySubject, loadStoreConnection, persistPublicJwk, redeemStoreConnection,
-  type StoreConnection,
+  type BootstrapOwnerInput, type StoreConnection,
 } from './store.ts';
 import { compareProofReceipt, parseCanonicalSiteOrigin, type ProofFetchFn, type StoreProofReceipt } from './proof-fetch.ts';
 import { prepareServiceAccess, validateSigningKey } from './jwt.ts';
@@ -53,7 +53,13 @@ export async function startStoreConnection(
   db: D1Database,
   body: unknown,
   baseUrl: string,
-  options: { allowExactOrigin?: string; extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[] } = {},
+  options: {
+    allowExactOrigin?: string;
+    extraRegistered?: readonly RegisteredStoreService[];
+    disableHostedServices?: readonly StoreService[];
+    /** When set (self-hosted pass service), stamps organization_id and guards atomically against foreign orgs or live pending connections. */
+    expectedOrganizationId?: string;
+  } = {},
 ): Promise<Response> {
   if (!body || typeof body !== 'object') return json(400, { error: 'invalid_request' });
   const input = body as Record<string, unknown>;
@@ -74,12 +80,14 @@ export async function startStoreConnection(
   const siteId = existing?.site_id ?? randomId();
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(siteId)) return json(400, { error: 'invalid_site_id' });
   const now = Date.now(), connectionId = randomId(), challenge = randomId();
-  await insertStoreConnection(db, {
+  const inserted = await insertStoreConnection(db, {
     connectionId, protocolVersion: STORE_CONNECTION_PROTOCOL_VERSION, clientId: registered.clientId, service: registered.service,
     siteId, siteOrigin: origin.origin, callbackUri: expectedCallback, codeChallenge: input.code_challenge, challenge,
     expiresAt: now + CONNECTION_MAX_LIFETIME_MS, intervalSeconds: 5, status: 'pending', accountSubject: null,
     consentedAt: null, redeemedAt: null, createdAt: Math.floor(now / 1000),
-  });
+    organizationId: options.expectedOrganizationId ?? null,
+  }, options.expectedOrganizationId ? { singleOrganizationId: options.expectedOrganizationId } : undefined);
+  if (!inserted) return json(403, { error: 'owner_unavailable' });
   return json(200, {
     protocol_version: STORE_CONNECTION_PROTOCOL_VERSION, site_id: siteId, connection_id: connectionId, challenge,
     verification_uri: verificationUri(baseUrl, connectionId), expires_in: Math.floor(CONNECTION_MAX_LIFETIME_MS / 1000),
@@ -102,7 +110,7 @@ export async function exchangeStoreConnectionToken(input: {
   const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
   if (connection.protocolVersion !== STORE_CONNECTION_PROTOCOL_VERSION) return json(400, { error: 'unsupported_protocol' });
   if (!registered || body.client_id !== connection.clientId) return json(400, { error: 'invalid_client' });
-  if (Date.now() > connection.expiresAt) return json(400, { error: 'expired_token' });
+  if (Date.now() >= connection.expiresAt) return json(400, { error: 'expired_token' });
   if (await sha256Base64Url(body.code_verifier) !== connection.codeChallenge) return json(400, { error: 'invalid_grant' });
   if (connection.status === 'pending') return json(400, { error: 'authorization_pending', interval: connection.intervalSeconds });
   if (connection.status === 'denied') return json(400, { error: 'access_denied' });
@@ -152,17 +160,46 @@ export async function consentStoreConnection(input: {
   db: D1Database; merchant: ResolvedMerchant; organizationId: string; connectionId: string;
   action: 'approve' | 'deny'; proofFetch?: ProofFetchFn; extraRegistered?: readonly RegisteredStoreService[];
   disableHostedServices?: readonly StoreService[]; singleOrganization?: boolean;
+  /** When set (self-hosted first approval on an ownerless D1), bootstraps the owner atomically inside approval. */
+  bootstrapOwner?: BootstrapOwnerInput;
 }): Promise<{ ok: true; redirect: string } | { ok: false; reason: string; status: number }> {
-  const membership = await authorizeOrganization(input.db, input.merchant.userId, input.organizationId);
-  if (!membership || membership.role !== 'owner' || membership.admissionStatus === 'pending_operator') return { ok: false, reason: 'organization_forbidden', status: 403 };
+  let authoritySubject: string;
+  if (input.bootstrapOwner) {
+    if (
+      input.action !== 'approve' || !input.singleOrganization
+      || input.bootstrapOwner.organizationId !== input.organizationId
+      || input.bootstrapOwner.userId !== input.merchant.userId
+      || input.bootstrapOwner.businessSubject !== input.merchant.subject
+    ) {
+      return { ok: false, reason: 'owner_unavailable', status: 403 };
+    }
+    const existingMembership = await authorizeOrganization(input.db, input.merchant.userId, input.organizationId);
+    if (existingMembership) {
+      if (existingMembership.role !== 'owner' || existingMembership.admissionStatus === 'pending_operator') {
+        return { ok: false, reason: 'organization_forbidden', status: 403 };
+      }
+      authoritySubject = existingMembership.authoritySubject;
+    } else {
+      const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+      if (Number(countRow?.count ?? 0) !== 0) return { ok: false, reason: 'owner_unavailable', status: 403 };
+      authoritySubject = input.merchant.subject;
+    }
+  } else {
+    const membership = await authorizeOrganization(input.db, input.merchant.userId, input.organizationId);
+    if (!membership || membership.role !== 'owner' || membership.admissionStatus === 'pending_operator') return { ok: false, reason: 'organization_forbidden', status: 403 };
+    authoritySubject = membership.authoritySubject;
+  }
   const connection = await loadStoreConnection(input.db, input.connectionId);
   if (!connection) return { ok: false, reason: 'unknown_connection', status: 404 };
   if (connection.protocolVersion !== STORE_CONNECTION_PROTOCOL_VERSION) return { ok: false, reason: 'unsupported_protocol', status: 400 };
-  if (connection.accountSubject && connection.accountSubject !== membership.authoritySubject) return { ok: false, reason: 'not_owner', status: 403 };
-  if (Date.now() > connection.expiresAt) return { ok: false, reason: 'expired_token', status: 400 };
+  if (input.singleOrganization && connection.organizationId !== input.organizationId) return { ok: false, reason: 'owner_unavailable', status: 403 };
+  if (connection.accountSubject && connection.accountSubject !== authoritySubject) return { ok: false, reason: 'not_owner', status: 403 };
+  if (Date.now() >= connection.expiresAt) return { ok: false, reason: 'expired_token', status: 400 };
   if (connection.status !== 'pending') return { ok: false, reason: 'not_pending', status: 400 };
   if (input.action === 'deny') {
-    if (!await denyOwnedStoreConnection(input.db, connection.connectionId, membership.authoritySubject)) return { ok: false, reason: 'not_owner', status: 403 };
+    if (!await denyOwnedStoreConnection(input.db, connection.connectionId, authoritySubject, input.singleOrganization ? input.organizationId : undefined)) {
+      return { ok: false, reason: 'not_owner', status: 403 };
+    }
     return { ok: true, redirect: connection.callbackUri };
   }
   if (!input.proofFetch) return { ok: false, reason: 'integration_unavailable', status: 503 };
@@ -180,16 +217,21 @@ export async function consentStoreConnection(input: {
   const mismatch = compareProofReceipt(proof.receipt, expected);
   if (mismatch) return { ok: false, reason: mismatch, status: 403 };
   if (proof.receipt.expires_at > Date.now() + CONNECTION_MAX_LIFETIME_MS) return { ok: false, reason: 'proof_expires_too_far', status: 403 };
-  if (Date.now() > connection.expiresAt) return { ok: false, reason: 'expired_token', status: 400 };
+  if (Date.now() >= connection.expiresAt) return { ok: false, reason: 'expired_token', status: 400 };
   const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
   if (!registered) return { ok: false, reason: 'invalid_client', status: 400 };
   const approved = await approveConnectionAndBind(input.db, {
-    connectionId: connection.connectionId, subject: membership.authoritySubject, organizationId: input.organizationId,
+    connectionId: connection.connectionId, subject: authoritySubject, organizationId: input.organizationId,
     actorUserId: input.merchant.userId, siteId: connection.siteId, siteOrigin: connection.siteOrigin, service: connection.service,
     grant: registered.grants, registersStore: registered.registersStore, turnsOn: registered.turnsOn,
-    singleOrganization: input.singleOrganization,
+    singleOrganization: input.singleOrganization, bootstrapOwner: input.bootstrapOwner,
   });
-  if (!approved.ok) return { ok: false, reason: approved.reason, status: 409 };
+  if (!approved.ok) {
+    const status = approved.reason === 'owner_unavailable' ? 403
+      : approved.reason === 'expired_token' ? 400
+      : 409;
+    return { ok: false, reason: approved.reason, status };
+  }
   return { ok: true, redirect: connection.callbackUri };
 }
 /** The store's business, when a plugin's Finish setup may join it without the owner's Approve. */
@@ -277,9 +319,10 @@ export async function finishStoreSetup(input: {
   const connection = await loadStoreConnection(input.db, body.connection_id);
   if (!connection) return json(400, { error: 'invalid_grant' });
   if (connection.protocolVersion !== STORE_CONNECTION_PROTOCOL_VERSION) return json(400, { error: 'unsupported_protocol' });
+  if (input.expectedOrganizationId && connection.organizationId !== input.expectedOrganizationId) return json(403, { error: 'owner_unavailable' });
   const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
   if (!registered || body.client_id !== connection.clientId) return json(400, { error: 'invalid_client' });
-  if (Date.now() > connection.expiresAt) return json(400, { error: 'expired_token' });
+  if (Date.now() >= connection.expiresAt) return json(400, { error: 'expired_token' });
   // The verifier first: only the plugin that started this connection may finish it.
   if (await sha256Base64Url(body.code_verifier) !== connection.codeChallenge) return json(400, { error: 'invalid_grant' });
   if (connection.status !== 'pending') return json(400, { error: 'not_pending' });
@@ -312,6 +355,8 @@ export async function finishStoreSetup(input: {
     singleOrganization: Boolean(input.expectedOrganizationId),
   });
   if (!approved.ok) {
+    if (approved.reason === 'owner_unavailable') return json(403, { error: 'owner_unavailable' });
+    if (approved.reason === 'expired_token') return json(400, { error: 'expired_token' });
     // The owner's Disconnect or Revoke won inside the approval write: a connection still waiting
     // can only be approved by the owner now; one the Disconnect denied is over.
     const after = await loadStoreConnection(input.db, connection.connectionId);

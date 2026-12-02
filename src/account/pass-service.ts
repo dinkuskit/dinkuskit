@@ -1,15 +1,15 @@
 import {
   consentStoreConnection, exchangeStoreConnectionToken, finishStoreSetup, lookupStoreConnection, startStoreConnection,
 } from './connect.ts';
-import { CONNECTION_MAX_LIFETIME_MS, resolveRegisteredInstallation, STORE_CONNECTION_PROTOCOL_VERSION } from './config.ts';
+import { resolveRegisteredInstallation, STORE_CONNECTION_PROTOCOL_VERSION } from './config.ts';
 import { dollarsToMinor, saveCommerceSettings, serveCommerceSettings, type CommerceChoices } from './commerce-settings.ts';
 import { DEFAULT_ORGANIZATION_NAME } from './organizations.ts';
 import { canonicalAccountId } from './identity.ts';
 import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassServiceRuntime } from './pass-config.ts';
-import { compareProofReceipt, fetchStoreProofReceipt, type ProofFetchFn, type StoreProofReceipt } from './proof-fetch.ts';
+import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
 import { applyPendingMerchantMigrations } from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
-import { denyOwnedStoreConnection, loadStoreConnection } from './store.ts';
+import { denyOwnedStoreConnection, hasForeignPendingConnections, loadStoreConnection } from './store.ts';
 import { cancelPluginKey, issueStorePass, serveStoreConnection } from './store-passes.ts';
 
 /**
@@ -129,54 +129,12 @@ async function selectOwner(db: D1Database, ids: PassOwnerIds): Promise<PassOwner
     JOIN dinkuskit_user_selection s ON s.user_id = o.owner_user_id AND s.organization_id = o.organization_id
     JOIN "user" u ON u.id = o.owner_user_id
     WHERE o.organization_id = ? AND o.owner_user_id = ? AND o.authority_subject = ?
-      AND o.status = 'active' AND o.admission_status <> 'pending_operator'
+      AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
       AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
       AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1`)
     .bind(ids.organizationId, ids.userId, ids.businessSubject)
     .first<{ organization_id: string; owner_user_id: string; authority_subject: string; email: string }>();
   return row ? { userId: row.owner_user_id, email: row.email, subject: row.authority_subject, organizationId: row.organization_id } : null;
-}
-
-/**
- * One dedicated issuer-scoped business for this database. Created atomically in SQL only when
- * dinkuskit_organization has zero rows so a concurrent business insert cannot produce two orgs.
- */
-async function ensureOwner(db: D1Database, email: string, ids: PassOwnerIds): Promise<PassOwner | null> {
-  const count = await organizationCount(db);
-  if (count === 1) return selectOwner(db, ids);
-  if (count > 1) return null;
-  const now = Math.floor(Date.now() / 1000);
-  try {
-    await db.batch([
-      db.prepare(`INSERT OR IGNORE INTO "user" (id, name, email, emailVerified, createdAt, updatedAt)
-        SELECT ?, 'Owner', ?, 1, ?, ? WHERE NOT EXISTS (SELECT 1 FROM dinkuskit_organization)`)
-        .bind(ids.userId, email, now, now),
-      db.prepare(`INSERT OR IGNORE INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at)
-        SELECT ?, ?, 0, ?, ? WHERE NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-          AND EXISTS (SELECT 1 FROM "user" WHERE id = ?)`)
-        .bind(ids.userId, ids.personSubject, now, now, ids.userId),
-      db.prepare(`INSERT OR IGNORE INTO dinkuskit_organization
-        (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
-        SELECT ?, ?, 'active', ?, ?, 'admitted', ?, ?, ?
-        WHERE NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-          AND EXISTS (SELECT 1 FROM dinkuskit_account WHERE user_id = ? AND disabled = 0)`)
-        .bind(ids.organizationId, DEFAULT_ORGANIZATION_NAME, ids.userId, ids.businessSubject, ids.userId, now, now, ids.userId),
-      db.prepare(`INSERT OR IGNORE INTO dinkuskit_membership
-        (organization_id, user_id, role, status, permissions, created_at, updated_at)
-        SELECT ?, ?, 'owner', 'active', '[]', ?, ?
-        WHERE EXISTS (SELECT 1 FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?)
-          AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1`)
-        .bind(ids.organizationId, ids.userId, now, now, ids.organizationId, ids.userId),
-      db.prepare(`INSERT OR IGNORE INTO dinkuskit_user_selection (user_id, organization_id, updated_at)
-        SELECT ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?)
-          AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1`)
-        .bind(ids.userId, ids.organizationId, now, ids.organizationId, ids.userId),
-    ]);
-  } catch {
-    return null;
-  }
-  return selectOwner(db, ids);
 }
 
 async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
@@ -197,24 +155,17 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
     if (rows.length > 1 || (rows.length === 1 && rows[0]!.organization_id !== ids.organizationId)) {
       return false;
     }
+    if (rows.length === 0 && tableNames.includes('dinkuskit_store_connection')) {
+      try {
+        if (await hasForeignPendingConnections(db, ids.organizationId)) return false;
+      } catch {
+        return false;
+      }
+    }
   }
   await applyPendingMerchantMigrations(db);
   migrated.add(db);
   return true;
-}
-
-async function hasForeignConnections(db: D1Database, runtime: PassServiceRuntime): Promise<boolean> {
-  const rows = await db
-    .prepare('SELECT client_id, service, site_origin, callback_uri FROM dinkuskit_store_connection')
-    .all<{ client_id: string; service: string; site_origin: string; callback_uri: string }>();
-  for (const row of rows.results ?? []) {
-    const matched = resolveRegisteredInstallation(row.client_id, row.service, row.site_origin, row.callback_uri, {
-      extraRegistered: runtime.extraRegistered,
-      disableHostedServices: runtime.disableHostedServices,
-    });
-    if (!matched) return true;
-  }
-  return false;
 }
 
 const SERVICE_LABEL: Record<string, string> = { commerce: 'Commerce', payments: 'Payments', ship: 'Ship' };
@@ -242,9 +193,11 @@ function parseConnectQuery(url: URL): string | null {
   return /^[A-Za-z0-9_-]{1,128}$/.test(connectionId) ? connectionId : null;
 }
 
-async function showConnect(runtime: PassServiceRuntime, connectionId: string): Promise<Response> {
+async function showConnect(runtime: PassServiceRuntime, ownerIds: PassOwnerIds, connectionId: string): Promise<Response> {
   const connection = await loadStoreConnection(runtime.db, connectionId);
-  if (!connection || connection.status !== 'pending' || Date.now() > connection.expiresAt) return html(404, 'This connection is not waiting for approval.');
+  if (!connection || connection.status !== 'pending' || Date.now() >= connection.expiresAt || connection.organizationId !== ownerIds.organizationId) {
+    return html(404, 'This connection is not waiting for approval.');
+  }
   return html(200, connectFormPage(connection.connectionId, connection.siteOrigin, connection.service));
 }
 
@@ -381,12 +334,13 @@ async function postConsent(
   if (!token || !await sameSecret(token, runtime.ownerToken)) return fromForm ? html(401, 'The owner token was not accepted.') : json(401, { error: 'invalid_owner_token' });
   if (action !== 'approve' && action !== 'deny') return fromForm ? html(400, 'Choose Approve or Deny.') : json(400, { error: 'invalid_request' });
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(connectionId)) return fromForm ? html(400, 'Submit the approve form again.') : json(400, { error: 'invalid_request' });
-  if (!await allowSelfHostedDb(runtime.db, ownerIds, runtime)) return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
-  // Validate that a matching pending connection for this Worker's configured installations exists BEFORE any owner bootstrap.
+  if (!await allowSelfHostedDb(runtime.db, ownerIds)) return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
+  // Validate that a matching pending connection issued by this Worker exists BEFORE any consent or owner bootstrap.
   const pending = await loadStoreConnection(runtime.db, connectionId);
   if (!pending) return fromForm ? html(404, 'The connection was not changed.') : json(404, { error: 'unknown_connection' });
   if (pending.protocolVersion !== STORE_CONNECTION_PROTOCOL_VERSION) return fromForm ? html(400, 'The connection was not changed.') : json(400, { error: 'unsupported_protocol' });
-  if (Date.now() > pending.expiresAt) return fromForm ? html(400, 'The connection was not changed.') : json(400, { error: 'expired_token' });
+  if (pending.organizationId !== ownerIds.organizationId) return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
+  if (Date.now() >= pending.expiresAt) return fromForm ? html(400, 'The connection was not changed.') : json(400, { error: 'expired_token' });
   if (pending.status !== 'pending') return fromForm ? html(400, 'The connection was not changed.') : json(400, { error: 'not_pending' });
   const registered = resolveRegisteredInstallation(pending.clientId, pending.service, pending.siteOrigin, pending.callbackUri, {
     extraRegistered: runtime.extraRegistered,
@@ -394,52 +348,40 @@ async function postConsent(
   });
   if (!registered) return fromForm ? html(400, 'The connection was not changed.') : json(400, { error: 'invalid_client' });
 
-  let owner = await selectOwner(runtime.db, ownerIds);
-  if (action === 'deny') {
-    if (!owner) {
-      // Never bootstrap an owner on Deny: deny the pending connection directly on an ownerless D1.
-      if (await organizationCount(runtime.db) !== 0 || await hasForeignConnections(runtime.db, runtime)) {
-        return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
-      }
-      if (!await denyOwnedStoreConnection(runtime.db, pending.connectionId, ownerIds.businessSubject)) {
-        return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: 'not_owner' });
-      }
-      if (fromForm) {
-        return html(200, `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Connection</title></head><body><p>Denied. Return to the store and start Connect again if this was a mistake.</p><p><a href="${escapeText(pending.callbackUri)}">Back to the store</a></p></body></html>`);
-      }
-      return json(200, { approved: false });
+  const owner = await selectOwner(runtime.db, ownerIds);
+  if (action === 'deny' && !owner) {
+    // Never bootstrap an owner on Deny: deny the pending connection directly on an ownerless D1.
+    if (await organizationCount(runtime.db) !== 0 || await hasForeignPendingConnections(runtime.db, ownerIds.organizationId)) {
+      return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
     }
+    if (!await denyOwnedStoreConnection(runtime.db, pending.connectionId, ownerIds.businessSubject, ownerIds.organizationId)) {
+      return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: 'not_owner' });
+    }
+    if (fromForm) {
+      return html(200, `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Connection</title></head><body><p>Denied. Return to the store and start Connect again if this was a mistake.</p><p><a href="${escapeText(pending.callbackUri)}">Back to the store</a></p></body></html>`);
+    }
+    return json(200, { approved: false });
   }
 
-  let effectiveProofFetch: ProofFetchFn = deps.proofFetch ?? fetchStoreProofReceipt;
-  if (!owner) {
-    // On an ownerless D1, verify live store proof BEFORE bootstrapping this issuer's organization.
-    const proof = await effectiveProofFetch({
-      siteOrigin: pending.siteOrigin, connectionId: pending.connectionId, clientId: pending.clientId,
-      service: pending.service, callbackUri: pending.callbackUri,
-      extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
-    });
-    if (!proof.ok) return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: proof.reason });
-    const expected: StoreProofReceipt = {
-      version: 2, connection_id: pending.connectionId, challenge: pending.challenge,
-      client_id: pending.clientId, service: pending.service, site_id: pending.siteId, site_origin: pending.siteOrigin,
-      callback_uri: pending.callbackUri, code_challenge: pending.codeChallenge, expires_at: pending.expiresAt,
-    };
-    const mismatch = compareProofReceipt(proof.receipt, expected);
-    if (mismatch) return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: mismatch });
-    if (proof.receipt.expires_at > Date.now() + CONNECTION_MAX_LIFETIME_MS) return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: 'proof_expires_too_far' });
-    if (Date.now() > pending.expiresAt) return fromForm ? html(400, 'The connection was not changed.') : json(400, { error: 'expired_token' });
-    if (await hasForeignConnections(runtime.db, runtime)) return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
-    owner = await ensureOwner(runtime.db, runtime.ownerEmail, ownerIds);
-    if (!owner) return fromForm ? html(403, 'This pass service has no owner yet.') : json(403, { error: 'owner_unavailable' });
-    effectiveProofFetch = async () => proof;
-  }
-
+  const effectiveOwner: PassOwner = owner ?? {
+    userId: ownerIds.userId,
+    email: runtime.ownerEmail,
+    subject: ownerIds.businessSubject,
+    organizationId: ownerIds.organizationId,
+  };
   const decided = await consentStoreConnection({
-    db: runtime.db, merchant: merchantFrom(owner, runtime.config.issuer), organizationId: owner.organizationId,
-    connectionId, action, proofFetch: effectiveProofFetch,
+    db: runtime.db, merchant: merchantFrom(effectiveOwner, runtime.config.issuer), organizationId: effectiveOwner.organizationId,
+    connectionId, action, proofFetch: deps.proofFetch ?? fetchStoreProofReceipt,
     extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
     singleOrganization: true,
+    bootstrapOwner: owner ? undefined : {
+      userId: ownerIds.userId,
+      email: runtime.ownerEmail,
+      personSubject: ownerIds.personSubject,
+      businessSubject: ownerIds.businessSubject,
+      organizationId: ownerIds.organizationId,
+      organizationName: DEFAULT_ORGANIZATION_NAME,
+    },
   });
   if (!decided.ok) return fromForm ? html(decided.status, 'The connection was not changed.') : json(decided.status, { error: decided.reason });
   if (fromForm) {
@@ -456,11 +398,11 @@ async function postJson(request: Request): Promise<{ ok: true; value: unknown } 
   catch { return { ok: false, response: json(400, { error: 'invalid_request' }) }; }
 }
 
-async function allowSelfHostedDb(db: D1Database, ids: PassOwnerIds, runtime: PassServiceRuntime): Promise<boolean> {
+async function allowSelfHostedDb(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
   if (!await ensureDedicatedSchema(db, ids)) return false;
   if (await selectOwner(db, ids)) return true;
   if (await organizationCount(db) !== 0) return false;
-  return !await hasForeignConnections(db, runtime);
+  return !await hasForeignPendingConnections(db, ids.organizationId);
 }
 
 export async function handlePassService(request: Request, env: PassServiceEnv, deps: PassServiceDeps = {}): Promise<Response> {
@@ -483,8 +425,8 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     if (request.method === 'GET') {
       const connectionId = parseConnectQuery(url);
       if (!connectionId) return html(400, 'Open the approve link from the store.');
-      if (!await allowSelfHostedDb(runtime.db, ownerIds, runtime)) return html(403, 'This pass service owner is unavailable.');
-      return showConnect(runtime, connectionId);
+      if (!await allowSelfHostedDb(runtime.db, ownerIds)) return html(403, 'This pass service owner is unavailable.');
+      return showConnect(runtime, ownerIds, connectionId);
     }
     if (request.method === 'POST') return postConsent(request, runtime, ownerIds, deps, true);
     return json(405, { error: 'method_not_allowed' }, { allow: 'GET, POST' });
@@ -499,16 +441,17 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   if (url.pathname === '/api/store-connections' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    if (!await allowSelfHostedDb(runtime.db, ownerIds, runtime)) return json(403, { error: 'owner_unavailable' });
+    if (!await allowSelfHostedDb(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
     return startStoreConnection(runtime.db, body.value, runtime.baseUrl, {
       extraRegistered: runtime.extraRegistered,
       disableHostedServices: runtime.disableHostedServices,
+      expectedOrganizationId: ownerIds.organizationId,
     });
   }
   if (url.pathname === '/api/store-connections/lookup' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    if (!await allowSelfHostedDb(runtime.db, ownerIds, runtime)) return json(403, { error: 'owner_unavailable' });
+    if (!await allowSelfHostedDb(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
     return lookupStoreConnection(runtime.db, body.value, {
       extraRegistered: runtime.extraRegistered,
       disableHostedServices: runtime.disableHostedServices,
@@ -517,7 +460,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   if (url.pathname === '/api/store-connections/token' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    if (!await allowSelfHostedDb(runtime.db, ownerIds, runtime)) return json(403, { error: 'owner_unavailable' });
+    if (!await allowSelfHostedDb(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
     return exchangeStoreConnectionToken({
       db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, pass: runtime.config,
       extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
@@ -540,7 +483,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   if (url.pathname === '/api/store-passes' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    if (!await allowSelfHostedDb(runtime.db, ownerIds, runtime)) return json(403, { error: 'owner_unavailable' });
+    if (!await allowSelfHostedDb(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
     return issueStorePass({
       db: runtime.db, authorization: request.headers.get('authorization'), body: body.value,
       privateJwkJson: runtime.privateJwk, pass: runtime.config,
@@ -550,14 +493,14 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   if (url.pathname === '/api/store-keys/cancel' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    if (!await allowSelfHostedDb(runtime.db, ownerIds, runtime)) return json(403, { error: 'owner_unavailable' });
+    if (!await allowSelfHostedDb(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
     return cancelPluginKey({
       db: runtime.db, authorization: request.headers.get('authorization'), body: body.value,
       expectedSubject: ownerIds.businessSubject, expectedOrganizationId: ownerIds.organizationId,
     });
   }
   if (url.pathname === '/api/commerce-settings' && request.method === 'GET') {
-    if (!await allowSelfHostedDb(runtime.db, ownerIds, runtime)) return json(403, { error: 'owner_unavailable' });
+    if (!await allowSelfHostedDb(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
     return serveCommerceSettings({
       db: runtime.db, authorization: request.headers.get('authorization'), privateJwkJson: runtime.privateJwk,
       fetchStatus: deps.fetchStatus, freeOver: url.searchParams.get('shipping') === 'free-over',
@@ -567,7 +510,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   }
   if (url.pathname === '/api/commerce-settings' && request.method === 'POST') return postJsonSettings(request, runtime, ownerIds);
   if (url.pathname === '/api/store-connection' && request.method === 'GET') {
-    if (!await allowSelfHostedDb(runtime.db, ownerIds, runtime)) return json(403, { error: 'owner_unavailable' });
+    if (!await allowSelfHostedDb(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
     return serveStoreConnection({
       db: runtime.db, authorization: request.headers.get('authorization'), pass: runtime.config, jwks: activeJwks,
       expectedSubject: ownerIds.businessSubject, expectedOrganizationId: ownerIds.organizationId,

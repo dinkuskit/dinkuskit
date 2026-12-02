@@ -1141,7 +1141,7 @@ test('security regression R2-1..R2-5: issuer-scoped org isolation, atomic bootst
     const racingDb = {
       prepare(sql) { return baseDb.prepare(sql); },
       async batch(queries) {
-        if (!injected && queries.length === 5) {
+        if (!injected && queries.length >= 5) {
           injected = true;
           const now = Math.floor(Date.now() / 1000);
           atomic.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('competing-user', 'Competing', 'competing@example.test', now, now);
@@ -1434,4 +1434,296 @@ test('security regression R4-2..R4-6: acf_orders wildcard refusal, atomic key+gr
     assert.deepEqual([settingsRaceRes.status, await settingsRaceRes.json()], [403, { error: 'owner_unavailable' }]);
     assert.equal(statusCalls, 0, 'Payments /v1/status must never be called when a 2nd org commits before grant check');
   } finally { pass.close(); }
+});
+
+test('security regression R5-1..R5-8: issuer-stamped pending connections, atomic approve+bootstrap, migration preflight, exact subsec expiry, admission_status check, and atomic sandbox key+test-mode check', async () => {
+  const stagingKeys = await createLocalTestKeys();
+
+  // R5-1 & R5-2: Same-callback staging issuer cannot hijack prod's pending connection; Deny during proof fetch commits 0 owner rows.
+  const sameCb = await boot();
+  try {
+    const prodCommerce = connectBody(COMMERCE);
+    const prodPending = await (await sameCb.call('/api/store-connections', { method: 'POST', body: JSON.stringify(prodCommerce.request) })).json();
+    sameCb.remember(prodPending, prodCommerce.request);
+
+    // Staging has a DIFFERENT PASS_ISSUER but the EXACT SAME SELF_HOSTED_COMMERCE_CALLBACK as production.
+    const stagingSameCbEnv = {
+      ...sameCb.env,
+      MERCHANT_DB: wrapDb(sameCb.sqlite),
+      MERCHANT_JWT_PRIVATE_JWK: JSON.stringify(stagingKeys.privateJwk),
+      PASS_ISSUER: 'https://staging-passes.example.test',
+      PASS_BASE_URL: 'https://staging-passes.example.test',
+      PASS_OWNER_TOKEN: 'staging-owner-token-0123456789abcd',
+    };
+    const stagingGet = await handlePassService(
+      new Request(`https://staging-passes.example.test/account/connect?connection_id=${encodeURIComponent(prodPending.connection_id)}`),
+      stagingSameCbEnv,
+    );
+    assert.equal(stagingGet.status, 403);
+    const stagingApprove = await handlePassService(
+      new Request('https://staging-passes.example.test/api/store-connections/consent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${stagingSameCbEnv.PASS_OWNER_TOKEN}` },
+        body: JSON.stringify({ connection_id: prodPending.connection_id, action: 'approve' }),
+      }),
+      stagingSameCbEnv,
+      { proofFetch: async () => { throw new Error('staging_must_never_fetch_proof_for_prod_connection'); } },
+    );
+    assert.deepEqual([stagingApprove.status, await stagingApprove.json()], [403, { error: 'owner_unavailable' }]);
+    const stagingDeny = await handlePassService(
+      new Request('https://staging-passes.example.test/api/store-connections/consent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${stagingSameCbEnv.PASS_OWNER_TOKEN}` },
+        body: JSON.stringify({ connection_id: prodPending.connection_id, action: 'deny' }),
+      }),
+      stagingSameCbEnv,
+    );
+    assert.deepEqual([stagingDeny.status, await stagingDeny.json()], [403, { error: 'owner_unavailable' }]);
+    const stagingStart = await handlePassService(
+      new Request('https://staging-passes.example.test/api/store-connections', {
+        method: 'POST',
+        body: JSON.stringify(connectBody(COMMERCE).request),
+      }),
+      stagingSameCbEnv,
+    );
+    assert.deepEqual([stagingStart.status, await stagingStart.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(sameCb.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 0);
+
+    // R5-2: Deny commits while first Approve's proof fetch is in flight -> ZERO user/account/org/store rows committed.
+    const denyRaceReceipt = {
+      version: 2, connection_id: prodPending.connection_id, challenge: prodPending.challenge, client_id: prodCommerce.request.client_id,
+      service: prodCommerce.request.service, site_id: prodPending.site_id, site_origin: STORE, callback_uri: prodCommerce.request.callback_uri,
+      code_challenge: prodCommerce.request.code_challenge, expires_at: prodPending.expires_at,
+    };
+    const approveVsDeny = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: sameCb.owner, body: JSON.stringify({ connection_id: prodPending.connection_id, action: 'approve' }),
+      }),
+      sameCb.env,
+      {
+        proofFetch: async () => {
+          const denyNow = await sameCb.call('/api/store-connections/consent', {
+            method: 'POST', headers: sameCb.owner, body: JSON.stringify({ connection_id: prodPending.connection_id, action: 'deny' }),
+          });
+          assert.deepEqual([denyNow.status, await denyNow.json()], [200, { approved: false }]);
+          return { ok: true, transport: 'simulation', receipt: denyRaceReceipt };
+        },
+      },
+    );
+    assert.deepEqual([approveVsDeny.status, await approveVsDeny.json()], [409, { error: 'approval_failed' }]);
+    assert.equal(sameCb.sqlite.prepare('SELECT COUNT(*) AS count FROM "user"').get().count, 0);
+    assert.equal(sameCb.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_account').get().count, 0);
+    assert.equal(sameCb.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 0);
+    assert.equal(sameCb.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_store_identity').get().count, 0);
+    assert.equal(
+      sameCb.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get(prodPending.connection_id).status,
+      'denied',
+    );
+
+    // R5-3: Atomic startStoreConnection refuses concurrent foreign issuer insert, and expired foreign pending row does not lock out DB.
+    const baseDb = sameCb.env.MERCHANT_DB;
+    let foreignInsertedBeforeStart = false;
+    const racingStartDb = {
+      prepare(sql) {
+        if (!foreignInsertedBeforeStart && sql.includes('INSERT INTO dinkuskit_store_connection')) {
+          foreignInsertedBeforeStart = true;
+          const nowSec = Math.floor(Date.now() / 1000);
+          sameCb.sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+            (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+             expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+            VALUES ('conn-foreign-race', 'dinkus-commerce', 'commerce', 'foreign-site', 'https://foreign.example.test',
+              'https://foreign.example.test/_emdash/admin/plugins/r_foreign00000001/settings', ?, 'chal-foreign', 2,
+              ?, 5, 'pending', NULL, NULL, NULL, ?, 'pass-owner-org-foreign000000')`)
+            .run(createHash('sha256').update('v'.repeat(43)).digest('base64url'), Date.now() + 60_000, nowSec);
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const racedStart = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+      { ...sameCb.env, MERCHANT_DB: racingStartDb },
+    );
+    assert.equal(foreignInsertedBeforeStart, true);
+    assert.deepEqual([racedStart.status, await racedStart.json()], [403, { error: 'owner_unavailable' }]);
+    // Once the foreign pending connection expires, the ownerless DB is no longer locked out.
+    sameCb.sqlite.prepare("UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = 'conn-foreign-race'")
+      .run(Date.now() - 1000);
+    const afterExpiryStart = await sameCb.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+    assert.equal(afterExpiryStart.status, 200);
+  } finally { sameCb.close(); }
+
+  // R5-4: Existing merchant DB with 0 orgs + foreign pending connection refuses BEFORE running pending migration 16.
+  const pre16Sqlite = new Database(':memory:');
+  const { MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
+  const pre16Pass = await boot(pre16Sqlite);
+  try {
+    for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 15)) {
+      pre16Sqlite.exec(migration.sql);
+    }
+    assert.equal(
+      pre16Sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get().count,
+      0,
+      'migration 16 must be pending before test call',
+    );
+    pre16Sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES ('hosted-pending-1', 'dinkus-commerce', 'commerce', 'hosted-site', 'https://hosted.example.test',
+        'https://hosted.example.test/_emdash/admin/plugins/r_hosted000000001/settings', ?, 'chal-hosted', 2,
+        ?, 5, 'pending', NULL, NULL, NULL, ?, NULL)`)
+      .run(createHash('sha256').update('h'.repeat(43)).digest('base64url'), Date.now() + 60_000, Math.floor(Date.now() / 1000));
+    const pre16Res = await pre16Pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+    assert.deepEqual([pre16Res.status, await pre16Res.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(
+      pre16Sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get().count,
+      0,
+      'foreign zero-org merchant DB must not be migrated before refusal',
+    );
+  } finally { pre16Pass.close(); }
+
+  // R5-5 & R5-7: Exact integer millisecond boundary on approveConnectionAndBind AND redeemStoreConnection (no Julian-day rounding down).
+  const deadline = await boot();
+  try {
+    // Verify SQLite round(unixepoch('subsec') * 1000) preserves exact integer ms at 1796169600004.
+    const exactMs = deadline.sqlite.prepare("SELECT CAST(round(1796169600.004 * 1000) AS INTEGER) AS ms").get().ms;
+    assert.equal(exactMs, 1796169600004);
+
+    // R5-5: Batch queued across exact approval expiry millisecond commits ZERO org/store/approval rows and returns 400 expired_token.
+    const expApproveBody = connectBody(COMMERCE);
+    const expApprovePending = await (await deadline.call('/api/store-connections', { method: 'POST', body: JSON.stringify(expApproveBody.request) })).json();
+    deadline.remember(expApprovePending, expApproveBody.request);
+    const baseDb = deadline.env.MERCHANT_DB;
+    let expiredBeforeApproveBatch = false;
+    const approveExpireDb = {
+      prepare: sql => baseDb.prepare(sql),
+      async batch(queries) {
+        if (!expiredBeforeApproveBatch) {
+          expiredBeforeApproveBatch = true;
+          deadline.sqlite.prepare("UPDATE dinkuskit_store_connection SET expires_at = CAST(round(unixepoch('subsec') * 1000) AS INTEGER) WHERE connection_id = ?")
+            .run(expApprovePending.connection_id);
+        }
+        return baseDb.batch(queries);
+      },
+    };
+    const approveReceipt = {
+      version: 2, connection_id: expApprovePending.connection_id, challenge: expApprovePending.challenge, client_id: expApproveBody.request.client_id,
+      service: expApproveBody.request.service, site_id: expApprovePending.site_id, site_origin: STORE, callback_uri: expApproveBody.request.callback_uri,
+      code_challenge: expApproveBody.request.code_challenge, expires_at: expApprovePending.expires_at,
+    };
+    const expiredApproveRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: deadline.owner, body: JSON.stringify({ connection_id: expApprovePending.connection_id, action: 'approve' }),
+      }),
+      { ...deadline.env, MERCHANT_DB: approveExpireDb },
+      { proofFetch: async () => ({ ok: true, transport: 'simulation', receipt: approveReceipt }) },
+    );
+    assert.equal(expiredBeforeApproveBatch, true);
+    assert.deepEqual([expiredApproveRes.status, await expiredApproveRes.json()], [400, { error: 'expired_token' }]);
+    assert.equal(deadline.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 0);
+    assert.equal(deadline.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_store_identity').get().count, 0);
+    assert.equal(
+      deadline.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get(expApprovePending.connection_id).status,
+      'pending',
+    );
+
+    // Approve a fresh connection cleanly, then test exact millisecond boundary on redeemStoreConnection (R5-7).
+    const freshCommerce = connectBody(COMMERCE);
+    const freshPending = await (await deadline.call('/api/store-connections', { method: 'POST', body: JSON.stringify(freshCommerce.request) })).json();
+    deadline.remember(freshPending, freshCommerce.request);
+    assert.equal((await deadline.call('/api/store-connections/consent', {
+      method: 'POST', headers: deadline.owner, body: JSON.stringify({ connection_id: freshPending.connection_id, action: 'approve' }),
+    })).status, 200);
+    let expiredAtExactRedeemMs = false;
+    const redeemExactExpireDb = {
+      prepare: sql => baseDb.prepare(sql),
+      async batch(queries) {
+        if (!expiredAtExactRedeemMs) {
+          expiredAtExactRedeemMs = true;
+          deadline.sqlite.prepare("UPDATE dinkuskit_store_connection SET expires_at = CAST(round(unixepoch('subsec') * 1000) AS INTEGER) WHERE connection_id = ?")
+            .run(freshPending.connection_id);
+        }
+        return baseDb.batch(queries);
+      },
+    };
+    const exactRedeemRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/token`, {
+        method: 'POST',
+        body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: freshPending.connection_id, code_verifier: freshCommerce.verifier }),
+      }),
+      { ...deadline.env, MERCHANT_DB: redeemExactExpireDb },
+    );
+    assert.equal(expiredAtExactRedeemMs, true);
+    assert.deepEqual([exactRedeemRes.status, await exactRedeemRes.json()], [400, { error: 'expired_token' }]);
+    assert.equal(deadline.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_plugin_key').get().count, 0);
+
+    // R5-6: Organization moved to pending_operator AFTER selectOwner cannot commit commerce settings.
+    const liveCommerce = connectBody(COMMERCE);
+    const liveStart = await (await deadline.call('/api/store-connections', { method: 'POST', body: JSON.stringify(liveCommerce.request) })).json();
+    deadline.remember(liveStart, liveCommerce.request);
+    assert.equal((await deadline.call('/api/store-connections/consent', {
+      method: 'POST', headers: deadline.owner, body: JSON.stringify({ connection_id: liveStart.connection_id, action: 'approve' }),
+    })).status, 200);
+    const liveExchanged = await (await deadline.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: liveStart.connection_id, code_verifier: liveCommerce.verifier }),
+    })).json();
+    let movedToPendingOperator = false;
+    const pendingOpDb = {
+      prepare(sql) {
+        if (!movedToPendingOperator && sql.includes('INSERT INTO dinkuskit_commerce_settings')) {
+          movedToPendingOperator = true;
+          deadline.sqlite.prepare("UPDATE dinkuskit_organization SET admission_status = 'pending_operator'").run();
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const pendingOpRes = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, {
+        method: 'POST',
+        headers: { ...deadline.owner, 'content-type': 'application/json' },
+        body: JSON.stringify({ site_id: liveExchanged.site_id, shipping_mode: 'flat', shipping_amount: '9.00', payments_mode: 'live' }),
+      }),
+      { ...deadline.env, MERCHANT_DB: pendingOpDb },
+    );
+    assert.equal(movedToPendingOperator, true);
+    assert.deepEqual([pendingOpRes.status, await pendingOpRes.json()], [403, { error: 'forbidden' }]);
+    assert.equal(deadline.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_commerce_settings').get().count, 0);
+
+    // R5-8: Hosted sandbox issueStorePass reads key currency and dinkuskit_commerce_settings.live in ONE atomic SQL query.
+    deadline.sqlite.prepare("UPDATE dinkuskit_organization SET admission_status = 'admitted'").run();
+    const nowSec = Math.floor(Date.now() / 1000);
+    deadline.sqlite.prepare("INSERT OR REPLACE INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at) VALUES (?, 'ship', 0, ?, NULL)")
+      .run(liveExchanged.site_id, nowSec);
+    deadline.sqlite.prepare("INSERT OR REPLACE INTO dinkuskit_commerce_settings (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at) VALUES (?, 'free', 0, NULL, 1, 1, 'u', ?)")
+      .run(liveExchanged.site_id, nowSec);
+    const { issueStorePass } = await import('../src/account/store-passes.ts');
+    let sandboxRaceTriggered = false;
+    let separateCommerceSettingsReads = 0;
+    const sandboxRaceDb = {
+      prepare(sql) {
+        if (sql.includes('SELECT live FROM dinkuskit_commerce_settings')) separateCommerceSettingsReads += 1;
+        if (!sandboxRaceTriggered && sql.includes('LEFT JOIN dinkuskit_commerce_settings cs ON cs.site_id = i.site_id')) {
+          sandboxRaceTriggered = true;
+          // Simultaneously replace Commerce key AND enter test mode (live = 0) before the single atomic SELECT.
+          deadline.sqlite.prepare("UPDATE dinkuskit_plugin_key SET key_hash = ? WHERE site_id = ? AND plugin = 'commerce'")
+            .run(sha256Hex(`dk_store_${'s'.repeat(43)}`), liveExchanged.site_id);
+          deadline.sqlite.prepare('UPDATE dinkuskit_commerce_settings SET live = 0 WHERE site_id = ?')
+            .run(liveExchanged.site_id);
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const sandboxRaceRes = await issueStorePass({
+      db: sandboxRaceDb,
+      authorization: `Bearer ${liveExchanged.store_key}`,
+      body: { site_id: liveExchanged.site_id, scope: 'ship:orders', audience: 'dinkus-ship-sandbox', generation: 'gen-1' },
+      privateJwkJson: deadline.env.MERCHANT_JWT_PRIVATE_JWK,
+      registration: { siteId: liveExchanged.site_id, generation: 'gen-1' },
+    });
+    assert.equal(sandboxRaceTriggered, true);
+    assert.equal(separateCommerceSettingsReads, 0, 'issueStorePass must not query dinkuskit_commerce_settings separately from key currency');
+    assert.deepEqual([sandboxRaceRes.status, await sandboxRaceRes.json()], [401, { error: 'invalid_store_key' }]);
+  } finally { deadline.close(); }
 });

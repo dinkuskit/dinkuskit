@@ -4,7 +4,7 @@ import {
   STORE_PASS_SERVICES, type KeyedPlugin, type OwnerEnabledService, type StorePassService,
 } from './config.ts';
 import { HOSTED_PASS_CONFIG, type PassServiceConfig } from './pass-config.ts';
-import { shipRecipient, shipClaims, shipTestMode, SHIP_SANDBOX_AUDIENCE, type ShipSandboxRegistration } from './ship-recipient.ts';
+import { shipRecipient, shipClaims, SHIP_SANDBOX_AUDIENCE, type ShipSandboxRegistration } from './ship-recipient.ts';
 import { signServicePass } from './jwt.ts';
 import { listPublicJwks, persistPublicJwk, revokeServiceGrant } from './store.ts';
 
@@ -306,15 +306,16 @@ export async function issueStorePass(input: {
   const storeScopeGuard = scoped
     ? ` AND i.account_subject = ? AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ? AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
     : '';
-  // Atomically verify this exact key is still current alongside store, business, and service-grant state.
+  // Atomically verify this exact key is still current alongside store, business, service-grant, and checkout test-mode state.
   const store = await input.db.prepare(`SELECT i.account_subject, i.site_origin, g.revoked, g.revoked_by,
-      ${STORE_ACTIVE} AS store_active
+      cs.live AS commerce_live, ${STORE_ACTIVE} AS store_active
     FROM dinkuskit_store_identity i
     JOIN dinkuskit_plugin_key k ON k.site_id = i.site_id AND k.key_hash = ? AND k.plugin = ?
     LEFT JOIN dinkuskit_service_grant g ON g.site_id = i.site_id AND g.service = ?
+    LEFT JOIN dinkuskit_commerce_settings cs ON cs.site_id = i.site_id
     WHERE i.site_id = ?${storeScopeGuard}`)
     .bind(hash, used.plugin, service?.service ?? '', used.site_id, ...(scoped ? [input.expectedSubject!, input.expectedOrganizationId!] : []))
-    .first<{ account_subject: string; site_origin: string; revoked: number | null; revoked_by: string | null; store_active: number }>();
+    .first<{ account_subject: string; site_origin: string; revoked: number | null; revoked_by: string | null; commerce_live: number | null; store_active: number }>();
   if (!store) {
     const stillCurrent = await input.db.prepare('SELECT 1 AS yes FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?')
       .bind(hash, used.site_id, used.plugin).first<{ yes: number }>();
@@ -325,7 +326,7 @@ export async function issueStorePass(input: {
   if (service && store.revoked === 1 && store.revoked_by === 'operator') return json(403, { error: 'service_cut_off' });
   if (service && store.revoked !== 0) return json(403, { error: 'service_not_enabled' });
 
-  if (isolated && !await shipTestMode(input.db, used.site_id, recipient)) return json(403, { error: 'ship_test_required' });
+  if (isolated && (store.commerce_live === null || Number(store.commerce_live) !== 0)) return json(403, { error: 'ship_test_required' });
   const signed = await signServicePass({
     subject: store.account_subject, siteId: used.site_id, audience: service?.audience ?? ownPass!.audience,
     scope: service?.scope ?? ownPass!.scope, privateJwkJson: input.privateJwkJson, pass: input.pass,

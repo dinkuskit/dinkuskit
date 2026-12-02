@@ -64,7 +64,7 @@ export async function saveCommerceSettings(db: D1Database, input: {
         JOIN dinkuskit_organization o ON o.organization_id = m.organization_id
         JOIN dinkuskit_user_selection s ON s.user_id = m.user_id AND s.organization_id = m.organization_id
         WHERE m.organization_id = ? AND m.user_id = ? AND m.role = 'owner' AND m.status = 'active'
-          AND a.disabled = 0 AND o.status = 'active' AND o.authority_subject = ?${singleOrgGuard})
+          AND a.disabled = 0 AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND o.authority_subject = ?${singleOrgGuard})
     ON CONFLICT(site_id) DO UPDATE SET
       ${shippingUpdate}
       ${paymentsUpdate}
@@ -113,7 +113,7 @@ export async function readPaymentsBinding(input: {
           JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
           JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
           WHERE o.organization_id = ? AND o.authority_subject = i.account_subject
-            AND o.status = 'active' AND o.admission_status <> 'pending_operator'
+            AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
             AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'
             AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
         ) AS org_valid

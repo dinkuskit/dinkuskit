@@ -4,8 +4,9 @@ import { COMMERCE_SETTINGS_PASS, STORE_PASS_SERVICES } from './config.ts';
 import { HOSTED_PASS_CONFIG, type PassServiceConfig } from './pass-config.ts';
 import { prepareServiceAccess } from './jwt.ts';
 import {
-  hasForeignPendingConnections, listPublicJwks, matchesPassServiceOwner, NO_FOREIGN_PENDING_SQL,
-  PASS_SERVICE_OWNER_TABLE_GUARD, persistPublicJwk, SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX,
+  hasForeignPendingConnections, isMissingPassServiceOwnerTableError, listPublicJwks, matchesPassServiceOwner,
+  NO_FOREIGN_PENDING_SQL, PASS_SERVICE_OWNER_TABLE_GUARD, persistPublicJwk,
+  SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX,
 } from './store.ts';
 import { STORE_ACTIVE } from './store-passes.ts';
 
@@ -62,21 +63,27 @@ export async function saveCommerceSettings(db: D1Database, input: {
   const singleOrgGuard = input.singleOrganization
     ? ` AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`
     : '';
-  const result = await db.prepare(`INSERT INTO dinkuskit_commerce_settings
-      (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at)
-    SELECT ?, ?, ?, ?, 1, ?, ?, ? WHERE EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?)
-      AND EXISTS (SELECT 1 FROM dinkuskit_membership m JOIN dinkuskit_account a ON a.user_id = m.user_id
-        JOIN dinkuskit_organization o ON o.organization_id = m.organization_id
-        JOIN dinkuskit_user_selection s ON s.user_id = m.user_id AND s.organization_id = m.organization_id
-        WHERE m.organization_id = ? AND m.user_id = ? AND m.role = 'owner' AND m.status = 'active'
-          AND a.disabled = 0 AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND o.authority_subject = ?${singleOrgGuard})
-    ON CONFLICT(site_id) DO UPDATE SET
-      ${shippingUpdate}
-      ${paymentsUpdate}
-      updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at`)
-    .bind(input.siteId, shippingMode, shippingMinor, freeOverMinor, live ? 1 : 0, input.actorUserId, now(),
-      input.siteId, input.subject, input.organizationId, input.actorUserId, input.subject,
-      ...(input.singleOrganization ? [input.organizationId, input.organizationId] : [])).run() as { meta?: { changes?: number } };
+  let result: { meta?: { changes?: number } };
+  try {
+    result = await db.prepare(`INSERT INTO dinkuskit_commerce_settings
+        (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at)
+      SELECT ?, ?, ?, ?, 1, ?, ?, ? WHERE EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?)
+        AND EXISTS (SELECT 1 FROM dinkuskit_membership m JOIN dinkuskit_account a ON a.user_id = m.user_id
+          JOIN dinkuskit_organization o ON o.organization_id = m.organization_id
+          JOIN dinkuskit_user_selection s ON s.user_id = m.user_id AND s.organization_id = m.organization_id
+          WHERE m.organization_id = ? AND m.user_id = ? AND m.role = 'owner' AND m.status = 'active'
+            AND a.disabled = 0 AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND o.authority_subject = ?${singleOrgGuard})
+      ON CONFLICT(site_id) DO UPDATE SET
+        ${shippingUpdate}
+        ${paymentsUpdate}
+        updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at`)
+      .bind(input.siteId, shippingMode, shippingMinor, freeOverMinor, live ? 1 : 0, input.actorUserId, now(),
+        input.siteId, input.subject, input.organizationId, input.actorUserId, input.subject,
+        ...(input.singleOrganization ? [input.organizationId, input.organizationId] : [])).run() as { meta?: { changes?: number } };
+  } catch (error) {
+    if (input.singleOrganization && isMissingPassServiceOwnerTableError(error)) return null;
+    throw error;
+  }
   if ((result.meta?.changes ?? 0) === 0) return null;
   return loadCommerceSettings(db, input.siteId);
 }
@@ -113,22 +120,28 @@ export async function readPaymentsBinding(input: {
   expectedOrganizationId?: string;
 }): Promise<PaymentsBindingResult> {
   if (input.expectedOrganizationId) {
-    const grant = await input.db.prepare(`SELECT g.revoked,
-        EXISTS (
-          SELECT 1 FROM dinkuskit_organization o
-          JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
-          JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
-          WHERE o.organization_id = ? AND o.authority_subject = i.account_subject
-            AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
-            AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'
-            AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
-            AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
-            AND ${NO_FOREIGN_PENDING_SQL}
-        ) AS org_valid
-      FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i ON i.site_id = g.site_id
-      WHERE g.site_id = ? AND g.service = 'payments' AND i.account_subject = ?`)
-      .bind(input.expectedOrganizationId, input.expectedOrganizationId, input.expectedOrganizationId, input.siteId, input.subject)
-      .first<{ revoked: number; org_valid: number }>();
+    let grant: { revoked: number; org_valid: number } | null;
+    try {
+      grant = await input.db.prepare(`SELECT g.revoked,
+          EXISTS (
+            SELECT 1 FROM dinkuskit_organization o
+            JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+            JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+            WHERE o.organization_id = ? AND o.authority_subject = i.account_subject
+              AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+              AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'
+              AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+              AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
+              AND ${NO_FOREIGN_PENDING_SQL}
+          ) AS org_valid
+        FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i ON i.site_id = g.site_id
+        WHERE g.site_id = ? AND g.service = 'payments' AND i.account_subject = ?`)
+        .bind(input.expectedOrganizationId, input.expectedOrganizationId, input.expectedOrganizationId, input.siteId, input.subject)
+        .first<{ revoked: number; org_valid: number }>();
+    } catch (error) {
+      if (isMissingPassServiceOwnerTableError(error)) return { ok: false, reason: 'owner_unavailable' };
+      throw error;
+    }
     if (!grant) return { ok: false, reason: 'payments_not_connected' };
     if (Number(grant.org_valid) !== 1) return { ok: false, reason: 'owner_unavailable' };
     if (grant.revoked !== 0) return { ok: false, reason: 'payments_not_connected' };
@@ -260,19 +273,26 @@ export async function serveCommerceSettings(input: {
     payments_granted_at: number | null; payments_key_hash: string | null;
     coupons_on: number; ship_on: number;
   };
-  const readSnapshot = () => input.db.prepare(`SELECT i.site_origin, ${STORE_ACTIVE} AS active,
-      s.shipping_mode, s.shipping_minor, s.shipping_free_over_minor, s.shipping_revision, s.live, s.updated_at,
-      (SELECT g.granted_at FROM dinkuskit_service_grant g WHERE g.site_id = i.site_id AND g.service = 'payments' AND g.revoked = 0) AS payments_granted_at,
-      (SELECT k.key_hash FROM dinkuskit_plugin_key k WHERE k.site_id = i.site_id AND k.plugin = 'payments') AS payments_key_hash,
-      EXISTS (SELECT 1 FROM dinkuskit_service_grant g WHERE g.site_id = i.site_id AND g.service = 'coupons' AND g.revoked = 0) AS coupons_on,
-      EXISTS (SELECT 1 FROM dinkuskit_service_grant g WHERE g.site_id = i.site_id AND g.service = 'ship' AND g.revoked = 0) AS ship_on
-    FROM dinkuskit_store_identity i
-    LEFT JOIN dinkuskit_commerce_settings s ON s.site_id = i.site_id
-    WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
-    .bind(siteId, subject, ...(input.expectedOrganizationId
-      ? [input.expectedOrganizationId, input.expectedOrganizationId, input.expectedOrganizationId]
-      : []))
-    .first<CheckoutSnapshotRow>();
+  const readSnapshot = async (): Promise<CheckoutSnapshotRow | null> => {
+    try {
+      return await input.db.prepare(`SELECT i.site_origin, ${STORE_ACTIVE} AS active,
+          s.shipping_mode, s.shipping_minor, s.shipping_free_over_minor, s.shipping_revision, s.live, s.updated_at,
+          (SELECT g.granted_at FROM dinkuskit_service_grant g WHERE g.site_id = i.site_id AND g.service = 'payments' AND g.revoked = 0) AS payments_granted_at,
+          (SELECT k.key_hash FROM dinkuskit_plugin_key k WHERE k.site_id = i.site_id AND k.plugin = 'payments') AS payments_key_hash,
+          EXISTS (SELECT 1 FROM dinkuskit_service_grant g WHERE g.site_id = i.site_id AND g.service = 'coupons' AND g.revoked = 0) AS coupons_on,
+          EXISTS (SELECT 1 FROM dinkuskit_service_grant g WHERE g.site_id = i.site_id AND g.service = 'ship' AND g.revoked = 0) AS ship_on
+        FROM dinkuskit_store_identity i
+        LEFT JOIN dinkuskit_commerce_settings s ON s.site_id = i.site_id
+        WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
+        .bind(siteId, subject, ...(input.expectedOrganizationId
+          ? [input.expectedOrganizationId, input.expectedOrganizationId, input.expectedOrganizationId]
+          : []))
+        .first<CheckoutSnapshotRow>();
+    } catch (error) {
+      if (input.expectedOrganizationId && isMissingPassServiceOwnerTableError(error)) return null;
+      throw error;
+    }
+  };
   const validateSnapshot = async (snapshot: CheckoutSnapshotRow | null): Promise<Response | null> => {
     if (!snapshot) {
       if (input.expectedOrganizationId) {

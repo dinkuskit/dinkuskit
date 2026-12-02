@@ -76,18 +76,42 @@ function detectedAppliedMerchantSchemaVersionFromTables(tables: Map<string, stri
   return 0;
 }
 
+async function recordedMerchantSchemaVersionFromTables(db: D1Database, tables: Map<string, string>): Promise<number> {
+  if (!tables.has('dinkuskit_schema_migrations')) return 0;
+  const row = await db.prepare('SELECT MAX(version) AS v FROM dinkuskit_schema_migrations').first<{ v: number | null }>();
+  return Number(row?.v ?? 0);
+}
+
 async function merchantSchemaVersionFromTables(db: D1Database, tables: Map<string, string>): Promise<number> {
-  const recorded = tables.has('dinkuskit_schema_migrations')
-    ? Number((await db.prepare('SELECT MAX(version) AS v FROM dinkuskit_schema_migrations').first<{ v: number | null }>())?.v ?? 0)
-    : 0;
   const detected = detectedAppliedMerchantSchemaVersionFromTables(tables);
-  if (recorded >= 4 && detected < 4) return 3;
-  return Math.max(recorded, detected);
+  // Never let an overstated ledger mask missing physical schema (e.g. ledger 16 with v16 table absent).
+  const recorded = await recordedMerchantSchemaVersionFromTables(db, tables);
+  if (recorded > 0 && recorded < detected) return detected;
+  return recorded > 0 ? Math.min(recorded, detected) : detected;
 }
 
 export async function currentMerchantSchemaVersion(db: D1Database): Promise<number> {
   const tables = await inspectMerchantTables(db);
   return merchantSchemaVersionFromTables(db, tables);
+}
+
+class ForeignKeyCheckError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'ForeignKeyCheckError';
+  }
+}
+
+async function verifyForeignKeys(db: D1Database): Promise<void> {
+  let check: { results?: { table: string; rowid: number; parent: string; fkid: number }[] };
+  try {
+    check = await db.prepare('PRAGMA foreign_key_check').all<{ table: string; rowid: number; parent: string; fkid: number }>();
+  } catch (error) {
+    throw new ForeignKeyCheckError('merchant_migration_foreign_key_check_failed', { cause: error });
+  }
+  if ((check.results ?? []).length > 0) {
+    throw new ForeignKeyCheckError('merchant_migration_foreign_key_check_failed');
+  }
 }
 
 export class PassServiceOwnerGuardError extends Error {
@@ -213,13 +237,16 @@ async function settledMerchantSchemaVersion(db: D1Database): Promise<number | nu
   const results = await db.batch([
     db.prepare('SELECT MAX(version) AS v, COUNT(*) FILTER (WHERE version BETWEEN 1 AND ?) AS n FROM dinkuskit_schema_migrations')
       .bind(CURRENT_MERCHANT_SCHEMA_VERSION),
-    // ADD COLUMN rewrites the table's CREATE text, so it names the new column once applied.
-    db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_commerce_settings' AND sql LIKE '%shipping_free_over_minor%'"),
-  ]).catch(() => null) as { results?: { v?: number | null; n?: number; name?: string }[] }[] | null;
+    // Require physical presence of the latest migration objects (v16 table and v15 column), not just ledger rows.
+    db.prepare(`SELECT COUNT(*) AS ok FROM sqlite_master WHERE type = 'table' AND (
+      LOWER(name) = 'dinkuskit_plugin_disconnect'
+      OR (LOWER(name) = 'dinkuskit_commerce_settings' AND sql LIKE '%shipping_free_over_minor%')
+    )`),
+  ]).catch(() => null) as { results?: { v?: number | null; n?: number; ok?: number }[] }[] | null;
   // No ledger yet; the full check creates it.
   if (!results) return null;
-  const [[recorded], latest] = results.map(result => result.results ?? []);
-  return Number(recorded?.n) === CURRENT_MERCHANT_SCHEMA_VERSION && latest.length === 1 ? Number(recorded?.v) : null;
+  const [[recorded], [latest]] = results.map(result => result.results ?? []);
+  return Number(recorded?.n) === CURRENT_MERCHANT_SCHEMA_VERSION && Number(latest?.ok) === 2 ? Number(recorded?.v) : null;
 }
 
 export type PassServiceClaimResult = 'claimed' | 'existing_same_owner' | 'failed';
@@ -306,20 +333,26 @@ export async function applyPendingMerchantMigrations(
     const settled = await settledMerchantSchemaVersion(db);
     if (settled !== null) return { from: initialFrom ?? settled, to: settled };
     const tables = await inspectMerchantTables(db);
-    const from = await merchantSchemaVersionFromTables(db, tables);
+    const recorded = await recordedMerchantSchemaVersionFromTables(db, tables);
+    const from = detectedAppliedMerchantSchemaVersionFromTables(tables);
     if (initialFrom === null) initialFrom = from;
     const now = Math.floor(Date.now() / 1000);
     const runBatch = async (
       migrations: readonly Migration[],
       includeLedgerUpTo: number | null,
       batchTables: Map<string, string>,
+      deferV6Ledger = false,
     ): Promise<void> => {
       const prepared: ReturnType<D1Database['prepare']>[] = [];
       if (ownerOrgId) prepared.push(buildPassServiceMigrationGuard(db, ownerOrgId, batchTables));
       for (const migration of migrations) {
-        const sql = migration.version === 4 && hasColumnInSql(batchTables.get('dinkuskit_store_connection'), 'organization_id')
+        let sql = migration.version === 4 && hasColumnInSql(batchTables.get('dinkuskit_store_connection'), 'organization_id')
           ? migration.sql.replace(/ALTER TABLE dinkuskit_store_connection ADD COLUMN organization_id TEXT;\s*/i, '')
           : migration.sql;
+        if (deferV6Ledger && migration.version === 6) {
+          // Record version 6 in dinkuskit_schema_migrations ONLY after PRAGMA foreign_key_check passes.
+          sql = sql.replace(/INSERT OR IGNORE INTO dinkuskit_schema_migrations[\s\S]*?;\s*$/i, '');
+        }
         for (const part of statements(sql)) prepared.push(db.prepare(part));
       }
       if (includeLedgerUpTo !== null && includeLedgerUpTo >= 1) {
@@ -329,26 +362,28 @@ export async function applyPendingMerchantMigrations(
       await db.batch(prepared);
     };
     try {
+      // If v6 tables exist physically but version 6 was never recorded (e.g. prior run failed FK check),
+      // verify foreign keys before advancing to v7..v16 or recording version 6+.
+      if (from >= 6 && recorded < 6) {
+        await verifyForeignKeys(db);
+      }
       const pending = MERCHANT_MIGRATIONS.filter(m => m.version > from);
       if (pending.length === 0) {
         await runBatch([], from, tables);
       } else if (from > 0 && from < 6) {
         const upTo6 = pending.filter(m => m.version <= 6);
         const after6 = pending.filter(m => m.version > 6);
-        await runBatch(upTo6, after6.length === 0 ? CURRENT_MERCHANT_SCHEMA_VERSION : null, tables);
-        const check = await db.prepare('PRAGMA foreign_key_check').all<{ table: string; rowid: number; parent: string; fkid: number }>();
-        if ((check.results ?? []).length > 0) throw new Error('merchant_migration_foreign_key_check_failed');
-        if (after6.length > 0) {
-          const post6Tables = await inspectMerchantTables(db);
-          await runBatch(after6, CURRENT_MERCHANT_SCHEMA_VERSION, post6Tables);
-        }
+        await runBatch(upTo6, null, tables, true);
+        await verifyForeignKeys(db);
+        const post6Tables = await inspectMerchantTables(db);
+        await runBatch(after6, CURRENT_MERCHANT_SCHEMA_VERSION, post6Tables);
       } else {
         await runBatch(pending, CURRENT_MERCHANT_SCHEMA_VERSION, tables);
       }
       return { from: initialFrom, to: CURRENT_MERCHANT_SCHEMA_VERSION };
     } catch (error) {
-      // Foreign-key violations after migration 6 are terminal and must never be bypassed by retry.
-      if (error instanceof Error && error.message === 'merchant_migration_foreign_key_check_failed') {
+      // Foreign-key check violations and PRAGMA errors are terminal and must never be bypassed by retry.
+      if (error instanceof ForeignKeyCheckError) {
         throw error;
       }
       if (ownerOrgId) {

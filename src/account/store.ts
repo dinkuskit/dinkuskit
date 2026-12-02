@@ -39,6 +39,11 @@ export const PASS_SERVICE_OWNER_TABLE_GUARD = `EXISTS (
 ) AND (SELECT COUNT(*) FROM dinkuskit_pass_service_owner) = 1`;
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
+export function isMissingPassServiceOwnerTableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /no such table:\s*dinkuskit_pass_service_owner/i.test(message);
+}
+
 export async function matchesPassServiceOwner(db: D1Database, organizationId: string): Promise<boolean> {
   try {
     const owners = await db
@@ -156,29 +161,34 @@ export async function insertStoreConnection(
 ): Promise<boolean> {
   if (options?.singleOrganizationId) {
     const orgId = options.singleOrganizationId;
-    const result = await db.prepare(`INSERT INTO dinkuskit_store_connection
-      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
-       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-      WHERE ${PASS_SERVICE_OWNER_TABLE_GUARD}
-      AND (
-        EXISTS (
-          SELECT 1 FROM dinkuskit_organization o
-          JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
-          JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
-          JOIN dinkuskit_user_selection s ON s.user_id = o.owner_user_id AND s.organization_id = o.organization_id
-          WHERE o.organization_id = ? AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
-            AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
-            AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+    try {
+      const result = await db.prepare(`INSERT INTO dinkuskit_store_connection
+        (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+         expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE ${PASS_SERVICE_OWNER_TABLE_GUARD}
+        AND (
+          EXISTS (
+            SELECT 1 FROM dinkuskit_organization o
+            JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+            JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+            JOIN dinkuskit_user_selection s ON s.user_id = o.owner_user_id AND s.organization_id = o.organization_id
+            WHERE o.organization_id = ? AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+              AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
+              AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+          )
+          OR NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
         )
-        OR NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-      )
-      AND ${NO_FOREIGN_PENDING_SQL}`)
-      .bind(row.connectionId, row.clientId, row.service, row.siteId, row.siteOrigin, row.callbackUri, row.codeChallenge,
-        row.challenge, row.protocolVersion, row.expiresAt, row.intervalSeconds, row.status, row.accountSubject,
-        row.consentedAt, row.redeemedAt, row.createdAt, orgId, orgId, orgId, orgId)
-      .run() as { meta?: { changes?: number } };
-    return (result.meta?.changes ?? 0) > 0;
+        AND ${NO_FOREIGN_PENDING_SQL}`)
+        .bind(row.connectionId, row.clientId, row.service, row.siteId, row.siteOrigin, row.callbackUri, row.codeChallenge,
+          row.challenge, row.protocolVersion, row.expiresAt, row.intervalSeconds, row.status, row.accountSubject,
+          row.consentedAt, row.redeemedAt, row.createdAt, orgId, orgId, orgId, orgId)
+        .run() as { meta?: { changes?: number } };
+      return (result.meta?.changes ?? 0) > 0;
+    } catch (error) {
+      if (isMissingPassServiceOwnerTableError(error)) return false;
+      throw error;
+    }
   }
   const result = await db.prepare(`INSERT INTO dinkuskit_store_connection
     (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
@@ -267,24 +277,29 @@ export async function denyOwnedStoreConnection(
             AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
             AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
         )`;
-    const result = await db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied', account_subject = COALESCE(account_subject, ?)
-      WHERE connection_id = ? AND status = 'pending' AND protocol_version = 2 AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}
-        AND (account_subject IS NULL OR account_subject = ?) AND organization_id = ?
-        AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
-        ${siteOwnershipGuard}
-        ${orgClause}
-        AND ${NO_FOREIGN_PENDING_SQL}`)
-      .bind(
-        subject, connectionId, Date.now(), subject, options.organizationId,
-        options.organizationId,
-        subject,
-        ...(options.allowOwnerless
-          ? []
-          : [options.organizationId, subject, options.actorUserId, options.actorUserId]),
-        options.organizationId,
-      )
-      .run() as { meta?: { changes?: number } };
-    return (result.meta?.changes ?? 0) > 0;
+    try {
+      const result = await db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied', account_subject = COALESCE(account_subject, ?)
+        WHERE connection_id = ? AND status = 'pending' AND protocol_version = 2 AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}
+          AND (account_subject IS NULL OR account_subject = ?) AND organization_id = ?
+          AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
+          ${siteOwnershipGuard}
+          ${orgClause}
+          AND ${NO_FOREIGN_PENDING_SQL}`)
+        .bind(
+          subject, connectionId, Date.now(), subject, options.organizationId,
+          options.organizationId,
+          subject,
+          ...(options.allowOwnerless
+            ? []
+            : [options.organizationId, subject, options.actorUserId, options.actorUserId]),
+          options.organizationId,
+        )
+        .run() as { meta?: { changes?: number } };
+      return (result.meta?.changes ?? 0) > 0;
+    } catch (error) {
+      if (isMissingPassServiceOwnerTableError(error)) return false;
+      throw error;
+    }
   }
   const result = await db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied', account_subject = COALESCE(account_subject, ?)
     WHERE connection_id = ? AND status = 'pending' AND protocol_version = 2 AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}
@@ -504,10 +519,10 @@ export async function approveConnectionAndBind(db: D1Database, input: {
     if (writesGrant) {
       grantStatementIndex = statements.length;
       statements.push(db.prepare(`INSERT INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at)
-        SELECT ?, ?, 0, ?, NULL WHERE ${attemptConnGuard}
+        SELECT ?, ?, 0, MAX(?, COALESCE((SELECT consented_at FROM dinkuskit_store_connection WHERE connection_id = ?), 0)), NULL WHERE ${attemptConnGuard}
         ON CONFLICT(site_id, service) DO UPDATE SET revoked = 0, granted_at = excluded.granted_at, revoked_at = NULL, revoked_by = NULL
           WHERE dinkuskit_service_grant.revoked = 0 OR dinkuskit_service_grant.revoked_by IS NOT 'operator'`)
-        .bind(input.siteId, input.service, now, ...attemptConnArgs));
+        .bind(input.siteId, input.service, now, input.connectionId, ...attemptConnArgs));
     }
     if (ownerPresent) {
       // The owner's own Approve brings back a plugin they disconnected (connect-finish-setup-disconnect-137).
@@ -527,7 +542,10 @@ export async function approveConnectionAndBind(db: D1Database, input: {
         .bind(input.connectionId, attemptStatus),
     );
     batchResults = await db.batch(statements) as { meta?: { changes?: number } }[];
-  } catch {
+  } catch (error) {
+    if (input.singleOrganization && isMissingPassServiceOwnerTableError(error)) {
+      return { ok: false, reason: 'owner_unavailable' };
+    }
     return { ok: false, reason: 'ownership_conflict' };
   }
   const approvedChanges = batchResults[0]?.meta?.changes ?? 0;
@@ -572,6 +590,8 @@ export async function redeemStoreConnection(db: D1Database, input: {
   grant?: boolean; key?: { plugin: string; hash: string; createdByUserId: string };
   /** When set (self-hosted pass service), atomically scopes redemption to this sole organization in D1. */
   expectedOrganizationId?: string;
+  /** When set (self-hosted pass service), atomically requires this configured owner user ID to remain the active owner. */
+  expectedOwnerUserId?: string;
 }): Promise<'ok' | 'already_redeemed' | 'expired_token' | 'owner_unavailable' | 'not_approved'> {
   const grant = input.grant ?? true;
   const store = grant
@@ -582,7 +602,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
     ? ` AND organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`
     : ` AND (organization_id IS NULL OR organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%') AND account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%'`;
   const orgMatch = input.expectedOrganizationId
-    ? ' AND o.organization_id = ?'
+    ? ` AND o.organization_id = ?${input.expectedOwnerUserId ? ' AND o.owner_user_id = ? AND m.user_id = ?' : ''}`
     : ` AND o.organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%'`;
   // Statement 0 atomically transitions approved -> 'redeemed' (changes() = 1 on winner, 0 on loser).
   // Statement 1 (optional key upsert, unconditional ON CONFLICT DO UPDATE) runs iff changes() > 0,
@@ -608,7 +628,9 @@ export async function redeemStoreConnection(db: D1Database, input: {
       nowSeconds(), input.connectionId, input.subject, input.service, input.siteId, input.siteOrigin, Date.now(),
       ...(input.expectedOrganizationId ? [input.expectedOrganizationId, input.expectedOrganizationId, input.expectedOrganizationId] : []),
       input.subject,
-      ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []),
+      ...(input.expectedOrganizationId
+        ? [input.expectedOrganizationId, ...(input.expectedOwnerUserId ? [input.expectedOwnerUserId, input.expectedOwnerUserId] : [])]
+        : []),
       input.siteId, input.siteOrigin, input.subject, ...(grant ? [input.service] : []),
     );
   const key = input.key && db.prepare(`INSERT INTO dinkuskit_plugin_key
@@ -621,17 +643,29 @@ export async function redeemStoreConnection(db: D1Database, input: {
     WHERE changes() > 0 AND site_id = ? AND service = ? AND status = 'approved' AND connection_id <> ?
       AND COALESCE(consented_at, 0) < COALESCE((SELECT consented_at FROM dinkuskit_store_connection WHERE connection_id = ?), -1)`)
     .bind(input.siteId, input.service, input.connectionId, input.connectionId);
-  const [result] = await db.batch(
-    key ? [redeem, key, supersedeOlder] : [redeem, supersedeOlder],
-  ) as { meta?: { changes?: number } }[];
+  let result: { meta?: { changes?: number } } | undefined;
+  try {
+    [result] = await db.batch(
+      key ? [redeem, key, supersedeOlder] : [redeem, supersedeOlder],
+    ) as { meta?: { changes?: number } }[];
+  } catch (error) {
+    if (input.expectedOrganizationId && isMissingPassServiceOwnerTableError(error)) {
+      return 'owner_unavailable';
+    }
+    throw error;
+  }
   if ((result?.meta?.changes ?? 0) > 0) return 'ok';
   const row = await loadStoreConnection(db, input.connectionId);
   if (row?.status === 'redeemed') return 'already_redeemed';
   if (input.expectedOrganizationId) {
     const countRow = await db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+    const expectedOwnerActive = !input.expectedOwnerUserId || Boolean(await db.prepare(
+      `SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?`,
+    ).bind(input.expectedOrganizationId, input.expectedOwnerUserId).first<{ yes: number }>());
     if (
       Number(countRow?.count ?? 0) !== 1
       || row?.organizationId !== input.expectedOrganizationId
+      || !expectedOwnerActive
       || !await matchesPassServiceOwner(db, input.expectedOrganizationId)
       || await hasForeignPendingConnections(db, input.expectedOrganizationId)
     ) {

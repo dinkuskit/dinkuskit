@@ -101,6 +101,8 @@ export async function exchangeStoreConnectionToken(input: {
   extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[];
   /** When set (self-hosted pass service), scopes redemption strictly to this sole organization in D1. */
   expectedOrganizationId?: string;
+  /** When set (self-hosted pass service), requires this configured owner user ID to remain the active owner. */
+  expectedOwnerUserId?: string;
 }): Promise<Response> {
   if (!input.proofFetch) return json(503, { error: 'integration_unavailable' });
   if (!input.body || typeof input.body !== 'object') return json(400, { error: 'invalid_request' });
@@ -127,6 +129,9 @@ export async function exchangeStoreConnectionToken(input: {
   }
   const account = await loadMerchantAccountBySubject(input.db, connection.accountSubject);
   if (!account || account.disabled) return json(400, { error: 'account_disabled' });
+  if (input.expectedOwnerUserId && account.userId !== input.expectedOwnerUserId) {
+    return json(403, { error: 'owner_unavailable' });
+  }
   if (connection.organizationId) {
     const membership = await authorizeOrganization(input.db, account.userId, connection.organizationId);
     if (!membership || membership.role !== 'owner' || membership.admissionStatus === 'pending_operator' || membership.authoritySubject !== connection.accountSubject) return json(403, { error: 'organization_forbidden' });
@@ -152,6 +157,7 @@ export async function exchangeStoreConnectionToken(input: {
   const redeemed = await redeemStoreConnection(input.db, {
     connectionId: connection.connectionId, subject: connection.accountSubject, siteId: connection.siteId, siteOrigin: connection.siteOrigin,
     service: connection.service, grant: registered.grants, expectedOrganizationId: input.expectedOrganizationId,
+    expectedOwnerUserId: input.expectedOwnerUserId,
     ...(storeKey && registered.plugin ? { key: { plugin: registered.plugin, hash: await hashKey(storeKey), createdByUserId: account.userId } } : {}),
   });
   if (redeemed === 'already_redeemed') return json(400, { error: 'already_redeemed' });
@@ -181,15 +187,24 @@ export async function consentStoreConnection(input: {
     ) {
       return { ok: false, reason: 'owner_unavailable', status: 403 };
     }
-    const existingMembership = await authorizeOrganization(input.db, input.merchant.userId, input.organizationId);
+    let existingMembership = await authorizeOrganization(input.db, input.merchant.userId, input.organizationId);
+    if (!existingMembership) {
+      const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+      const orgCount = Number(countRow?.count ?? 0);
+      if (orgCount === 1) {
+        // A concurrent first-owner approval may have just committed this same issuer's sole owner.
+        existingMembership = await authorizeOrganization(input.db, input.merchant.userId, input.organizationId);
+      }
+      if (!existingMembership && orgCount !== 0) {
+        return { ok: false, reason: 'owner_unavailable', status: 403 };
+      }
+    }
     if (existingMembership) {
       if (existingMembership.role !== 'owner' || existingMembership.admissionStatus === 'pending_operator') {
         return { ok: false, reason: 'organization_forbidden', status: 403 };
       }
       authoritySubject = existingMembership.authoritySubject;
     } else {
-      const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
-      if (Number(countRow?.count ?? 0) !== 0) return { ok: false, reason: 'owner_unavailable', status: 403 };
       authoritySubject = input.merchant.subject;
     }
   } else {
@@ -341,6 +356,8 @@ export async function finishStoreSetup(input: {
   pass?: PassServiceConfig; extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[];
   /** When set (e.g. by the self-hosted pass service), Finish setup refuses stores outside this single organization. */
   expectedOrganizationId?: string;
+  /** When set (self-hosted pass service), requires this configured owner user ID to remain the active owner. */
+  expectedOwnerUserId?: string;
 }): Promise<Response> {
   if (!input.proofFetch) return json(503, { error: 'integration_unavailable' });
   if (!input.body || typeof input.body !== 'object' || Array.isArray(input.body)) return json(400, { error: 'invalid_request' });
@@ -364,6 +381,7 @@ export async function finishStoreSetup(input: {
   if (!joinable.ok) return json(409, { error: joinable.reason });
   const store = joinable.store;
   if (input.expectedOrganizationId && store.organizationId !== input.expectedOrganizationId) return json(403, { error: 'owner_unavailable' });
+  if (input.expectedOwnerUserId && store.ownerUserId !== input.expectedOwnerUserId) return json(403, { error: 'owner_unavailable' });
   if (store.siteId !== connection.siteId) return json(409, { error: 'owner_approval_required' });
   const proof = await input.proofFetch({
     siteOrigin: connection.siteOrigin, connectionId: connection.connectionId, clientId: connection.clientId,
@@ -400,6 +418,7 @@ export async function finishStoreSetup(input: {
     db: input.db, body, jwtPrivateJwk: input.jwtPrivateJwk, proofFetch: input.proofFetch, pass: input.pass,
     extraRegistered: input.extraRegistered, disableHostedServices: input.disableHostedServices,
     expectedOrganizationId: input.expectedOrganizationId,
+    expectedOwnerUserId: input.expectedOwnerUserId,
   });
   if (answer.ok && store.ownerEmail && input.noticeEmail) {
     const name = PLUGIN_NAMES[registered.plugin!] ?? registered.plugin!;

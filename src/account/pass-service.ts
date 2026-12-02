@@ -448,12 +448,27 @@ async function postConsent(
       if (orgs !== 0 || await hasForeignPendingConnections(runtime.db, ownerIds.organizationId)) {
         return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
       }
-      if (!await denyOwnedStoreConnection(runtime.db, pending.connectionId, ownerIds.businessSubject, {
+      let denied = await denyOwnedStoreConnection(runtime.db, pending.connectionId, ownerIds.businessSubject, {
         mode: 'self-hosted',
         organizationId: ownerIds.organizationId,
         actorUserId: ownerIds.userId,
         allowOwnerless: true,
-      })) {
+      });
+      if (!denied) {
+        // A concurrent first-owner approval may have bootstrapped our sole owner after organizationCount returned 0.
+        const bootstrapped = await selectOwner(runtime.db, ownerIds);
+        if (bootstrapped) {
+          denied = await denyOwnedStoreConnection(runtime.db, pending.connectionId, bootstrapped.subject, {
+            mode: 'self-hosted',
+            organizationId: bootstrapped.organizationId,
+            actorUserId: bootstrapped.userId,
+          });
+        }
+      }
+      if (!denied) {
+        if (!await matchesPassServiceOwner(runtime.db, ownerIds.organizationId) || await hasForeignPendingConnections(runtime.db, ownerIds.organizationId)) {
+          return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
+        }
         return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: 'not_owner' });
       }
       if (fromForm) {
@@ -577,7 +592,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     return exchangeStoreConnectionToken({
       db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, pass: runtime.config,
       extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
-      expectedOrganizationId: ownerIds.organizationId,
+      expectedOrganizationId: ownerIds.organizationId, expectedOwnerUserId: ownerIds.userId,
     });
   }
   if (url.pathname === '/api/store-connections/finish' && request.method === 'POST') {
@@ -589,7 +604,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     return finishStoreSetup({
       db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, baseUrl: runtime.baseUrl, pass: runtime.config,
       extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
-      expectedOrganizationId: owner.organizationId,
+      expectedOrganizationId: owner.organizationId, expectedOwnerUserId: owner.userId,
     });
   }
   if (url.pathname === '/api/store-connections/consent' && request.method === 'POST') return postConsent(request, runtime, ownerIds, deps, false);

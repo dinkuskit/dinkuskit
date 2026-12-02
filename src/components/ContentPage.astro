@@ -9,8 +9,7 @@ import StartChecklist from './StartChecklist.astro';
 import StartSteps from './StartSteps.astro';
 import SandboxSimulator from './SandboxSimulator.astro';
 import type { AnySimulation, ScenarioId } from '../sandbox/dinkus-run.ts';
-import { CONTENT_UNAVAILABLE_DESCRIPTION, CONTENT_UNAVAILABLE_HEADING, CONTENT_UNAVAILABLE_MESSAGE, CONTENT_UNAVAILABLE_TITLE, readStoredPage } from '../sandbox/stored-content.ts';
-import { safeHttpUrl } from '../../scripts/lib/safe-http-url.mjs';
+import { CONTENT_UNAVAILABLE_DESCRIPTION, CONTENT_UNAVAILABLE_HEADING, CONTENT_UNAVAILABLE_MESSAGE, CONTENT_UNAVAILABLE_TITLE, readStoredPage, safeSiteOrHttpUrl } from '../sandbox/stored-content.ts';
 
 interface Props { slug: string; signedInAs?: string | null; sandbox?: { scenario: ScenarioId; simulation: AnySimulation } }
 const { entry } = await getEmDashEntry('pages', Astro.props.slug);
@@ -24,10 +23,9 @@ const segments = loaded.segments;
 // the sections as cards on the right. Pages with other blocks stay stacked.
 const split = (page?.layout?.length ?? 0) > 0 && page!.layout!.every(block => block._type === 'text_section');
 // The button may point at a page on this site ("/start") or an http(s) address.
-const actionHref = page?.action_href?.trim();
 const action = {
   label: page?.action_label?.trim(),
-  href: actionHref && /^\/(?!\/)/.test(actionHref) && !actionHref.includes('\\') ? actionHref : safeHttpUrl(actionHref),
+  href: safeSiteOrHttpUrl(page?.action_href),
 };
 ---
 <Site title={page?.title ?? CONTENT_UNAVAILABLE_TITLE} description={page?.description ?? CONTENT_UNAVAILABLE_DESCRIPTION}>

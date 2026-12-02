@@ -249,7 +249,7 @@
       "slug": "sandbox_simulator",
       "label": "Sandbox simulator",
       "category": "Sandbox page",
-      "description": "The scenario picker and disposable simulator. Code draws the simulation; editors own these labels.",
+      "description": "The Storefront order workflow copy and disposable simulator. Code draws the simulation; editors own these labels.",
       "currentVersion": 1,
       "versions": [
         {
@@ -261,44 +261,14 @@
               "type": "string"
             },
             {
-              "slug": "nav_label",
-              "label": "Scenario navigation label",
-              "type": "string",
-              "required": true
-            },
-            {
               "slug": "storefront_label",
-              "label": "Storefront scenario link",
+              "label": "Storefront workflow label",
               "type": "string",
               "required": true
             },
             {
               "slug": "storefront_blurb",
-              "label": "Storefront scenario description",
-              "type": "text",
-              "required": true
-            },
-            {
-              "slug": "books_label",
-              "label": "Books scenario link",
-              "type": "string",
-              "required": true
-            },
-            {
-              "slug": "books_blurb",
-              "label": "Books scenario description",
-              "type": "text",
-              "required": true
-            },
-            {
-              "slug": "inventory_label",
-              "label": "Inventory scenario link",
-              "type": "string",
-              "required": true
-            },
-            {
-              "slug": "inventory_blurb",
-              "label": "Inventory scenario description",
+              "label": "Storefront workflow description",
               "type": "text",
               "required": true
             },
@@ -721,20 +691,15 @@
         "status": "published",
         "data": {
           "title": "Simulate a Dinkus Run",
-          "description": "One click plays a full Dinkus run with disposable test data. Nothing touches your live stores, your processor, or your carrier accounts.",
+          "description": "One click plays a full storefront order workflow with disposable test data. Nothing touches your live stores, your processor, or your carrier accounts.",
           "layout": [
             {
               "_type": "sandbox_simulator",
               "_version": 1,
               "_key": "sandbox-0",
               "eyebrow": "First use = first win",
-              "nav_label": "Simulation scenarios",
-              "storefront_label": "Storefront triad",
-              "storefront_blurb": "Customer order, test payment capture, and a voided test shipping label across Commerce, Payments, and Ship.",
-              "books_label": "Books reconciliation",
-              "books_blurb": "Settlement window, supervised draft categorization, and a deterministic pass/fail balance check at the human gate.",
-              "inventory_label": "Inventory and payables",
-              "inventory_blurb": "Stock reservation and a sandboxed payable intent with explicit conservation invariants.",
+              "storefront_label": "Storefront order workflow",
+              "storefront_blurb": "Customer order, test payment capture, and a voided test USPS shipping label across Commerce, Payments, and Ship.",
               "back_label": "Back to getting started",
               "back_href": "/start"
             }

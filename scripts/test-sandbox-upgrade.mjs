@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { SCENARIOS, simulateScenario } from '../src/sandbox/dinkus-run.ts';
+import { SCENARIOS, approveSimulation, rejectSimulation, simulateScenario } from '../src/sandbox/dinkus-run.ts';
 import { WORK, resetDatabase, start, unusedPort } from './lib/docs-preview.mjs';
 
 // Real pre-upgrade -> post-upgrade CMS proof for /sandbox, on the docs
@@ -100,16 +100,19 @@ async function assertSandboxRendered(server, label) {
   assert.equal(response.status, 200, `${label}: /sandbox status`);
   const html = await response.text();
   const simulation = simulateScenario('storefront-triad');
+  const approvedStep = approveSimulation(simulation).trace.at(-1);
+  const rejectedStep = rejectSimulation(simulation).trace.at(-1);
+  assert.equal(SCENARIOS.length, 1, `${label}: single storefront scenario only`);
   assert.match(html, new RegExp(`<h1>${sandboxSeedPage.data.title}</h1>`), `${label}: CMS page title renders`);
   assert.ok(html.includes(sandboxSeedPage.data.description), `${label}: CMS page introduction renders`);
   assert.match(html, /data-native-blocks/, `${label}: CMS native blocks render`);
-  assert.match(html, new RegExp(`aria-label="${sandboxSeedBlock.nav_label}"`), `${label}: CMS scenario picker renders`);
-  for (const scenario of SCENARIOS) {
-    assert.match(html, new RegExp(`href="/sandbox\\?scenario=${scenario.id}"[^>]*>${scenario.title}</a>`), `${label}: picker links to ${scenario.id}`);
-  }
+  assert.ok(html.includes(sandboxSeedBlock.storefront_label), `${label}: scenario label comes from the CMS block`);
   assert.ok(html.includes(sandboxSeedBlock.storefront_blurb), `${label}: active scenario blurb comes from the CMS block`);
+  assert.doesNotMatch(html, /books-reconciliation|inventory-payables|Books reconciliation|Inventory and payables/, `${label}: deferred books and inventory scenarios stay absent`);
   assert.match(html, new RegExp(`Plan Surface: ${simulation.title}`), `${label}: plan surface renders the engine run`);
   assert.match(html, /Trace Panel: plugin calls in order/, `${label}: trace panel renders`);
+  assert.ok(html.includes(`data-approved-action="${approvedStep.action}"`), `${label}: trace panel embeds approved trace step`);
+  assert.ok(html.includes(`data-rejected-action="${rejectedStep.action}"`), `${label}: trace panel embeds rejected trace step`);
   for (const invariant of simulation.invariants) assert.ok(html.includes(invariant), `${label}: invariant renders: ${invariant}`);
   assert.match(html, /<strong data-sandbox-status-text[^>]*>WAITING_FOR_HUMAN<\/strong><span data-sandbox-status-suffix[^>]*>\. Nothing has committed yet\.<\/span>/, `${label}: full waiting status message renders`);
   assert.match(html, /<button type="button" data-sandbox-approve[^>]*>Approve simulation<\/button>/, `${label}: approve control renders`);
@@ -120,10 +123,14 @@ async function assertSandboxRendered(server, label) {
   assert.match(html, new RegExp(`<a href="${sandboxSeedBlock.back_href}"[^>]*>${sandboxSeedBlock.back_label}</a>`), `${label}: CMS back link renders`);
   assert.doesNotMatch(html, /Content is not available yet/, `${label}: no unavailable placeholder`);
 
-  const books = await (await server.request('/sandbox?scenario=books-reconciliation')).text();
-  assert.match(books, new RegExp(`Plan Surface: ${simulateScenario('books-reconciliation').title}`), `${label}: scenario switch re-renders through the route`);
-  assert.ok(books.includes(sandboxSeedBlock.books_blurb), `${label}: scenario switch shows the CMS books blurb`);
-  console.log(`PASS ${label}: shipped /sandbox route renders the CMS native block, engine plan/trace/invariants, full WAITING_FOR_HUMAN status and approve/reject/reset/restart controls`);
+  // Deferred scenario query params safely fall back to the Storefront order workflow.
+  for (const deferred of ['books-reconciliation', 'inventory-payables']) {
+    const fallbackResponse = await server.request(`/sandbox?scenario=${deferred}`);
+    assert.equal(fallbackResponse.status, 200, `${label}: deferred query ${deferred} stays HTTP 200`);
+    const fallbackHtml = await fallbackResponse.text();
+    assert.match(fallbackHtml, new RegExp(`Plan Surface: ${simulation.title}`), `${label}: deferred query ${deferred} renders storefront order workflow`);
+  }
+  console.log(`PASS ${label}: shipped /sandbox route renders the single Storefront order workflow CMS block, engine plan/trace/invariants, full WAITING_FOR_HUMAN status and approve/reject/reset/restart controls`);
 }
 
 // EmDash reads .emdash/seed.json before seed/seed.json; the copy is the

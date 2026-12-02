@@ -23,6 +23,7 @@ import {
   CONTENT_UNAVAILABLE_MESSAGE,
   CONTENT_UNAVAILABLE_TITLE,
   readStoredPage,
+  safeSiteOrHttpUrl,
   simulatorIntro,
   startAccountView,
 } from '../src/sandbox/stored-content.ts';
@@ -70,15 +71,26 @@ class FakeElement {
     this.dataset = {};
     this.attributes = new Map(Object.entries(attrs));
     this.className = className;
-    this.textContent = text;
+    this._textContent = text;
     this.children = [];
     this.listeners = new Map();
     this.removed = false;
+    this.disabled = false;
     this.parentNode = null;
   }
 
   get id() {
     return this.attributes.get('id') ?? '';
+  }
+
+  get textContent() {
+    if (this.children.length === 0) return this._textContent;
+    return this.children.map((child) => (typeof child === 'string' ? child : child.textContent)).join('');
+  }
+
+  set textContent(value) {
+    this.children = [];
+    this._textContent = String(value);
   }
 
   getAttribute(name) {
@@ -104,6 +116,7 @@ class FakeElement {
   }
 
   click() {
+    if (this.disabled) return;
     for (const listener of this.listeners.get('click') ?? []) {
       listener({ type: 'click' });
     }
@@ -111,6 +124,10 @@ class FakeElement {
 
   append(...nodes) {
     for (const node of nodes) {
+      if (typeof node === 'string') {
+        this.children.push(node);
+        continue;
+      }
       node.parentNode = this;
       this.children.push(node);
     }
@@ -158,6 +175,7 @@ function queryFakeElementAll(rootElement, selector) {
   const found = [];
   const walk = (node) => {
     for (const child of node.children) {
+      if (typeof child === 'string') continue;
       if (matchesFakeSelector(child, selector)) {
         found.push(child);
       }
@@ -169,21 +187,41 @@ function queryFakeElementAll(rootElement, selector) {
 }
 
 function bootSandboxDom() {
+  const simulation = simulateScenario('storefront-triad');
+  const approvedStep = approveSimulation(simulation).trace.at(-1);
+  const rejectedStep = rejectSimulation(simulation).trace.at(-1);
+
   const root = new FakeElement('body');
   const surface = new FakeElement('section', {
     attrs: { 'data-sandbox-surface': '', 'aria-labelledby': 'sandbox-plan-heading' },
     className: 'sandbox-surface',
   });
   surface.dataset.sandboxStatus = 'WAITING_FOR_HUMAN';
-  const heading = new FakeElement('h2', { attrs: { id: 'sandbox-plan-heading' }, text: 'Plan Surface: Sandbox twin' });
+  const heading = new FakeElement('h2', { attrs: { id: 'sandbox-plan-heading' }, text: `Plan Surface: ${simulation.title}` });
   const content = new FakeElement('div', { attrs: { 'data-sandbox-content': '' } });
-  content.append(new FakeElement('ol'), new FakeElement('h3'), new FakeElement('ol'), new FakeElement('h3'), new FakeElement('ul'));
+  const traceList = new FakeElement('ol', {
+    attrs: { 'data-sandbox-trace': '' },
+    className: 'sandbox-trace',
+  });
+  traceList.dataset.approvedPlugin = approvedStep.plugin;
+  traceList.dataset.approvedAction = approvedStep.action;
+  traceList.dataset.approvedDetail = approvedStep.detail;
+  traceList.dataset.rejectedPlugin = rejectedStep.plugin;
+  traceList.dataset.rejectedAction = rejectedStep.action;
+  traceList.dataset.rejectedDetail = rejectedStep.detail;
+  for (const entry of simulation.trace) {
+    const li = new FakeElement('li');
+    const strong = new FakeElement('strong', { text: `${entry.plugin}: ${entry.action}` });
+    li.append(strong, ` - ${entry.detail}`);
+    traceList.append(li);
+  }
+  content.append(new FakeElement('ol'), new FakeElement('h3'), traceList, new FakeElement('h3'), new FakeElement('ul'));
   const gate = new FakeElement('div', { attrs: { 'data-sandbox-gate': '' }, className: 'sandbox-gate' });
   const statusParagraph = new FakeElement('p');
   const statusText = new FakeElement('strong', { attrs: { 'data-sandbox-status-text': '' }, text: 'WAITING_FOR_HUMAN' });
   const statusSuffix = new FakeElement('span', { attrs: { 'data-sandbox-status-suffix': '' }, text: '. Nothing has committed yet.' });
   statusParagraph.append(statusText, statusSuffix);
-  const actions = new FakeElement('p', { className: 'sandbox-gate-actions' });
+  const actions = new FakeElement('p', { attrs: { 'data-sandbox-gate-actions': '' }, className: 'sandbox-gate-actions' });
   const approve = new FakeElement('button', { attrs: { 'data-sandbox-approve': '' }, text: 'Approve simulation' });
   const reject = new FakeElement('button', { attrs: { 'data-sandbox-reject': '' }, text: 'Reject simulation' });
   actions.append(approve, reject);
@@ -199,36 +237,37 @@ function bootSandboxDom() {
   surface.append(heading, content, gate, emptyNote);
   root.append(surface);
 
-  const locationState = { reloads: 0 };
   const document = {
+    createElement: (tagName) => new FakeElement(tagName),
     querySelector: (selector) => root.querySelector(selector),
     querySelectorAll: (selector) => root.querySelectorAll(selector),
-  };
-  const location = {
-    reload: () => {
-      locationState.reloads += 1;
-    },
   };
 
   const scriptMatch = simulatorSource.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, 'simulator inline script block exists');
   const scriptBody = scriptMatch[1]
-    .replace(/document\.querySelector<\w+>/g, 'document.querySelector')
-    .replace(/\(status: [^)]+\)/, '(status)')
+    .replace(/\.querySelector(All)?<[^>]+>/g, '.querySelector$1')
+    .replace(/\(status: [^)]+\)/g, '(status)')
+    .replace(/\(visible: boolean\)/g, '(visible)')
+    .replace(/\(decision: 'approved' \| 'rejected'\)/g, '(decision)')
     .replace(/\s+as const;/g, ';');
-  assert.doesNotMatch(scriptBody, /<HTMLElement>|keyof|as const/, 'script type annotations stripped for the vm run');
-  runInNewContext(scriptBody, { document, location }, { filename: 'SandboxSimulator.script.js' });
+  assert.doesNotMatch(scriptBody, /<HTMLElement>|<HTMLButtonElement>|keyof|as const/, 'script type annotations stripped for the vm run');
+  runInNewContext(scriptBody, { document }, { filename: 'SandboxSimulator.script.js' });
 
-  return { root, surface, heading, content, gate, statusText, statusSuffix, actions, approve, reject, reset, restart, restartWrap, emptyNote, locationState };
+  return { root, surface, heading, content, traceList, gate, statusText, statusSuffix, actions, approve, reject, reset, restart, restartWrap, emptyNote, simulation, approvedStep, rejectedStep };
 }
 
-test('storefront triad: order total equals test capture and the test label voids to zero', () => {
+test('storefront order workflow: single scenario with order total == test capture and voided test USPS label', () => {
+  assert.equal(SCENARIOS.length, 1, 'only the Storefront order workflow scenario is offered');
+  assert.equal(SCENARIOS[0].id, 'storefront-triad');
+
   const simulation = simulateScenario('storefront-triad');
   assert.equal(simulation.scenario, 'storefront-triad');
   assert.equal(simulation.gate, 'WAITING_FOR_HUMAN');
   assert.equal(simulation.committed, false);
   assert.ok(simulation.plan.length >= 4, 'plan covers commerce, payments, and ship');
-  assert.ok(simulation.trace.length >= 4, 'trace records each peer plugin call');
+  assert.equal(simulation.trace.length, 5, 'dry-run trace ends at await_confirmation');
+  assert.equal(simulation.trace.at(-1).action, 'await_confirmation');
 
   const { data } = simulation;
   assert.equal(data.subtotalMinor, 2198);
@@ -246,83 +285,94 @@ test('storefront triad: order total equals test capture and the test label voids
   assert.ok(verifySimulation(simulation));
 });
 
-test('books reconciliation: double-entry balances and the payout reconciles', () => {
-  const simulation = simulateScenario('books-reconciliation');
-  assert.equal(simulation.gate, 'WAITING_FOR_HUMAN');
-  assert.equal(simulation.committed, false);
+test('WAITING_FOR_HUMAN gate holds before commit and advances trace on approve or reject', () => {
+  const dryRun = simulateScenario('storefront-triad');
+  assert.equal(dryRun.gate, WAITING_FOR_HUMAN);
+  assert.equal(dryRun.committed, false, 'must not commit before approval');
+  assert.equal(dryRun.trace.length, 5);
+  assert.ok(verifySimulation(dryRun));
 
-  const { data } = simulation;
-  assert.equal(data.grossMinor, 100000);
-  assert.equal(data.feesMinor, 2900);
-  assert.equal(data.refundsMinor, 1500);
-  assert.equal(data.netHoldMovementMinor, 4700);
-  assert.equal(data.payoutMinor, 90900);
-  assert.equal(data.payoutCheckMinor, 90900);
-  assert.equal(data.grossMinor - data.feesMinor - data.refundsMinor - data.netHoldMovementMinor, data.payoutMinor);
-  assert.equal(data.payoutReconciles, true);
-  assert.equal(data.sumDebitsMinor, 104400);
-  assert.equal(data.sumCreditsMinor, 104400);
-  assert.equal(data.sumDebitsMinor, data.sumCreditsMinor);
-  assert.equal(data.balanced, true);
-  assert.equal(data.categorized, true);
-  assert.ok(verifySimulation(simulation));
+  const approved = approveSimulation(dryRun);
+  assert.equal(approved.gate, 'approved');
+  assert.equal(approved.committed, true, 'commits on explicit approval');
+  assert.equal(approved.trace.length, 6, 'approval appends the commit trace entry');
+  assert.equal(approved.trace.at(-1).step, 6);
+  assert.equal(approved.trace.at(-1).action, 'commit_simulation');
+  assert.ok(verifySimulation(approved), 'approved simulation passes invariant verifier');
+  assert.equal(dryRun.committed, false, 'approval does not mutate the dry-run preview');
+  assert.equal(dryRun.trace.length, 5, 'approval does not mutate the dry-run trace');
+
+  const rejected = rejectSimulation(dryRun);
+  assert.equal(rejected.gate, 'rejected');
+  assert.equal(rejected.committed, false, 'never commits on rejection');
+  assert.equal(rejected.trace.length, 6, 'rejection appends the rejection trace entry');
+  assert.equal(rejected.trace.at(-1).step, 6);
+  assert.equal(rejected.trace.at(-1).action, 'reject_simulation');
+  assert.ok(verifySimulation(rejected), 'rejected simulation passes invariant verifier');
+
+  // Gate is one-shot: a settled simulation ignores further flips.
+  const settledAfterReject = approveSimulation(rejected);
+  assert.equal(settledAfterReject.gate, 'rejected');
+  assert.equal(settledAfterReject.trace.length, 6);
+  const settledAfterApprove = rejectSimulation(approved);
+  assert.equal(settledAfterApprove.gate, 'approved');
+  assert.equal(settledAfterApprove.trace.length, 6);
 });
 
-test('inventory and payables: stock conservation holds and the payable stays in envelope', () => {
-  const simulation = simulateScenario('inventory-payables');
-  assert.equal(simulation.gate, 'WAITING_FOR_HUMAN');
-  assert.equal(simulation.committed, false);
+test('verifySimulation catches broken accounting or trace invariants', () => {
+  const baseline = simulateScenario('storefront-triad');
+  assert.equal(verifySimulation(baseline), true);
 
-  const { data } = simulation;
-  assert.equal(data.reserved, 12);
-  assert.equal(data.onHand, 70);
-  assert.equal(data.available, 58);
-  assert.equal(data.available + data.reserved, data.onHand);
-  assert.equal(data.conserved, true);
-  assert.equal(data.payableId, 'sandbox-payable-1');
-  assert.equal(data.payableAmountMinor, 4500);
-  assert.equal(data.payableEnvelopeMinor, 20000);
-  assert.equal(data.payableWithinEnvelope, true);
-  assert.ok(verifySimulation(simulation));
-});
+  // Tampered subtotal or payment capture fails closed even if boolean flags claim true.
+  const badSubtotal = structuredClone(baseline);
+  badSubtotal.data.subtotalMinor += 1;
+  assert.equal(verifySimulation(badSubtotal), false);
 
-test('WAITING_FOR_HUMAN gate holds before commit until explicitly approved', () => {
-  for (const { id } of SCENARIOS) {
-    const dryRun = simulateScenario(id);
-    assert.equal(dryRun.gate, WAITING_FOR_HUMAN);
-    assert.equal(dryRun.committed, false, `${id} must not commit before approval`);
+  const badCapture = structuredClone(baseline);
+  badCapture.data.paymentCaptureMinor -= 1;
+  assert.equal(verifySimulation(badCapture), false);
 
-    const approved = approveSimulation(dryRun);
-    assert.equal(approved.gate, 'approved');
-    assert.equal(approved.committed, true, `${id} commits on explicit approval`);
-    assert.equal(dryRun.committed, false, 'approval does not mutate the dry-run preview');
+  const unvoidedLabel = structuredClone(baseline);
+  unvoidedLabel.data.labelVoidRefundMinor = 0;
+  unvoidedLabel.data.labelNetMinor = unvoidedLabel.data.labelCostMinor;
+  assert.equal(verifySimulation(unvoidedLabel), false);
 
-    const rejected = rejectSimulation(dryRun);
-    assert.equal(rejected.gate, 'rejected');
-    assert.equal(rejected.committed, false, `${id} never commits on rejection`);
+  // Non-sandbox IDs fail closed.
+  const liveOrder = structuredClone(baseline);
+  liveOrder.data.orderId = 'live-order-1';
+  assert.equal(verifySimulation(liveOrder), false);
 
-    // Gate is one-shot: a settled simulation ignores further flips.
-    const settled = approveSimulation(rejected);
-    assert.equal(settled.gate, 'rejected');
-  }
+  // Approved state without advancing the trace fails closed.
+  const staleTrace = { ...structuredClone(baseline), gate: 'approved', committed: true };
+  assert.equal(verifySimulation(staleTrace), false);
+
+  // Non-contiguous trace steps fail closed.
+  const gappedTrace = structuredClone(baseline);
+  gappedTrace.trace[2].step = 99;
+  assert.equal(verifySimulation(gappedTrace), false);
 });
 
 test('session lifecycle: start, approve or reject, then reset restores empty', () => {
   const empty = createSandboxSession();
   assert.deepEqual(empty, { status: 'empty', scenario: null, simulation: null });
 
-  const started = startSandboxScenario(empty, 'books-reconciliation');
+  const started = startSandboxScenario(empty, 'storefront-triad');
   assert.equal(started.status, 'WAITING_FOR_HUMAN');
-  assert.equal(started.scenario, 'books-reconciliation');
+  assert.equal(started.scenario, 'storefront-triad');
   assert.equal(started.simulation.committed, false);
+  assert.equal(started.simulation.trace.length, 5);
 
   const approved = approveSandboxSession(started);
   assert.equal(approved.status, 'approved');
   assert.equal(approved.simulation.committed, true);
+  assert.equal(approved.simulation.trace.length, 6);
+  assert.equal(approved.simulation.trace.at(-1).action, 'commit_simulation');
 
   const rejected = rejectSandboxSession(started);
   assert.equal(rejected.status, 'rejected');
   assert.equal(rejected.simulation.committed, false);
+  assert.equal(rejected.simulation.trace.length, 6);
+  assert.equal(rejected.simulation.trace.at(-1).action, 'reject_simulation');
 
   assert.deepEqual(resetSandboxSession(), empty);
 
@@ -331,12 +381,11 @@ test('session lifecycle: start, approve or reject, then reset restores empty', (
   assert.deepEqual(rejectSandboxSession(empty), empty);
 });
 
-test('simulation is deterministic: every scenario re-runs to the same twin', () => {
-  for (const { id } of SCENARIOS) {
-    assert.deepEqual(simulateScenario(id), simulateScenario(id));
-  }
-  assert.equal(parseScenario('books-reconciliation'), 'books-reconciliation');
-  assert.equal(parseScenario('inventory-payables'), 'inventory-payables');
+test('simulation is deterministic and deferred scenarios fall back to storefront-triad', () => {
+  assert.deepEqual(simulateScenario('storefront-triad'), simulateScenario('storefront-triad'));
+  assert.equal(parseScenario('storefront-triad'), 'storefront-triad');
+  assert.equal(parseScenario('books-reconciliation'), 'storefront-triad');
+  assert.equal(parseScenario('inventory-payables'), 'storefront-triad');
   assert.equal(parseScenario(null), 'storefront-triad');
   assert.equal(parseScenario('unknown'), 'storefront-triad');
 });
@@ -352,19 +401,18 @@ test('engine performs zero network calls and never mutates a live store', () => 
   globalThis.fetch = sabotage;
   if (originalWebSocket) globalThis.WebSocket = sabotage;
   try {
-    for (const { id } of SCENARIOS) {
-      const simulation = simulateScenario(id);
-      assert.equal(simulation.gate, 'WAITING_FOR_HUMAN');
-      assert.equal(simulation.committed, false);
-      assert.ok(verifySimulation(simulation));
-      assert.ok(JSON.stringify(simulation).includes('sandbox-'), 'engine only uses sandbox fixture ids');
-      const approved = approveSimulation(simulation);
-      assert.equal(approved.committed, true);
-      assert.equal(simulation.committed, false, 'approval does not mutate the dry-run preview');
-      const session = startSandboxScenario(createSandboxSession(), id);
-      assert.equal(session.simulation.committed, false);
-      assert.deepEqual(resetSandboxSession(), createSandboxSession());
-    }
+    const simulation = simulateScenario('storefront-triad');
+    assert.equal(simulation.gate, 'WAITING_FOR_HUMAN');
+    assert.equal(simulation.committed, false);
+    assert.ok(verifySimulation(simulation));
+    assert.ok(JSON.stringify(simulation).includes('sandbox-'), 'engine only uses sandbox fixture ids');
+    const approved = approveSimulation(simulation);
+    assert.equal(approved.committed, true);
+    assert.ok(verifySimulation(approved));
+    assert.equal(simulation.committed, false, 'approval does not mutate the dry-run preview');
+    const session = startSandboxScenario(createSandboxSession(), 'storefront-triad');
+    assert.equal(session.simulation.committed, false);
+    assert.deepEqual(resetSandboxSession(), createSandboxSession());
     assert.deepEqual(simulateScenario('storefront-triad'), simulateScenario('storefront-triad'), 'engine is deterministic with no live state');
   } finally {
     globalThis.fetch = originalFetch;
@@ -373,10 +421,11 @@ test('engine performs zero network calls and never mutates a live store', () => 
   assert.equal(networkCalls, 0, 'engine made no network calls during execution');
 });
 
-test('approve updates the full status message with no stale suffix', () => {
+test('approve advances UI status and trace past WAITING_FOR_HUMAN with no stale suffix', () => {
   const dom = bootSandboxDom();
   assert.equal(dom.statusText.textContent, 'WAITING_FOR_HUMAN');
   assert.equal(dom.statusSuffix.textContent, '. Nothing has committed yet.');
+  assert.equal(dom.traceList.children.length, 5);
 
   dom.approve.click();
 
@@ -386,11 +435,24 @@ test('approve updates the full status message with no stale suffix', () => {
   const statusMessage = `${dom.statusText.textContent}${dom.statusSuffix.textContent}`;
   assert.equal(statusMessage, 'approved. The sandboxed twin committed.');
   assert.doesNotMatch(statusMessage, /Nothing has committed yet/);
-  assert.equal(dom.actions.removed, true, 'approval removes the gate actions');
+  assert.equal(dom.actions.hasAttribute('hidden'), true, 'approval hides the gate actions');
+  assert.equal(dom.approve.disabled, true, 'approve button is disabled after approval');
+  assert.equal(dom.reject.disabled, true, 'reject button is disabled after approval');
+  assert.equal(dom.traceList.children.length, 6, 'approval appends the committed trace step');
+  assert.equal(dom.traceList.children.at(-1).getAttribute('data-sandbox-trace-decision'), 'approved');
+  assert.equal(
+    dom.traceList.children.at(-1).textContent,
+    `${dom.approvedStep.plugin}: ${dom.approvedStep.action} - ${dom.approvedStep.detail}`,
+  );
+
+  // Clicking approve again is a no-op and never duplicates trace entries.
+  dom.approve.click();
+  assert.equal(dom.traceList.children.length, 6);
 });
 
-test('reject updates the full status message cleanly', () => {
+test('reject updates status and advances trace with rejection entry', () => {
   const dom = bootSandboxDom();
+  assert.equal(dom.traceList.children.length, 5);
 
   dom.reject.click();
 
@@ -400,16 +462,26 @@ test('reject updates the full status message cleanly', () => {
   const statusMessage = `${dom.statusText.textContent}${dom.statusSuffix.textContent}`;
   assert.equal(statusMessage, 'rejected. The sandboxed twin was not committed.');
   assert.doesNotMatch(statusMessage, /Nothing has committed yet/);
-  assert.equal(dom.actions.removed, true, 'rejection removes the gate actions');
+  assert.equal(dom.actions.hasAttribute('hidden'), true, 'rejection hides the gate actions');
+  assert.equal(dom.traceList.children.length, 6, 'rejection appends the rejection trace step');
+  assert.equal(dom.traceList.children.at(-1).getAttribute('data-sandbox-trace-decision'), 'rejected');
+  assert.equal(
+    dom.traceList.children.at(-1).textContent,
+    `${dom.rejectedStep.plugin}: ${dom.rejectedStep.action} - ${dom.rejectedStep.detail}`,
+  );
 });
 
-test('reset preserves the accessible label and exposes a working restart control', () => {
+test('reset clears post-gate trace, preserves accessible label, and restart restores cleanly in memory', () => {
   const dom = bootSandboxDom();
   dom.approve.click();
+  assert.equal(dom.traceList.children.length, 6);
+
   dom.reset.click();
 
   assert.equal(dom.surface.dataset.sandboxStatus, 'empty');
   assert.equal(dom.statusText.textContent, 'empty');
+  assert.equal(dom.statusSuffix.textContent, '. Nothing has committed yet.');
+  assert.equal(dom.traceList.children.length, 5, 'reset removes the post-gate decision trace entry');
   assert.equal(dom.surface.getAttribute('aria-labelledby'), 'sandbox-plan-heading');
   assert.equal(dom.heading.id, 'sandbox-plan-heading');
   assert.equal(dom.heading.removed, false, 'reset keeps the labelled heading in the document');
@@ -419,8 +491,22 @@ test('reset preserves the accessible label and exposes a working restart control
   assert.equal(dom.restartWrap.hasAttribute('hidden'), false, 'reset reveals the restart control');
   assert.equal(dom.restart.textContent, 'Simulate a Dinkus Run');
 
+  // Restart restores WAITING_FOR_HUMAN in memory so another full approve cycle works.
   dom.restart.click();
-  assert.equal(dom.locationState.reloads, 1, 'restart reloads the active scenario with fresh controls');
+  assert.equal(dom.surface.dataset.sandboxStatus, 'WAITING_FOR_HUMAN');
+  assert.equal(dom.statusText.textContent, 'WAITING_FOR_HUMAN');
+  assert.equal(dom.statusSuffix.textContent, '. Nothing has committed yet.');
+  assert.equal(dom.content.hasAttribute('hidden'), false, 'restart restores simulation contents');
+  assert.equal(dom.emptyNote.hasAttribute('hidden'), true, 'restart hides empty note');
+  assert.equal(dom.restartWrap.hasAttribute('hidden'), true, 'restart hides restart control');
+  assert.equal(dom.actions.hasAttribute('hidden'), false, 'restart restores gate actions');
+  assert.equal(dom.approve.disabled, false);
+  assert.equal(dom.reject.disabled, false);
+  assert.equal(dom.traceList.children.length, 5);
+
+  dom.approve.click();
+  assert.equal(dom.surface.dataset.sandboxStatus, 'approved');
+  assert.equal(dom.traceList.children.length, 6);
 });
 
 test('Start page account actions keep their original CMS-managed intent, sandbox link included', () => {
@@ -438,6 +524,39 @@ test('Start page account actions keep their original CMS-managed intent, sandbox
   assert.equal(accountBlock.stores_label, 'Your stores');
   assert.equal(accountBlock.account_label, 'Your account');
   assert.equal(accountBlock.sandbox_label, 'Simulate a Dinkus Run', 'the seeded Start page supplies the sandbox link through its CMS block');
+});
+
+test('safeSiteOrHttpUrl blocks ASCII control-character and off-site redirect bypasses', () => {
+  const rejected = [
+    '',
+    '   ',
+    null,
+    undefined,
+    42,
+    '//evil.example/phish',
+    '/\\evil.example',
+    '/\t/evil.example',
+    '/\n/evil.example',
+    '/\r/evil.example',
+    '/\u0000/evil.example',
+    '/\u001f/evil.example',
+    '/\u007f/evil.example',
+    '\t/start',
+    '/start\n',
+    '/start\r\n',
+    'javascript:alert(1)',
+    'java\tscript:alert(1)',
+    'https://dinkuskit.com/\tstart',
+    'https://dinkuskit.com/start\n',
+    'data:text/html,<h1>hi</h1>',
+  ];
+  for (const candidate of rejected) {
+    assert.equal(safeSiteOrHttpUrl(candidate), '', `must reject ${JSON.stringify(candidate)}`);
+  }
+
+  assert.equal(safeSiteOrHttpUrl('/start'), '/start');
+  assert.equal(safeSiteOrHttpUrl('  /start?from=sandbox#top  '), '/start?from=sandbox#top');
+  assert.equal(safeSiteOrHttpUrl('https://dinkuskit.com/start'), 'https://dinkuskit.com/start');
 });
 
 test('pre-change CMS data still loads: old start_account, missing sandbox page, partial simulator block', () => {
@@ -537,7 +656,7 @@ test('pre-change CMS data still loads: old start_account, missing sandbox page, 
   const minimalIntro = simulatorIntro(minimalPage.segments[0].block, 'storefront-triad');
   assert.equal(minimalIntro.show, true);
   assert.equal(minimalIntro.eyebrow, '');
-  assert.equal(minimalIntro.navLabel, 'Simulation scenarios');
+  assert.equal(minimalIntro.scenarioLabel, SCENARIOS[0].title);
   assert.equal(minimalIntro.backLabel, '');
   assert.equal(minimalIntro.backHref, '');
   assert.deepEqual(minimalIntro.items.map((item) => item.label), SCENARIOS.map((item) => item.title));
@@ -549,23 +668,16 @@ test('pre-change CMS data still loads: old start_account, missing sandbox page, 
     _type: 'sandbox_simulator',
     _version: 1,
     _key: 'partial',
-    nav_label: 'Pick one',
-    storefront_label: 'Shop',
-    books_label: '',
-    books_blurb: '   ',
-    inventory_label: null,
+    storefront_label: 'Shop order run',
+    storefront_blurb: '   ',
     back_label: 'Back',
     back_href: '/start',
-  }, 'books-reconciliation');
+  }, 'storefront-triad');
   assert.equal(partial.eyebrow, '');
-  assert.equal(partial.navLabel, 'Pick one');
-  assert.equal(partial.items[0].label, 'Shop');
+  assert.equal(partial.scenarioLabel, 'Shop order run');
+  assert.equal(partial.items[0].label, 'Shop order run');
   assert.equal(partial.items[0].blurb, SCENARIOS[0].blurb);
-  assert.equal(partial.items[1].label, SCENARIOS[1].title);
-  assert.equal(partial.items[1].blurb, SCENARIOS[1].blurb);
-  assert.equal(partial.items[2].label, SCENARIOS[2].title);
-  assert.equal(partial.items[2].blurb, SCENARIOS[2].blurb);
-  assert.equal(partial.activeBlurb, SCENARIOS[1].blurb);
+  assert.equal(partial.activeBlurb, SCENARIOS[0].blurb);
   assert.equal(partial.backLabel, 'Back');
   assert.equal(partial.backHref, '/start');
 
@@ -574,25 +686,23 @@ test('pre-change CMS data still loads: old start_account, missing sandbox page, 
     _version: 1,
     _key: 'hostile',
     eyebrow: '   ',
-    nav_label: ['Simulation scenarios'],
     storefront_label: { text: 'nope' },
     storefront_blurb: 4,
-    books_label: false,
-    books_blurb: null,
-    inventory_label: undefined,
-    inventory_blurb: ['stock'],
     back_label: 'Back',
     back_href: 'javascript:alert(1)',
-  }, 'inventory-payables');
+  }, 'storefront-triad');
   assert.equal(hostile.show, true);
   assert.equal(hostile.eyebrow, '');
-  assert.equal(hostile.navLabel, 'Simulation scenarios');
+  assert.equal(hostile.scenarioLabel, SCENARIOS[0].title);
   assert.deepEqual(hostile.items.map((item) => [item.label, item.blurb]), SCENARIOS.map((item) => [item.title, item.blurb]));
-  assert.equal(hostile.activeBlurb, SCENARIOS[2].blurb);
+  assert.equal(hostile.activeBlurb, SCENARIOS[0].blurb);
   assert.equal(hostile.backHref, '', 'a non-http back link is dropped');
 
   assert.equal(simulatorIntro({ back_label: 'Docs', back_href: '//evil.example/phish' }, 'storefront-triad').backHref, '');
   assert.equal(simulatorIntro({ back_label: 'Docs', back_href: '/\\evil' }, 'storefront-triad').backHref, '');
+  assert.equal(simulatorIntro({ back_label: 'Docs', back_href: '/\t/evil.example' }, 'storefront-triad').backHref, '');
+  assert.equal(simulatorIntro({ back_label: 'Docs', back_href: '/\n/evil.example' }, 'storefront-triad').backHref, '');
+  assert.equal(simulatorIntro({ back_label: 'Docs', back_href: '/\u0000/evil.example' }, 'storefront-triad').backHref, '');
   assert.equal(simulatorIntro({ back_label: 'Docs', back_href: 'https://dinkuskit.com/start' }, 'storefront-triad').backHref, 'https://dinkuskit.com/start');
   const noBlock = simulatorIntro(undefined, 'storefront-triad');
   assert.equal(noBlock.show, false);

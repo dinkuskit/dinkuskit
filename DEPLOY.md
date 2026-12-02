@@ -397,8 +397,9 @@ that its words, steps and their order are edited in the admin like any page.
 ## Load the Sandbox page (existing website database, once)
 
 `/sandbox` ("Simulate a Dinkus Run") is the `pages` entry `sandbox`: its
-title, introduction and scenario picker are the Sandbox simulator block, and
-code only runs the disposable simulation that block draws around. The Start
+title, introduction and scenario details are the Sandbox simulator block, and
+code only runs the disposable Storefront order workflow simulation that block
+draws around. The Start
 page's optional sandbox link is the `sandbox_label` on its Account buttons
 block. A database that finished setup before the page existed gets both
 once, right after the deploy that carries the `/sandbox` code:

@@ -5,23 +5,18 @@
 // Reset back to the empty state. Purely presentational: the engine lives in
 // src/sandbox/dinkus-run.ts and this component never touches live stores.
 import type { BlockValue } from 'emdash/ui';
-import type { AnySimulation, ScenarioId } from '../sandbox/dinkus-run.ts';
+import { approveSimulation, rejectSimulation, type AnySimulation, type ScenarioId } from '../sandbox/dinkus-run.ts';
 import { simulatorIntro } from '../sandbox/stored-content.ts';
 
-// The surrounding words (eyebrow, scenario picker, back link) belong to the
-// CMS sandbox_simulator block; this component only draws them around the
+// The surrounding words (eyebrow, scenario label/blurb, back link) belong to
+// the CMS sandbox_simulator block; this component only draws them around the
 // simulation the /sandbox page ran. Without a block value, or with fields the
-// block never stored, it still draws the simulator, using the engine's
-// scenario names as the fallback.
+// block never stored, it still draws the simulator, using the engine's copy as
+// the fallback.
 type SandboxSimulatorValue = BlockValue & {
   eyebrow?: string;
-  nav_label?: string;
   storefront_label?: string;
   storefront_blurb?: string;
-  books_label?: string;
-  books_blurb?: string;
-  inventory_label?: string;
-  inventory_blurb?: string;
   back_label?: string;
   back_href?: string;
 };
@@ -32,13 +27,13 @@ const intro = simulatorIntro(value, scenario);
 const isApproved = simulation.gate === 'approved';
 const isRejected = simulation.gate === 'rejected';
 const isWaiting = simulation.gate === 'WAITING_FOR_HUMAN';
+const approvedStep = approveSimulation(simulation).trace.at(-1)!;
+const rejectedStep = rejectSimulation(simulation).trace.at(-1)!;
 ---
 {intro.show && (
   <div class="sandbox-intro">
     {intro.eyebrow && <p class="eyebrow">{intro.eyebrow}</p>}
-    <nav aria-label={intro.navLabel}>
-      {intro.items.map(item => <a href={`/sandbox?scenario=${item.id}`} aria-current={item.id === scenario ? 'page' : undefined}>{item.label}</a>)}
-    </nav>
+    {intro.scenarioLabel && <p class="sandbox-scenario-label"><strong>{intro.scenarioLabel}</strong></p>}
     {intro.activeBlurb && <p>{intro.activeBlurb}</p>}
     {intro.backLabel && intro.backHref && <p><a href={intro.backHref}>{intro.backLabel}</a></p>}
   </div>
@@ -51,7 +46,16 @@ const isWaiting = simulation.gate === 'WAITING_FOR_HUMAN';
       {simulation.plan.map(step => <li><strong>{step.plugin}: {step.action}</strong> - {step.summary}</li>)}
     </ol>
     <h3>Trace Panel: plugin calls in order</h3>
-    <ol class="sandbox-trace">
+    <ol
+      class="sandbox-trace"
+      data-sandbox-trace
+      data-approved-plugin={approvedStep.plugin}
+      data-approved-action={approvedStep.action}
+      data-approved-detail={approvedStep.detail}
+      data-rejected-plugin={rejectedStep.plugin}
+      data-rejected-action={rejectedStep.action}
+      data-rejected-detail={rejectedStep.detail}
+    >
       {simulation.trace.map(entry => <li><strong>{entry.plugin}: {entry.action}</strong> - {entry.detail}</li>)}
     </ol>
     <h3>Invariants verified in this dry run</h3>
@@ -59,10 +63,10 @@ const isWaiting = simulation.gate === 'WAITING_FOR_HUMAN';
       {simulation.invariants.map(invariant => <li>{invariant}</li>)}
     </ul>
   </div>
-  <div class="sandbox-gate" role="status" data-sandbox-gate>
+  <div class="sandbox-gate" role="status" aria-live="polite" data-sandbox-gate>
     <p>Status: <strong data-sandbox-status-text>{isApproved ? 'approved' : isRejected ? 'rejected' : 'WAITING_FOR_HUMAN'}</strong><span data-sandbox-status-suffix>{!isApproved && !isRejected ? '. Nothing has committed yet.' : isApproved ? '. The sandboxed twin committed.' : '. The sandboxed twin was not committed.'}</span></p>
     {isWaiting ? (
-      <p class="sandbox-gate-actions">
+      <p class="sandbox-gate-actions" data-sandbox-gate-actions>
         <button type="button" data-sandbox-approve>Approve simulation</button>
         <button type="button" data-sandbox-reject>Reject simulation</button>
       </p>
@@ -73,55 +77,106 @@ const isWaiting = simulation.gate === 'WAITING_FOR_HUMAN';
   <p data-sandbox-empty-note hidden>The sandbox is empty again. Press Simulate a Dinkus Run to run it once more.</p>
 </section>
 <script>
-  // Gate demo: Approve/Reject flip only the twin's own full status message,
-  // and Reset clears the surface back to the empty state with a restart
-  // control. No fetch, no writes anywhere.
-  const surface = document.querySelector<HTMLElement>('[data-sandbox-surface]');
-  const statusText = document.querySelector<HTMLElement>('[data-sandbox-status-text]');
-  const statusSuffix = document.querySelector<HTMLElement>('[data-sandbox-status-suffix]');
-  const gate = document.querySelector<HTMLElement>('[data-sandbox-gate]');
-  const content = document.querySelector<HTMLElement>('[data-sandbox-content]');
-  const emptyNote = document.querySelector<HTMLElement>('[data-sandbox-empty-note]');
-  const restartWrap = document.querySelector<HTMLElement>('[data-sandbox-restart-wrap]');
-  // One place owns the whole status message so the label and its
-  // explanatory suffix never drift apart; mirrors the SSR branches above.
+  // Gate demo: Approve/Reject advance the status message and append the
+  // corresponding post-gate trace step in memory only. Reset clears the
+  // surface and trace back to the empty state, and Simulate a Dinkus Run
+  // restores the dry-run preview without a network request.
   const STATUS_MESSAGES = {
     WAITING_FOR_HUMAN: { label: 'WAITING_FOR_HUMAN', suffix: '. Nothing has committed yet.' },
     approved: { label: 'approved', suffix: '. The sandboxed twin committed.' },
     rejected: { label: 'rejected', suffix: '. The sandboxed twin was not committed.' },
     empty: { label: 'empty', suffix: '. Nothing has committed yet.' },
   } as const;
-  const setStatus = (status: keyof typeof STATUS_MESSAGES) => {
-    const message = STATUS_MESSAGES[status];
-    if (surface) surface.dataset.sandboxStatus = status;
-    if (statusText) statusText.textContent = message.label;
-    if (statusSuffix) statusSuffix.textContent = message.suffix;
-  };
-  document.querySelector('[data-sandbox-approve]')?.addEventListener('click', () => {
-    setStatus('approved');
-    gate?.querySelector('.sandbox-gate-actions')?.remove();
-  });
-  document.querySelector('[data-sandbox-reject]')?.addEventListener('click', () => {
-    setStatus('rejected');
-    gate?.querySelector('.sandbox-gate-actions')?.remove();
-  });
-  document.querySelector('[data-sandbox-reset]')?.addEventListener('click', () => {
-    setStatus('empty');
-    // Keep #sandbox-plan-heading in place so aria-labelledby stays valid;
-    // only the simulation contents are hidden.
-    content?.setAttribute('hidden', '');
-    emptyNote?.removeAttribute('hidden');
-    restartWrap?.removeAttribute('hidden');
-    gate?.querySelector('.sandbox-gate-actions')?.remove();
-  });
-  // Restart cleanly: a fresh reload re-renders the active scenario with
-  // fresh controls and the waiting state.
-  document.querySelector('[data-sandbox-restart]')?.addEventListener('click', () => {
-    location.reload();
-  });
+
+  for (const surface of document.querySelectorAll<HTMLElement>('[data-sandbox-surface]')) {
+    const statusText = surface.querySelector<HTMLElement>('[data-sandbox-status-text]');
+    const statusSuffix = surface.querySelector<HTMLElement>('[data-sandbox-status-suffix]');
+    const traceList = surface.querySelector<HTMLElement>('[data-sandbox-trace]');
+    const actions = surface.querySelector<HTMLElement>('[data-sandbox-gate-actions]');
+    const approveBtn = surface.querySelector<HTMLButtonElement>('[data-sandbox-approve]');
+    const rejectBtn = surface.querySelector<HTMLButtonElement>('[data-sandbox-reject]');
+    const content = surface.querySelector<HTMLElement>('[data-sandbox-content]');
+    const emptyNote = surface.querySelector<HTMLElement>('[data-sandbox-empty-note]');
+    const restartWrap = surface.querySelector<HTMLElement>('[data-sandbox-restart-wrap]');
+
+    const setStatus = (status: keyof typeof STATUS_MESSAGES) => {
+      const message = STATUS_MESSAGES[status];
+      surface.dataset.sandboxStatus = status;
+      if (statusText) statusText.textContent = message.label;
+      if (statusSuffix) statusSuffix.textContent = message.suffix;
+    };
+
+    const setGateActionsVisible = (visible: boolean) => {
+      if (actions) {
+        if (visible) actions.removeAttribute('hidden');
+        else actions.setAttribute('hidden', '');
+      }
+      if (approveBtn) approveBtn.disabled = !visible;
+      if (rejectBtn) rejectBtn.disabled = !visible;
+    };
+
+    const clearTraceDecision = () => {
+      for (const node of surface.querySelectorAll('[data-sandbox-trace-decision]')) {
+        node.remove();
+      }
+    };
+
+    const appendTraceDecision = (decision: 'approved' | 'rejected') => {
+      if (!traceList) return;
+      clearTraceDecision();
+      const plugin = decision === 'approved' ? traceList.dataset.approvedPlugin : traceList.dataset.rejectedPlugin;
+      const action = decision === 'approved' ? traceList.dataset.approvedAction : traceList.dataset.rejectedAction;
+      const detail = decision === 'approved' ? traceList.dataset.approvedDetail : traceList.dataset.rejectedDetail;
+      if (!plugin || !action || !detail) return;
+      const item = document.createElement('li');
+      item.setAttribute('data-sandbox-trace-decision', decision);
+      const strong = document.createElement('strong');
+      strong.textContent = `${plugin}: ${action}`;
+      item.append(strong, ` - ${detail}`);
+      traceList.append(item);
+    };
+
+    approveBtn?.addEventListener('click', () => {
+      if (surface.dataset.sandboxStatus !== 'WAITING_FOR_HUMAN') return;
+      setStatus('approved');
+      appendTraceDecision('approved');
+      setGateActionsVisible(false);
+    });
+
+    rejectBtn?.addEventListener('click', () => {
+      if (surface.dataset.sandboxStatus !== 'WAITING_FOR_HUMAN') return;
+      setStatus('rejected');
+      appendTraceDecision('rejected');
+      setGateActionsVisible(false);
+    });
+
+    surface.querySelector('[data-sandbox-reset]')?.addEventListener('click', () => {
+      setStatus('empty');
+      clearTraceDecision();
+      // Keep #sandbox-plan-heading in place so aria-labelledby stays valid;
+      // only the simulation contents are hidden.
+      content?.setAttribute('hidden', '');
+      emptyNote?.removeAttribute('hidden');
+      restartWrap?.removeAttribute('hidden');
+      setGateActionsVisible(false);
+    });
+
+    // Restart cleanly in memory with fresh WAITING_FOR_HUMAN controls and
+    // zero network side effects.
+    surface.querySelector('[data-sandbox-restart]')?.addEventListener('click', () => {
+      clearTraceDecision();
+      content?.removeAttribute('hidden');
+      emptyNote?.setAttribute('hidden', '');
+      restartWrap?.setAttribute('hidden', '');
+      setGateActionsVisible(true);
+      setStatus('WAITING_FOR_HUMAN');
+    });
+  }
 </script>
 <style>
   .sandbox-surface { display: grid; gap: 1rem; }
+  .sandbox-surface [hidden] { display: none; }
+  .sandbox-scenario-label { margin: 0; }
   .sandbox-badge { margin: 0; padding: .75rem 1rem; border: 1px dashed var(--accent-line); border-radius: 6px; }
   .sandbox-trace li { margin-block: .25rem; }
   .sandbox-gate { display: grid; gap: .5rem; padding: 1rem; border: 1px solid var(--line); border-radius: 6px; }

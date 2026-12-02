@@ -1,6 +1,6 @@
 // CMS rows saved before the sandbox page existed. A missing field, a blank
 // string, or a value that is not text keeps the original account actions and
-// the engine's scenario names, and a missing page stays the usual 503.
+// the engine's scenario copy, and a missing page stays the usual 503.
 import type { BlockValue } from 'emdash/ui';
 import { safeHttpUrl } from '../../scripts/lib/safe-http-url.mjs';
 import { SCENARIOS, type ScenarioId } from './dinkus-run.ts';
@@ -12,9 +12,13 @@ export const CONTENT_UNAVAILABLE_MESSAGE = 'Please try again later.';
 
 const SCENARIO_FIELDS: Record<ScenarioId, { label: string; blurb: string }> = {
   'storefront-triad': { label: 'storefront_label', blurb: 'storefront_blurb' },
-  'books-reconciliation': { label: 'books_label', blurb: 'books_blurb' },
-  'inventory-payables': { label: 'inventory_label', blurb: 'inventory_blurb' },
 };
+
+// Reject ASCII control characters anywhere in the raw URL (including tabs and
+// newlines that browsers strip before URL parsing, which can turn "/\t/evil"
+// into protocol-relative "//evil"), backslashes, and protocol-relative paths.
+const HAS_ASCII_CONTROL = /[\u0000-\u001f\u007f]/;
+const SITE_ORIGIN = 'https://dinkuskit.invalid';
 
 export type ContentPageData = {
   title?: string;
@@ -41,7 +45,7 @@ export type StartAccountView = {
 export type SimulatorIntro = {
   show: boolean;
   eyebrow: string;
-  navLabel: string;
+  scenarioLabel: string;
   items: Array<{ id: ScenarioId; label: string; blurb: string }>;
   activeBlurb: string;
   backLabel: string;
@@ -54,6 +58,24 @@ function plainText(value: unknown): string {
 
 function cmsText(value: unknown): string {
   return plainText(value).trim();
+}
+
+export function safeSiteOrHttpUrl(value: unknown): string {
+  const raw = plainText(value);
+  if (!raw || HAS_ASCII_CONTROL.test(raw)) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^\/(?!\/)/.test(trimmed) && !trimmed.includes('\\')) {
+    try {
+      const parsed = new URL(trimmed, SITE_ORIGIN);
+      if (parsed.origin === SITE_ORIGIN && parsed.pathname.startsWith('/')) return trimmed;
+    } catch {
+      return '';
+    }
+    return '';
+  }
+  const external = safeHttpUrl(trimmed);
+  return typeof external === 'string' ? external : '';
 }
 
 function asRecord(value: object | null | undefined): Record<string, unknown> {
@@ -117,10 +139,10 @@ export function startAccountView(value: object | null | undefined, signedInAs: s
   };
 }
 
-// Scenario names and blurbs fall back to the engine catalog when the block
-// omits them. The back link follows the same site-path / http(s) rule as the
-// page intro button. A missing block hides the intro; the simulator section
-// still draws the run the page computed.
+// Scenario label and blurb fall back to the engine catalog when the block
+// omits them. The back link follows the hardened site-path / http(s) rule. A
+// missing block hides the intro; the simulator section still draws the run the
+// page computed.
 export function simulatorIntro(value: object | null | undefined, scenario: ScenarioId | null | undefined): SimulatorIntro {
   const block = asRecord(value);
   const items = SCENARIOS.map((item) => {
@@ -132,15 +154,12 @@ export function simulatorIntro(value: object | null | undefined, scenario: Scena
     };
   });
   const backLabel = cmsText(block.back_label);
-  const backHrefRaw = cmsText(block.back_href);
-  const sitePath = /^\/(?!\/)/.test(backHrefRaw) && !backHrefRaw.includes('\\');
-  const external = safeHttpUrl(backHrefRaw);
-  const backHref = sitePath ? backHrefRaw : (typeof external === 'string' ? external : '');
-  const active = scenario ? items.find((item) => item.id === scenario) : undefined;
+  const backHref = safeSiteOrHttpUrl(block.back_href);
+  const active = scenario ? items.find((item) => item.id === scenario) ?? items[0] : undefined;
   return {
     show: value != null && scenario != null,
     eyebrow: cmsText(block.eyebrow),
-    navLabel: cmsText(block.nav_label) || 'Simulation scenarios',
+    scenarioLabel: active?.label ?? items[0].label,
     items,
     activeBlurb: active?.blurb ?? '',
     backLabel,

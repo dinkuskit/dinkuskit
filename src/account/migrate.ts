@@ -116,7 +116,7 @@ async function settledMerchantSchemaVersion(db: D1Database): Promise<number | nu
   return Number(recorded?.n) === CURRENT_MERCHANT_SCHEMA_VERSION && latest.length === 1 ? Number(recorded?.v) : null;
 }
 
-async function matchesPassServiceOwner(db: D1Database, organizationId: string): Promise<boolean> {
+export async function matchesPassServiceOwner(db: D1Database, organizationId: string): Promise<boolean> {
   try {
     const owners = await db
       .prepare(`SELECT singleton, organization_id FROM dinkuskit_pass_service_owner
@@ -130,15 +130,18 @@ async function matchesPassServiceOwner(db: D1Database, organizationId: string): 
   }
 }
 
+export type PassServiceClaimResult = 'claimed' | 'existing_same_owner' | 'failed';
+
 /**
  * Atomically claims a brand-new empty D1 database for one self-hosted pass-service issuer.
  * Creates dinkuskit_pass_service_owner WITHOUT IF NOT EXISTS and inserts (1, organizationId)
  * only when zero other non-internal objects (tables, views, triggers) exist in sqlite_master.
  * If any foreign object raced in concurrently, NULL violates NOT NULL and SQLite rolls back
  * the entire batch atomically with zero tables left behind. If a concurrent first request from
- * the exact same issuer won the CREATE TABLE race, re-reads the committed marker and accepts it.
+ * the exact same issuer won the CREATE TABLE race, returns 'existing_same_owner' so the caller
+ * re-verifies organization/pending state before running pending migrations.
  */
-export async function claimPassServiceDatabase(db: D1Database, organizationId: string): Promise<boolean> {
+export async function claimPassServiceDatabase(db: D1Database, organizationId: string): Promise<PassServiceClaimResult> {
   try {
     await db.batch([
       db.prepare(`CREATE TABLE dinkuskit_pass_service_owner (
@@ -160,9 +163,9 @@ export async function claimPassServiceDatabase(db: D1Database, organizationId: s
           END
         )`).bind(organizationId),
     ]);
-    return true;
+    return 'claimed';
   } catch {
-    return matchesPassServiceOwner(db, organizationId);
+    return await matchesPassServiceOwner(db, organizationId) ? 'existing_same_owner' : 'failed';
   }
 }
 

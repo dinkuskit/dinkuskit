@@ -937,7 +937,7 @@ test('security regression 6: empty {}, malformed, or mismatched-component signin
         (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
          expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
         VALUES (?, ?, 'commerce', 'hosted-site', 'https://hosted-keyonly.example.test', ?, ?, 'chal', 2, ?, 5, 'approved', 'hosted-biz', ?, NULL, ?, 'hosted-org')`)
-        .run(connId, COMMERCE.client_id, `https://hosted-keyonly.example.test${COMMERCE.callback}`, nextCommerce.request.code_challenge, Date.now() + 60_000, nowSec, nowSec);
+        .run(connId, COMMERCE.client_id, `https://hosted-keyonly.example.test${COMMERCE.callback}`, nextCommerce.request.code_challenge, Date.now() + 60_000, nowSec + idx, nowSec);
       const hostedKeyOnly = await exchangeStoreConnectionToken({
         db: pass.env.MERCHANT_DB,
         body: { client_id: COMMERCE.client_id, connection_id: connId, code_verifier: nextCommerce.verifier },
@@ -2815,4 +2815,171 @@ test('security regression R10-1..R10-4: pre-rollout approved reconnect ordering,
       .run('site-other', 'https://claim-x.example.test', 'biz-a', nowSec);
     assert.equal(await claimPendingConnection(claimDb, 'claim-recheck', 'biz-b'), null);
   } finally { claimSqlite.close(); }
+});
+
+test('security regression R11-1..R11-4: same-second redeemed key beats higher-expiry stale approval, zero-write losing exchange, existing-marker view swap refusal, and lost-claim foreign-org pre-migration refusal', async () => {
+  const { MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
+
+  // R11-1 & R11-2 on a real self-hosted pass service.
+  const pass = await boot();
+  try {
+    const connect = async () => {
+      const body = connectBody(COMMERCE);
+      const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(body.request) })).json();
+      pass.remember(started, body.request);
+      assert.equal((await pass.call('/api/store-connections/consent', {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+      })).status, 200);
+      const tokRes = await pass.call('/api/store-connections/token', {
+        method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: body.verifier }),
+      });
+      assert.equal(tokRes.status, 200);
+      return { started, body, exchanged: await tokRes.json() };
+    };
+    // Rapid back-to-back reconnects inside the same second both succeed thanks to strictly monotonic consented_at.
+    const first = await connect();
+    const second = await connect();
+    assert.notEqual(second.exchanged.store_key, first.exchanged.store_key);
+
+    // R11-1: Pre-rollout stale A started AFTER B (higher expires_at) in the SAME consented_at second as already-redeemed B cannot overwrite B's key!
+    const ownerRow = pass.sqlite.prepare('SELECT organization_id, authority_subject FROM dinkuskit_organization').get();
+    const bRow = pass.sqlite.prepare('SELECT consented_at, expires_at FROM dinkuskit_store_connection WHERE connection_id = ?')
+      .get(second.started.connection_id);
+    const staleA = connectBody(COMMERCE);
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES ('stale-a-higher-expiry', ?, 'commerce', ?, ?, ?, ?, 'chal-sa', 2, ?, 5, 'approved', ?, ?, NULL, ?, ?)`)
+      .run(
+        COMMERCE.client_id, first.started.site_id, STORE, staleA.request.callback_uri, staleA.request.code_challenge,
+        bRow.expires_at + 30_000, ownerRow.authority_subject, bRow.consented_at, bRow.consented_at, ownerRow.organization_id,
+      );
+    const staleAttempt = await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: 'stale-a-higher-expiry', code_verifier: staleA.verifier }),
+    });
+    assert.deepEqual([staleAttempt.status, await staleAttempt.json()], [400, { error: 'invalid_grant' }]);
+    assert.equal((await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${second.exchanged.store_key}` },
+      body: JSON.stringify({ site_id: first.started.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
+    })).status, 200, 'redeemed key from B must remain intact');
+
+    // R11-2: Losing concurrent /token exchange executes ZERO writes and never denies a later approval.
+    const c1 = connectBody(COMMERCE);
+    const s1 = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(c1.request) })).json();
+    pass.remember(s1, c1.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: s1.connection_id, action: 'approve' }),
+    })).status, 200);
+    const baseDb = pass.env.MERCHANT_DB;
+    let loserInjected = false;
+    let laterConnId = '';
+    const losingExchangeDb = {
+      prepare: sql => baseDb.prepare(sql),
+      async batch(queries) {
+        if (!loserInjected && queries.length >= 3) {
+          loserInjected = true;
+          // Winner redeems s1 first...
+          assert.equal((await pass.call('/api/store-connections/token', {
+            method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: s1.connection_id, code_verifier: c1.verifier }),
+          })).status, 200);
+          // ...then a newer connection is approved (even if its consented_at were <= s1's) BEFORE loser's batch runs!
+          const c2 = connectBody(COMMERCE);
+          const s2 = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(c2.request) })).json();
+          laterConnId = s2.connection_id;
+          pass.remember(s2, c2.request);
+          assert.equal((await pass.call('/api/store-connections/consent', {
+            method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: s2.connection_id, action: 'approve' }),
+          })).status, 200);
+          // Force s2's consented_at equal to s1's to prove loser's supersedeOlder runs 0 writes even on matching tuple!
+          const s1Consent = pass.sqlite.prepare('SELECT consented_at FROM dinkuskit_store_connection WHERE connection_id = ?').get(s1.connection_id).consented_at;
+          pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET consented_at = ? WHERE connection_id = ?').run(s1Consent, laterConnId);
+        }
+        return baseDb.batch(queries);
+      },
+    };
+    const loserExchangeRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/token`, {
+        method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: s1.connection_id, code_verifier: c1.verifier }),
+      }),
+      { ...pass.env, MERCHANT_DB: losingExchangeDb },
+    );
+    assert.equal(loserInjected, true);
+    assert.deepEqual([loserExchangeRes.status, await loserExchangeRes.json()], [400, { error: 'already_redeemed' }]);
+    assert.equal(
+      pass.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get(laterConnId).status,
+      'approved',
+      'losing concurrent exchange must never deny a later approval',
+    );
+
+    // R11-3: Existing-marker path rejects a view swapped in for dinkuskit_pass_service_owner after sqlite_master inventory.
+    const swapSqlite = new Database(':memory:');
+    swapSqlite.exec(`CREATE TABLE dinkuskit_pass_service_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), organization_id TEXT NOT NULL)`);
+    swapSqlite.prepare('INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id) VALUES (1, ?)').run(ownerRow.organization_id);
+    const swapPass = await boot(swapSqlite);
+    try {
+      const swapBase = swapPass.env.MERCHANT_DB;
+      let swappedToView = false;
+      const swapDb = {
+        prepare(sql) {
+          if (!swappedToView && sql.includes('SELECT singleton, organization_id FROM dinkuskit_pass_service_owner')) {
+            swappedToView = true;
+            swapSqlite.exec('DROP TABLE dinkuskit_pass_service_owner');
+            swapSqlite.exec(`CREATE VIEW dinkuskit_pass_service_owner AS SELECT 1 AS singleton, '${ownerRow.organization_id}' AS organization_id`);
+          }
+          return swapBase.prepare(sql);
+        },
+        batch: queries => swapBase.batch(queries),
+      };
+      const swapRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        { ...swapPass.env, MERCHANT_DB: swapDb },
+      );
+      assert.equal(swappedToView, true);
+      assert.deepEqual([swapRes.status, await swapRes.json()], [403, { error: 'owner_unavailable' }]);
+      assert.deepEqual(
+        swapSqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all(),
+        [],
+        'swapped owner view must never trigger merchant migrations',
+      );
+    } finally { swapPass.close(); }
+
+    // R11-4: Lost same-issuer empty-DB claim re-verifies org state before running pending migrations.
+    const mixedSqlite = new Database(':memory:');
+    const mixedPass = await boot(mixedSqlite);
+    try {
+      const mixedBase = mixedPass.env.MERCHANT_DB;
+      let mixedInjected = false;
+      const mixedDb = {
+        prepare(sql) {
+          const q = mixedBase.prepare(sql);
+          if (!mixedInjected && sql.includes('CREATE TABLE dinkuskit_pass_service_owner')) {
+            mixedInjected = true;
+            // Same-issuer marker + schema v1..v15 + a foreign organization commit before our losing claim retries!
+            mixedSqlite.exec(`CREATE TABLE dinkuskit_pass_service_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), organization_id TEXT NOT NULL)`);
+            mixedSqlite.prepare('INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id) VALUES (1, ?)').run(ownerRow.organization_id);
+            for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 15)) mixedSqlite.exec(migration.sql);
+            const now = Math.floor(Date.now() / 1000);
+            mixedSqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('mix-u', 'Mix', 'mix@example.test', now, now);
+            mixedSqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('mix-u', 'mix-p', now, now);
+            mixedSqlite.prepare(`INSERT INTO dinkuskit_organization
+              (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+              VALUES ('foreign-mixed-org', 'Foreign', 'active', 'mix-u', 'mix-biz', 'admitted', 'mix-u', ?, ?)`).run(now, now);
+          }
+          return q;
+        },
+        batch: queries => mixedBase.batch(queries),
+      };
+      const mixedRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        { ...mixedPass.env, MERCHANT_DB: mixedDb },
+      );
+      assert.equal(mixedInjected, true);
+      assert.deepEqual([mixedRes.status, await mixedRes.json()], [403, { error: 'owner_unavailable' }]);
+      assert.equal(
+        mixedSqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get().count,
+        0,
+        'lost claim with foreign org must never apply migration 16',
+      );
+    } finally { mixedPass.close(); }
+  } finally { pass.close(); }
 });

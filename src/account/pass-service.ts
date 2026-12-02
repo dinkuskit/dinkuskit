@@ -7,7 +7,7 @@ import { DEFAULT_ORGANIZATION_NAME } from './organizations.ts';
 import { canonicalAccountId } from './identity.ts';
 import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassServiceRuntime } from './pass-config.ts';
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
-import { applyPendingMerchantMigrations, backfillPassServiceOwner, claimPassServiceDatabase } from './migrate.ts';
+import { applyPendingMerchantMigrations, backfillPassServiceOwner, claimPassServiceDatabase, matchesPassServiceOwner } from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
 import {
   denyOwnedStoreConnection, hasForeignPendingConnections, loadStoreConnection,
@@ -140,6 +140,30 @@ async function selectOwner(db: D1Database, ids: PassOwnerIds): Promise<PassOwner
   return row ? { userId: row.owner_user_id, email: row.email, subject: row.authority_subject, organizationId: row.organization_id } : null;
 }
 
+async function verifyExistingOwnerMarkerState(db: D1Database, organizationId: string): Promise<boolean> {
+  if (!await matchesPassServiceOwner(db, organizationId)) return false;
+  const tables = await db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('dinkuskit_organization', 'dinkuskit_store_connection')")
+    .all<{ name: string }>();
+  const names = new Set((tables.results ?? []).map(row => row.name));
+  if (names.has('dinkuskit_organization')) {
+    const existing = await db.prepare('SELECT organization_id FROM dinkuskit_organization LIMIT 2')
+      .all<{ organization_id: string }>();
+    const rows = existing.results ?? [];
+    if (rows.length > 1 || (rows.length === 1 && rows[0]!.organization_id !== organizationId)) {
+      return false;
+    }
+  }
+  if (names.has('dinkuskit_store_connection')) {
+    try {
+      if (await hasForeignPendingConnections(db, organizationId)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
   if (migrated.get(db) === ids.organizationId) return true;
   // Never run migrations against a mistakenly bound foreign (merchant or non-merchant) or multi-organization D1 database.
@@ -153,26 +177,19 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
   if (userObjects.length === 0) {
     // Atomically claim the empty database with a singleton ownership marker before applying migrations.
     // If any foreign table/view/trigger raced in, SQLite rolls back the claim with zero tables left behind.
-    if (!await claimPassServiceDatabase(db, ids.organizationId)) return false;
+    const claimed = await claimPassServiceDatabase(db, ids.organizationId);
+    if (claimed === 'failed') return false;
+    // If a concurrent same-issuer request won the claim first, verify no foreign org or pending row
+    // committed before running any pending migrations.
+    if (claimed === 'existing_same_owner' && !await verifyExistingOwnerMarkerState(db, ids.organizationId)) {
+      return false;
+    }
     await applyPendingMerchantMigrations(db);
     migrated.set(db, ids.organizationId);
     return true;
   }
   if (tableNames.includes('dinkuskit_pass_service_owner')) {
-    const owners = await db.prepare('SELECT singleton, organization_id FROM dinkuskit_pass_service_owner LIMIT 2')
-      .all<{ singleton: number; organization_id: string }>();
-    const ownerRows = owners.results ?? [];
-    if (ownerRows.length !== 1 || ownerRows[0]!.singleton !== 1 || ownerRows[0]!.organization_id !== ids.organizationId) {
-      return false;
-    }
-    if (tableNames.includes('dinkuskit_organization')) {
-      const existing = await db.prepare('SELECT organization_id FROM dinkuskit_organization LIMIT 2')
-        .all<{ organization_id: string }>();
-      const rows = existing.results ?? [];
-      if (rows.length > 1 || (rows.length === 1 && rows[0]!.organization_id !== ids.organizationId)) {
-        return false;
-      }
-    }
+    if (!await verifyExistingOwnerMarkerState(db, ids.organizationId)) return false;
     // Owned by this exact issuer (including recovery from an interrupted initial migration).
     await applyPendingMerchantMigrations(db);
     migrated.set(db, ids.organizationId);

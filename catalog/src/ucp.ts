@@ -58,22 +58,21 @@ function offerVariants(row: OfferRow): UcpVariant[] {
 export type VariantFilter = { available: boolean; priceMin?: number; priceMax?: number };
 
 /**
- * One product from the rows that share its universal id. For price-filtered lookup,
- * only rows with a qualifying variant supply the product's links and seller details.
+ * One product from the rows that share its universal id. A filtered result takes
+ * its words, pictures and page from the first row with a matching variant. For
+ * price-filtered lookup, only those rows also supply options and seller counts.
  */
 export function toProduct(rows: OfferRow[], { available, priceMin, priceMax }: VariantFilter): UcpProduct | null {
   const hasPriceFilter = priceMin !== undefined || priceMax !== undefined;
-  const included: OfferRow[] = [];
-  const variants = rows.flatMap(row => {
-    const matching = offerVariants(row).filter(variant =>
-      (!available || variant.availability.available) &&
-      (priceMin === undefined || variant.price.amount >= priceMin) &&
-      (priceMax === undefined || variant.price.amount <= priceMax));
-    if (!hasPriceFilter || matching.length) included.push(row);
-    return matching;
-  });
-  const lead = included[0];
+  const variantsByRow = rows.map(row => offerVariants(row).filter(variant =>
+    (!available || variant.availability.available) &&
+    (priceMin === undefined || variant.price.amount >= priceMin) &&
+    (priceMax === undefined || variant.price.amount <= priceMax)));
+  const leadIndex = available || hasPriceFilter ? variantsByRow.findIndex(group => group.length > 0) : 0;
+  const lead = rows[leadIndex];
+  const variants = variantsByRow.flat();
   if (!lead || !variants.length) return null;
+  const included = hasPriceFilter ? rows.filter((_, index) => variantsByRow[index]?.length) : rows;
   const prices = variants.map(variant => variant.price.amount);
   const options: UcpProduct['options'] = [];
   for (const row of included) for (const option of parse<{ name: string; values: string[] }[]>(row.options, [])) {

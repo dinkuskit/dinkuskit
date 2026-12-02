@@ -21,9 +21,12 @@ const SHARED = new Set(['setup', 'types:wrangler', 'build']);
 const PARTS = {
   merchant: ['test:merchant'],
   accounts: [
+    'test:sandbox-simulation',
+    'test:sandbox-upgrade',
     'test:agent-routes',
     'test:inventory-runner',
     'test:shared-store',
+    'test:pass-service',
     'test:foundation',
     'test:checkout-settings-browser',
     'test:organization-approvals',

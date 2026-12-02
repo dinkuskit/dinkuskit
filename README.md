@@ -60,6 +60,7 @@ The smoke expectations refer to the original starter content. If you edit that c
 
 - [Product charter](docs/CHARTER.md)
 - [Getting started](docs/getting-started.md)
+- [Self-hosting](docs/self-hosting.md)
 - [Documentation drafts and local preview](docs/documentation-authoring.md)
 - [Optional DinkusGuide pilot and controlled UI proof](docs/dinkusguide-pilot.md)
 - [Hosted runtime candidate runbook](docs/hosted-runtime-candidate.md)

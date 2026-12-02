@@ -23,33 +23,37 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
   : ' (revoked; press Connect in the store to connect again)';
 ---
 <Site title={showingArchive ? 'Archived stores' : 'Your stores'} description={showingArchive ? 'Stores with no DinkusKit service still turned on.' : 'The EmDash stores connected to your business and the DinkusKit services they use.'}>
-  <div class="account-panel">
+  <div class="account-panel store-dashboard-panel">
     <p class="eyebrow">{businessName}</p>
     <h1>{showingArchive ? 'Archived stores' : 'Your stores'}</h1>
     {showingArchive ? (
       visibleBindings.length === 0 && visibleStores.length === 0 ? <p>No store is archived.</p> : visibleBindings.length === 0 ? null : (
-        <ul>
+        <ul class="store-rows binding-rows">
           {visibleBindings.map(binding => (
-            <li>
-              <p>{binding.siteOrigin}</p>
-              <p>Service: {binding.service}{serviceNote(binding)}</p>
+            <li class="store-row">
+              <div class="store-row-main">
+                <p class="store-row-title">{binding.siteOrigin}</p>
+                <p class="store-row-meta">Service: {binding.service}{serviceNote(binding)}</p>
+              </div>
             </li>
           ))}
         </ul>
       )
-    ) : visibleBindings.length === 0 ? (visibleStores.length === 0 ? <p>No store is connected yet. Install the DinkusKit Commerce plugin in your EmDash store, open Commerce Settings and press Connect. You'll come back here to approve it. Then do the same in Payments and Ship.</p> : null) : (
-      <ul>
+    ) : visibleBindings.length === 0 ? (visibleStores.length === 0 ? <><p>No store is connected yet. Install the DinkusKit Commerce plugin in your EmDash store, open Commerce Settings and press Connect. You'll come back here to approve it. Then do the same in Payments and Ship.</p><p><a class="start-button" href="/sandbox">Simulate a Dinkus Run</a></p><p>Not ready to connect anything? A disposable sandbox plays one full run with test data only and touches nothing live.</p></> : null) : (
+      <ul class="store-rows binding-rows">
         {visibleBindings.map(binding => (
-          <li>
-            <p>{binding.siteOrigin}</p>
-            <p>Service: {binding.service}{serviceNote(binding)}</p>
+          <li class="store-row">
+            <div class="store-row-main">
+              <p class="store-row-title">{binding.siteOrigin}</p>
+              <p class="store-row-meta">Service: {binding.service}{serviceNote(binding)}</p>
+            </div>
             {binding.revoked || !isOwner ? null : (
-              <form method="post" action={formAction} class="account-form">
+              <form method="post" action={formAction} class="store-row-action">
                 <input type="hidden" name="action" value="revoke" />
                 <input type="hidden" name="site_id" value={binding.siteId} />
                 <input type="hidden" name="service" value={binding.service} />
                 <input type="hidden" name="organization_id" value={organizationId} />
-                <button type="submit">Revoke {binding.service}</button>
+                <button type="submit" class="button-secondary">Revoke {binding.service}</button>
               </form>
             )}
           </li>
@@ -59,13 +63,16 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
     {showArchiveLink ? <p><a href="/account/sites/archive">Archived stores</a></p> : null}
     {showingArchive ? <p><a href="/account/sites">Back to your stores</a></p> : null}
     {visibleStores.length === 0 ? null : (
-      <section aria-labelledby="commerce-setup">
+      <section aria-labelledby="commerce-setup" class="store-dashboard">
         <h2 id="commerce-setup">Set up Commerce</h2>
         <p>Each plugin connects itself: press Connect in Commerce first, then in Payments and Ship. Commerce reads the checkout settings you choose here by itself.</p>
+        <div class="store-cards">
         {visibleStores.map(store => (
-          <div class="account-form store-setup" id={`store-${store.siteId}`}>
-            <h3>{store.siteOrigin}</h3>
-            <p>Store ID: <code>{store.siteId}</code></p>
+          <article class="store-card" id={`store-${store.siteId}`}>
+            <div class="store-card-head">
+              <h3>{store.siteOrigin}</h3>
+              <p class="store-id">Store ID: <code>{store.siteId}</code></p>
+            </div>
             <nav class="store-tabs" aria-label={`Settings for ${store.siteOrigin}`}>
               {(['plugins', 'shipping', 'payments'] as const).map(tab => (
                 <a href={tabHref(store.siteId, tab)} aria-current={tabFor(store) === tab ? 'page' : undefined}>
@@ -73,75 +80,89 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
                 </a>
               ))}
             </nav>
-            {tabFor(store) === 'plugins' ? <>
-            <ul aria-label="Connected plugins">
-              {(['commerce', 'payments', 'ship'] as const).map(plugin => (
-                <li>
-                  {PLUGIN_LABEL[plugin]} plugin: {store.plugins[plugin]
-                    ? `connected ${when(store.plugins[plugin]!.createdAt)}, ${store.plugins[plugin]!.lastUsedAt ? `last used ${when(store.plugins[plugin]!.lastUsedAt!)}` : 'not used yet'}`
-                    : plugin === 'commerce' ? 'not connected. Press Connect in the Commerce plugin in EmDash.'
-                    : `not connected. Press Connect or Finish setup in the ${PLUGIN_LABEL[plugin]} plugin in EmDash, after Commerce.`}
-                  {isOwner && store.plugins[plugin] ? (
-                    <form method="post" action={tabHref(store.siteId, 'plugins')}>
-                      <input type="hidden" name="action" value="disconnect_plugin" />
-                      <input type="hidden" name="site_id" value={store.siteId} />
-                      <input type="hidden" name="plugin" value={plugin} />
-                      <input type="hidden" name="organization_id" value={organizationId} />
-                      <button type="submit">Disconnect {PLUGIN_LABEL[plugin]}</button>
-                    </form>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-            <ul>
-              {(['payments', 'coupons', 'ship'] as const).map(service => (
-                <li>
-                  {SERVICE_LABEL[service]}: {store.services[service] === 'cut_off' ? 'Cut off by DinkusKit. Contact DinkusKit to have it restored.'
-                    : store.services[service] === 'on' ? 'On' : service === 'payments' ? 'Off. Press Connect in the Payments plugin to turn it on.'
-                    : service === 'ship' ? 'Off. Press Connect or Finish setup in the Ship plugin in EmDash to turn it on.'
-                    : inStore(service) ? 'Set up in your store. Coupons is its own EmDash plugin, so there is nothing to turn on here.' : 'Off'}
-                  {isOwner && service === 'ship' && store.services.ship === 'on' && !store.plugins.ship ? (
-                    // Ship on with no Ship plugin key (uninstalled, or turned on before 126): Disconnect still turns it off.
-                    <form method="post" action={tabHref(store.siteId, 'plugins')}>
-                      <input type="hidden" name="action" value="disconnect_plugin" />
-                      <input type="hidden" name="site_id" value={store.siteId} />
-                      <input type="hidden" name="plugin" value="ship" />
-                      <input type="hidden" name="organization_id" value={organizationId} />
-                      <button type="submit">Disconnect Ship</button>
-                    </form>
-                  ) : null}
-                  {isOwner && service === 'payments' && store.services.payments === 'on' ? (
-                    <form method="post" action={tabHref(store.siteId, 'plugins')}>
-                      <input type="hidden" name="action" value="revoke" />
-                      <input type="hidden" name="site_id" value={store.siteId} />
-                      <input type="hidden" name="service" value="payments" />
-                      <input type="hidden" name="organization_id" value={organizationId} />
-                      <button type="submit">Revoke payments</button>
-                    </form>
-                  ) : null}
-                  {isOwner && service === 'coupons' && store.services[service] !== 'cut_off' && (store.services[service] === 'on' || !inStore(service)) ? (
-                    <form method="post" action={tabHref(store.siteId, 'plugins')}>
-                      <input type="hidden" name="action" value="service" />
-                      <input type="hidden" name="site_id" value={store.siteId} />
-                      <input type="hidden" name="service" value={service} />
-                      <input type="hidden" name="on" value={store.services[service] === 'on' ? '0' : '1'} />
-                      <input type="hidden" name="organization_id" value={organizationId} />
-                      <button type="submit">{store.services[service] === 'on' ? `Turn off ${SERVICE_LABEL[service]}` : `Turn on ${SERVICE_LABEL[service]}`}</button>
-                    </form>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-            </> : null}
+            {tabFor(store) === 'plugins' ? (
+            <div class="store-panels">
+            <section class="store-panel">
+              <h4>Connected plugins</h4>
+              <ul aria-label="Connected plugins" class="store-rows">
+                {(['commerce', 'payments', 'ship'] as const).map(plugin => (
+                  <li class="store-row">
+                    <div class="store-row-main">
+                      <p class="store-row-status">{PLUGIN_LABEL[plugin]} plugin: {store.plugins[plugin]
+                        ? `connected ${when(store.plugins[plugin]!.createdAt)}, ${store.plugins[plugin]!.lastUsedAt ? `last used ${when(store.plugins[plugin]!.lastUsedAt!)}` : 'not used yet'}`
+                        : plugin === 'commerce' ? 'not connected. Press Connect in the Commerce plugin in EmDash.'
+                        : `not connected. Press Connect or Finish setup in the ${PLUGIN_LABEL[plugin]} plugin in EmDash, after Commerce.`}</p>
+                    </div>
+                    {isOwner && store.plugins[plugin] ? (
+                      <form method="post" action={tabHref(store.siteId, 'plugins')} class="store-row-action">
+                        <input type="hidden" name="action" value="disconnect_plugin" />
+                        <input type="hidden" name="site_id" value={store.siteId} />
+                        <input type="hidden" name="plugin" value={plugin} />
+                        <input type="hidden" name="organization_id" value={organizationId} />
+                        <button type="submit" class="button-secondary">Disconnect {PLUGIN_LABEL[plugin]}</button>
+                      </form>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </section>
+            <section class="store-panel">
+              <h4>Services</h4>
+              <ul aria-label="Services" class="store-rows">
+                {(['payments', 'coupons', 'ship'] as const).map(service => (
+                  <li class="store-row">
+                    <div class="store-row-main">
+                      <p class="store-row-status">{SERVICE_LABEL[service]}: {store.services[service] === 'cut_off' ? 'Cut off by DinkusKit. Contact DinkusKit to have it restored.'
+                        : store.services[service] === 'on' ? 'On' : service === 'payments' ? 'Off. Press Connect in the Payments plugin to turn it on.'
+                        : service === 'ship' ? 'Off. Press Connect or Finish setup in the Ship plugin in EmDash to turn it on.'
+                        : inStore(service) ? 'Set up in your store. Coupons is its own EmDash plugin, so there is nothing to turn on here.' : 'Off'}</p>
+                    </div>
+                    {isOwner && service === 'ship' && store.services.ship === 'on' && !store.plugins.ship ? (
+                      // Ship on with no Ship plugin key (uninstalled, or turned on before 126): Disconnect still turns it off.
+                      <form method="post" action={tabHref(store.siteId, 'plugins')} class="store-row-action">
+                        <input type="hidden" name="action" value="disconnect_plugin" />
+                        <input type="hidden" name="site_id" value={store.siteId} />
+                        <input type="hidden" name="plugin" value="ship" />
+                        <input type="hidden" name="organization_id" value={organizationId} />
+                        <button type="submit" class="button-secondary">Disconnect Ship</button>
+                      </form>
+                    ) : null}
+                    {isOwner && service === 'payments' && store.services.payments === 'on' ? (
+                      <form method="post" action={tabHref(store.siteId, 'plugins')} class="store-row-action">
+                        <input type="hidden" name="action" value="revoke" />
+                        <input type="hidden" name="site_id" value={store.siteId} />
+                        <input type="hidden" name="service" value="payments" />
+                        <input type="hidden" name="organization_id" value={organizationId} />
+                        <button type="submit" class="button-secondary">Revoke payments</button>
+                      </form>
+                    ) : null}
+                    {isOwner && service === 'coupons' && store.services[service] !== 'cut_off' && (store.services[service] === 'on' || !inStore(service)) ? (
+                      <form method="post" action={tabHref(store.siteId, 'plugins')} class="store-row-action">
+                        <input type="hidden" name="action" value="service" />
+                        <input type="hidden" name="site_id" value={store.siteId} />
+                        <input type="hidden" name="service" value={service} />
+                        <input type="hidden" name="on" value={store.services[service] === 'on' ? '0' : '1'} />
+                        <input type="hidden" name="organization_id" value={organizationId} />
+                        <button type="submit" class="button-secondary">{store.services[service] === 'on' ? `Turn off ${SERVICE_LABEL[service]}` : `Turn on ${SERVICE_LABEL[service]}`}</button>
+                      </form>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </section>
+            </div>
+            ) : null}
             {isOwner && tabFor(store) === 'shipping' ? (
               <form method="post" action={tabHref(store.siteId, 'shipping')} class="checkout-settings shipping-settings">
                 <input type="hidden" name="action" value="shipping_settings" />
                 <input type="hidden" name="site_id" value={store.siteId} />
                 <input type="hidden" name="organization_id" value={organizationId} />
-                <fieldset>
+                <fieldset class="checkout-fieldset">
                   <legend>Shipping charge</legend>
-                  <label class="checkout-choice"><input type="radio" name="shipping_mode" value="free" checked={saved.get(store.siteId)?.shippingMode !== 'flat'} /> Free shipping on every order</label>
-                  <label class="checkout-choice"><input type="radio" name="shipping_mode" value="flat" checked={saved.get(store.siteId)?.shippingMode === 'flat'} /> Flat charge per order</label>
+                  <div class="checkout-options">
+                    <label class="checkout-choice"><input type="radio" name="shipping_mode" value="free" checked={saved.get(store.siteId)?.shippingMode !== 'flat'} /> Free shipping on every order</label>
+                    <label class="checkout-choice"><input type="radio" name="shipping_mode" value="flat" checked={saved.get(store.siteId)?.shippingMode === 'flat'} /> Flat charge per order</label>
+                  </div>
                   <div class="flat-amounts">
                     <label class="checkout-field">Flat charge
                       <span class="dollar-field"><span aria-hidden="true">$</span><input type="text" name="shipping_amount" inputmode="decimal" aria-label="Flat charge in dollars"
@@ -151,6 +172,7 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
                       <span class="dollar-field"><span aria-hidden="true">$</span><input type="text" name="shipping_free_over" inputmode="decimal" aria-label="Free shipping over in dollars (optional)"
                         value={saved.get(store.siteId)?.shippingMode === 'flat' && saved.get(store.siteId)?.freeOverMinor ? ((saved.get(store.siteId)?.freeOverMinor ?? 0) / 100).toFixed(2) : ''} /></span>
                     </label>
+                    <p class="checkout-help">Needs Commerce 0.7.0 or later; an older Commerce charges the flat amount.</p>
                   </div>
                 </fieldset>
                 <button type="submit">Save shipping</button>
@@ -161,10 +183,12 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
                 <input type="hidden" name="action" value="payments_settings" />
                 <input type="hidden" name="site_id" value={store.siteId} />
                 <input type="hidden" name="organization_id" value={organizationId} />
-                <fieldset>
+                <fieldset class="checkout-fieldset">
                   <legend>Payments</legend>
-                  <label class="checkout-choice payment-choice"><input type="radio" name="payments_mode" value="test" checked={!saved.get(store.siteId)?.live} /> <span>Test<small>No real money moves</small></span></label>
-                  <label class="checkout-choice payment-choice"><input type="radio" name="payments_mode" value="live" checked={saved.get(store.siteId)?.live === true} /> <span>Live<small>Takes real money once Payments is live too</small></span></label>
+                  <div class="checkout-options payment-options">
+                    <label class="checkout-choice payment-choice"><input type="radio" name="payments_mode" value="test" checked={!saved.get(store.siteId)?.live} /> <span>Test<small>No real money moves</small></span></label>
+                    <label class="checkout-choice payment-choice"><input type="radio" name="payments_mode" value="live" checked={saved.get(store.siteId)?.live === true} /> <span>Live<small>Takes real money once Payments is live too</small></span></label>
+                  </div>
                 </fieldset>
                 <button type="submit">Save payments</button>
               </form>
@@ -178,36 +202,67 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
                 {shown.note ? <p>{shown.note}</p> : null}
               </div>
             ) : null}
-          </div>
+          </article>
         ))}
+        </div>
       </section>
     )}
     <p><a href="/account">Back to account</a></p>
   </div>
 </Site>
 <style>
-  .store-setup { grid-template-columns: minmax(0, 1fr); }
-  .store-setup h3, .store-setup code { overflow-wrap: anywhere; }
-  .store-tabs { display: flex; flex-wrap: nowrap; overflow-x: auto; border-bottom: 1px solid var(--line); }
+  .store-dashboard-panel { max-width: 1000px; }
+  .store-cards { display: grid; gap: 1.25rem; margin-top: 1.25rem; }
+  .store-card { display: grid; gap: 1rem; min-width: 0; padding: 1.25rem; background: var(--surface); border: 1px solid var(--line); }
+  .store-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .6rem 1.25rem; flex-wrap: wrap; }
+  .store-card-head h3 { margin: 0; min-width: 0; }
+  .store-card h3, .store-card code, .store-row-title { overflow-wrap: anywhere; }
+  .store-id { margin: 0; padding: .25rem .6rem; background: var(--surface-soft); border: 1px solid var(--line-soft); color: var(--muted); font-size: .85rem; }
+  .store-id code { color: var(--ink); }
+  .store-panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; align-items: start; }
+  .store-panel { display: grid; gap: .75rem; min-width: 0; padding: 1rem 1.25rem; background: var(--surface-soft); border: 1px solid var(--line-soft); }
+  .store-panel h4 { margin: 0; font-family: var(--font-display); font-size: 1rem; }
+  .store-rows { list-style: none; margin: 0; padding: 0; }
+  .store-panel .store-rows { display: grid; gap: .65rem; min-width: 0; }
+  .binding-rows { margin: 1.25rem 0; background: var(--surface); border: 1px solid var(--line); }
+  .binding-rows .store-row { padding-inline: 1.25rem; border-top: 1px solid var(--line-soft); }
+  .binding-rows .store-row:first-child { border-top: 0; }
+  .store-row { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem 1rem; flex-wrap: wrap; min-width: 0; padding-block: .85rem; }
+  .store-panel .store-row { padding: .85rem 1rem; background: var(--surface); border: 1px solid var(--line); }
+  .store-row-main { min-width: 0; flex: 1 1 11rem; }
+  .store-row-main p { margin: 0; }
+  .store-row-title { font-weight: 600; }
+  .store-row-meta { color: var(--muted); font-size: .95rem; }
+  .store-row-status { font-size: .95rem; }
+  .store-row-action { flex: none; margin: 0; }
+  .store-dashboard-panel .button-secondary { min-height: 44px; padding: .45rem .85rem; background: var(--surface); color: var(--ink); border: 1px solid var(--line); font-size: .9rem; }
+  .store-dashboard-panel .button-secondary:hover { border-color: var(--accent-line); color: var(--accent); }
+  @media (max-width: 700px) { .store-panels { grid-template-columns: 1fr; } }
+  .store-tabs { display: flex; flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; border-bottom: 1px solid var(--line); }
   .store-tabs a { display: flex; align-items: center; flex: none; min-height: 44px; padding: .5rem .75rem; color: var(--muted); text-decoration: none; border-bottom: 2px solid transparent; }
   .store-tabs a:hover { color: var(--ink); }
   .store-tabs a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
   .store-tabs a:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
-  .flat-amounts { display: none; gap: .75rem; min-width: 0; }
+  .flat-amounts { display: none; gap: .75rem; min-width: 0; max-width: 24rem; }
   .shipping-settings:has(input[value="flat"]:checked) .flat-amounts { display: grid; }
   .dollar-field { display: flex; align-items: center; gap: .5rem; min-width: 0; }
   .dollar-field > span { font-weight: 400; }
-  .payment-choice { border: 1px solid var(--line); padding: .75rem; }
+  .payment-choice { border: 1px solid var(--line); padding: .75rem; background: var(--surface); }
   .payment-choice:has(:checked) { border-color: var(--accent); }
   .payment-choice small { display: block; color: var(--muted); font-size: .875rem; font-weight: 400; }
   .checkout-settings { display: grid; gap: 1rem; min-width: 0; }
-  .checkout-settings fieldset { display: grid; gap: .75rem; min-width: 0; margin: 0; padding: 1rem; border: 1px solid var(--line); }
-  .checkout-settings legend { padding-inline: .25rem; font-weight: 600; }
+  .checkout-fieldset { display: grid; gap: 1rem; min-width: 0; margin: 0; padding: 1rem 1.25rem 1.25rem; background: var(--surface-soft); border: 1px solid var(--line); }
+  .checkout-fieldset legend { padding-inline: .25rem; font-family: var(--font-display); font-weight: 700; }
+  .checkout-options { display: grid; gap: .5rem; min-width: 0; }
+  .payment-options { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; max-width: 36rem; }
+  @media (max-width: 700px) { .payment-options { grid-template-columns: 1fr; } }
   .checkout-choice { display: flex; align-items: baseline; gap: .6rem; min-height: 44px; padding-block: .4rem; }
   .checkout-choice input { flex: none; margin: 0; }
-  .checkout-field { display: grid; gap: .4rem; min-width: 0; }
-  .checkout-field input { width: 100%; min-width: 0; min-height: 44px; font: inherit; color: var(--ink); }
+  .checkout-field { display: grid; gap: .4rem; min-width: 0; font-weight: 600; }
+  .checkout-field input { width: 100%; min-width: 0; min-height: 44px; padding: .65rem .7rem; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); }
+  .checkout-help { margin: 0; color: var(--muted); font-size: .875rem; font-weight: 400; }
   .checkout-settings input:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
   .checkout-settings p { margin: 0; color: var(--muted); }
   .checkout-settings button { justify-self: start; max-width: 100%; min-height: 44px; }
+  .store-card pre { overflow-x: auto; }
 </style>

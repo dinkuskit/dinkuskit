@@ -106,7 +106,7 @@ export async function readPaymentsBinding(input: {
   if (!grant || grant.revoked !== 0) return { ok: false, reason: 'payments_not_connected' };
   const issued = await prepareServiceAccess({ subject: input.subject, siteId: input.siteId, service: 'payments', privateJwkJson: input.privateJwkJson, backdateSeconds: 2, pass: input.pass });
   if (!issued.ok) return { ok: false, reason: 'signing_unavailable' };
-  await persistPublicJwk(input.db, issued.kid, issued.publicJwk);
+  if (!input.pass) await persistPublicJwk(input.db, issued.kid, issued.publicJwk);
   let answer: { status: number; body: unknown };
   try {
     answer = await (input.fetchStatus ?? fetchPaymentsStatus)({ url: `${(input.pass ?? HOSTED_PASS_CONFIG).paymentsOrigin}/v1/status`, token: issued.token, siteId: input.siteId });

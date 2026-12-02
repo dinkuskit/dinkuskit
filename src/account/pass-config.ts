@@ -60,7 +60,7 @@ export function passJwksPath(issuer: string): string {
 }
 
 function publicHttps(value: string, kind: 'origin' | 'issuer'): string | null {
-  if (value.length > 200 || value.endsWith('/')) return null;
+  if (value.length > 200 || value.endsWith('/') || value.includes('?') || value.includes('#')) return null;
   let url: URL;
   try { url = new URL(value); } catch { return null; }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
@@ -90,10 +90,11 @@ function ownerToken(value: string | undefined): string | null {
  */
 export function selfHostedCommerceRegistration(value: string | undefined): RegisteredStoreService | null | undefined {
   if (value === undefined || value === '') return undefined;
-  if (value.length > 200) return null;
+  if (value.length > 200 || value.includes('?') || value.includes('#')) return null;
   let url: URL;
   try { url = new URL(value); } catch { return null; }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
+  if (`${url.origin}${url.pathname}` !== value) return null;
   const callback = url.pathname.match(/^\/_emdash\/admin\/plugins\/([^/]+)\/settings$/);
   if (!callback) return null;
   const originCheck = parseCanonicalSiteOrigin(url.origin);

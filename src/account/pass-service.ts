@@ -8,7 +8,7 @@ import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassSer
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
 import { applyPendingMerchantMigrations } from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
-import { loadStoreConnection, syncActivePublicJwk } from './store.ts';
+import { loadStoreConnection } from './store.ts';
 import { cancelPluginKey, issueStorePass, serveStoreConnection } from './store-passes.ts';
 
 /**
@@ -28,7 +28,6 @@ const PASS_OWNER_PERSON_SUBJECT = 'pass-owner-person';
 const PASS_OWNER_ORG_SUBJECT = 'pass-owner-business';
 
 const migrated = new WeakSet<D1Database>();
-const syncedPublicJwk = new WeakMap<D1Database, string>();
 const json = (status: number, body: unknown, extra: Record<string, string> = {}) => new Response(JSON.stringify(body), {
   status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...extra },
 });
@@ -331,6 +330,12 @@ async function postJson(request: Request): Promise<{ ok: true; value: unknown } 
   catch { return { ok: false, response: json(400, { error: 'invalid_request' }) }; }
 }
 
+async function allowSelfHostedDb(db: D1Database): Promise<boolean> {
+  const count = await organizationCount(db);
+  if (count === 0) return true;
+  return (await selectOwner(db)) !== null;
+}
+
 export async function handlePassService(request: Request, env: PassServiceEnv, deps: PassServiceDeps = {}): Promise<Response> {
   const runtime = await readPassServiceRuntime(env);
   if (!runtime) return json(503, { error: 'pass_service_not_configured' });
@@ -338,25 +343,18 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     await applyPendingMerchantMigrations(runtime.db);
     migrated.add(runtime.db);
   }
-  const activePublicJwkKey = JSON.stringify(runtime.signingKey.publicJwk);
-  if (syncedPublicJwk.get(runtime.db) !== activePublicJwkKey) {
-    await syncActivePublicJwk(runtime.db, runtime.signingKey.kid, runtime.signingKey.publicJwk);
-    syncedPublicJwk.set(runtime.db, activePublicJwkKey);
-  }
   const activeJwks = { keys: [runtime.signingKey.publicJwk] };
   const url = new URL(request.url);
   const proofFetch = deps.proofFetch ?? fetchStoreProofReceipt;
   if (url.pathname === passJwksPath(runtime.config.issuer)) {
     if (request.method !== 'GET') return json(405, { error: 'method_not_allowed' }, { allow: 'GET' });
-    await syncActivePublicJwk(runtime.db, runtime.signingKey.kid, runtime.signingKey.publicJwk);
-    syncedPublicJwk.set(runtime.db, activePublicJwkKey);
-    const cacheControl = activeJwks.keys.length > 0 ? 'public, max-age=60' : 'no-store';
-    return new Response(JSON.stringify(activeJwks), {
-      headers: { 'content-type': 'application/json', 'cache-control': cacheControl, 'x-content-type-options': 'nosniff' },
-    });
+    return json(200, activeJwks);
   }
   if (url.pathname === '/account/connect') {
-    if (request.method === 'GET') return showConnect(runtime, url);
+    if (request.method === 'GET') {
+      if (!await allowSelfHostedDb(runtime.db)) return html(403, 'This pass service owner is unavailable.');
+      return showConnect(runtime, url);
+    }
     if (request.method === 'POST') return postConsent(request, runtime, deps, true);
     return json(405, { error: 'method_not_allowed' }, { allow: 'GET, POST' });
   }
@@ -368,6 +366,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   }
   if (request.method !== 'GET' && request.method !== 'POST') return json(405, { error: 'method_not_allowed' });
   if (url.pathname === '/api/store-connections' && request.method === 'POST') {
+    if (!await allowSelfHostedDb(runtime.db)) return json(403, { error: 'owner_unavailable' });
     const body = await postJson(request);
     if (!body.ok) return body.response;
     return startStoreConnection(runtime.db, body.value, runtime.baseUrl, {
@@ -376,6 +375,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     });
   }
   if (url.pathname === '/api/store-connections/lookup' && request.method === 'POST') {
+    if (!await allowSelfHostedDb(runtime.db)) return json(403, { error: 'owner_unavailable' });
     const body = await postJson(request);
     if (!body.ok) return body.response;
     return lookupStoreConnection(runtime.db, body.value, {
@@ -384,6 +384,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     });
   }
   if (url.pathname === '/api/store-connections/token' && request.method === 'POST') {
+    if (!await allowSelfHostedDb(runtime.db)) return json(403, { error: 'owner_unavailable' });
     const body = await postJson(request);
     if (!body.ok) return body.response;
     return exchangeStoreConnectionToken({
@@ -392,15 +393,19 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     });
   }
   if (url.pathname === '/api/store-connections/finish' && request.method === 'POST') {
+    const owner = await selectOwner(runtime.db);
+    if (!owner) return json(403, { error: 'owner_unavailable' });
     const body = await postJson(request);
     if (!body.ok) return body.response;
     return finishStoreSetup({
       db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, baseUrl: runtime.baseUrl, pass: runtime.config,
       extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
+      expectedOrganizationId: owner.organizationId,
     });
   }
   if (url.pathname === '/api/store-connections/consent' && request.method === 'POST') return postConsent(request, runtime, deps, false);
   if (url.pathname === '/api/store-passes' && request.method === 'POST') {
+    if (!await allowSelfHostedDb(runtime.db)) return json(403, { error: 'owner_unavailable' });
     const body = await postJson(request);
     if (!body.ok) return body.response;
     return issueStorePass({
@@ -409,11 +414,13 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     });
   }
   if (url.pathname === '/api/store-keys/cancel' && request.method === 'POST') {
+    if (!await allowSelfHostedDb(runtime.db)) return json(403, { error: 'owner_unavailable' });
     const body = await postJson(request);
     if (!body.ok) return body.response;
     return cancelPluginKey({ db: runtime.db, authorization: request.headers.get('authorization'), body: body.value });
   }
   if (url.pathname === '/api/commerce-settings' && request.method === 'GET') {
+    if (!await allowSelfHostedDb(runtime.db)) return json(403, { error: 'owner_unavailable' });
     return serveCommerceSettings({
       db: runtime.db, authorization: request.headers.get('authorization'), privateJwkJson: runtime.privateJwk,
       fetchStatus: deps.fetchStatus, freeOver: url.searchParams.get('shipping') === 'free-over',
@@ -422,6 +429,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   }
   if (url.pathname === '/api/commerce-settings' && request.method === 'POST') return postJsonSettings(request, runtime);
   if (url.pathname === '/api/store-connection' && request.method === 'GET') {
+    if (!await allowSelfHostedDb(runtime.db)) return json(403, { error: 'owner_unavailable' });
     return serveStoreConnection({
       db: runtime.db, authorization: request.headers.get('authorization'), pass: runtime.config, jwks: activeJwks,
     });

@@ -136,7 +136,7 @@ export async function exchangeStoreConnectionToken(input: {
   if (redeemed !== 'ok') return json(400, { error: 'invalid_grant' });
   const key = storeKey ? { store_key: storeKey } : {};
   if (!prepared) return json(200, { ...key, site_id: connection.siteId });
-  await persistPublicJwk(input.db, prepared.kid, prepared.publicJwk);
+  if (!input.pass) await persistPublicJwk(input.db, prepared.kid, prepared.publicJwk);
   return json(200, { access_token: prepared.token, token_type: 'Bearer', expires_in: prepared.expiresIn, site_id: connection.siteId, ...key });
 }
 
@@ -258,6 +258,8 @@ const PLUGIN_NAMES: Record<string, string> = { commerce: 'Dinkus Commerce', paym
 export async function finishStoreSetup(input: {
   db: D1Database; body: unknown; jwtPrivateJwk?: string; proofFetch?: ProofFetchFn; noticeEmail?: MerchantEmailBinding; baseUrl: string;
   pass?: PassServiceConfig; extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[];
+  /** When set (e.g. by the self-hosted pass service), Finish setup refuses stores outside this single organization. */
+  expectedOrganizationId?: string;
 }): Promise<Response> {
   if (!input.proofFetch) return json(503, { error: 'integration_unavailable' });
   if (!input.body || typeof input.body !== 'object' || Array.isArray(input.body)) return json(400, { error: 'invalid_request' });
@@ -275,6 +277,7 @@ export async function finishStoreSetup(input: {
   const joinable = await joinableStore(input.db, connection.siteOrigin, registered);
   if (!joinable.ok) return json(409, { error: joinable.reason });
   const store = joinable.store;
+  if (input.expectedOrganizationId && store.organizationId !== input.expectedOrganizationId) return json(403, { error: 'owner_unavailable' });
   if (store.siteId !== connection.siteId) return json(409, { error: 'owner_approval_required' });
   const proof = await input.proofFetch({
     siteOrigin: connection.siteOrigin, connectionId: connection.connectionId, clientId: connection.clientId,

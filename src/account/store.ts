@@ -284,11 +284,3 @@ export async function persistPublicJwk(db: D1Database, kid: string, publicJwk: J
   await db.prepare('INSERT OR REPLACE INTO dinkuskit_jwks (kid, public_jwk, created_at) VALUES (?, ?, ?)')
     .bind(kid, JSON.stringify(publicJwk), nowSeconds()).run();
 }
-/** Replaces persisted JWKS rows with only the currently configured active signing key. */
-export async function syncActivePublicJwk(db: D1Database, kid: string, publicJwk: JsonWebKey): Promise<void> {
-  await db.batch([
-    db.prepare('DELETE FROM dinkuskit_jwks WHERE kid <> ?').bind(kid),
-    db.prepare('INSERT OR REPLACE INTO dinkuskit_jwks (kid, public_jwk, created_at) VALUES (?, ?, ?)')
-      .bind(kid, JSON.stringify(publicJwk), nowSeconds()),
-  ]);
-}

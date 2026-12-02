@@ -269,6 +269,6 @@ export async function issueStorePass(input: {
       ...(ownPass === STORE_CONNECTION_PASS ? { plugin: used.plugin, key_ref: await keyRef(hash) } : {}) }, backdateSeconds: 2,
   });
   if (!signed.ok) return json(503, { error: 'signing_unavailable' });
-  await persistPublicJwk(input.db, signed.kid, signed.publicJwk);
+  if (!input.pass) await persistPublicJwk(input.db, signed.kid, signed.publicJwk);
   return json(200, { access_token: signed.token, token_type: 'Bearer', expires_in: signed.expiresIn });
 }

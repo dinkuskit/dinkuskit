@@ -548,13 +548,37 @@ test('security regression 1: owner token stays strictly scoped to pass-owner-org
       VALUES (?, ?, 'owner', 'active', '[]', ?, ?)`).run('second-org', 'second-user', now, now);
     pass.sqlite.prepare('INSERT INTO dinkuskit_user_selection (user_id, organization_id, updated_at) VALUES (?, ?, ?)').run('second-user', 'second-org', now);
     pass.sqlite.prepare('INSERT INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at) VALUES (?, ?, ?, ?)').run('second-site', 'https://second.example.test', 'second-business', now);
+    pass.sqlite.prepare('INSERT INTO dinkuskit_plugin_key (site_id, plugin, key_hash, created_by_user_id, created_at, last_used_at, window_start, window_count) VALUES (?, ?, ?, ?, ?, NULL, 0, 0)')
+      .run('second-site', 'commerce', sha256Hex(`dk_store_${'z'.repeat(43)}`), 'second-user', now);
+    // Seed a pending Payments connection for second-site to prove /finish cannot bypass single-org fencing.
+    const finishVerifier = randomBytes(32).toString('base64url');
+    const finishChallenge = createHash('sha256').update(finishVerifier).digest('base64url');
+    const finishExpires = Date.now() + 300_000;
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 2, ?, 5, 'pending', NULL, NULL, NULL, ?, NULL)`)
+      .run('conn-second-finish', PAYMENTS.client_id, PAYMENTS.service, 'second-site', 'https://second.example.test',
+        `https://second.example.test${PAYMENTS.callback}`, finishChallenge, 'chal-second', finishExpires, now);
 
-    // Ambiguous multi-org DB fails closed even while pass-owner-org is still active.
+    // Ambiguous multi-org DB fails closed on settings AND automatic /finish (and other self-hosted API routes).
     const ambiguous = await pass.call('/api/commerce-settings', {
       method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
       body: JSON.stringify({ site_id: 'second-site', shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
     });
     assert.deepEqual([ambiguous.status, await ambiguous.json()], [403, { error: 'owner_unavailable' }]);
+    const finishBlocked = await pass.call('/api/store-connections/finish', {
+      method: 'POST',
+      body: JSON.stringify({ client_id: PAYMENTS.client_id, connection_id: 'conn-second-finish', code_verifier: finishVerifier }),
+    });
+    assert.deepEqual([finishBlocked.status, await finishBlocked.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(
+      pass.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get('conn-second-finish').status,
+      'pending',
+      'multi-org /finish must leave the second business connection pending',
+    );
+    const startBlocked = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+    assert.deepEqual([startBlocked.status, await startBlocked.json()], [403, { error: 'owner_unavailable' }]);
 
     // Disabling pass-owner-org must never fall over to second-org.
     pass.sqlite.prepare("UPDATE dinkuskit_organization SET status = 'suspended' WHERE organization_id = 'pass-owner-org'").run();
@@ -579,18 +603,33 @@ test('security regression 1: owner token stays strictly scoped to pass-owner-org
   } finally { pass.close(); }
 });
 
-test('security regression 2 & 7: preflight JWKS publishes active key immediately and signing-key rotation prunes retired keys from JWKS and trust', async () => {
+test('security regression 2 & 7: preflight JWKS publishes active key with no-store, rotation revokes immediately, and self-hosted never mutates dinkuskit_jwks', async () => {
   const pass = await boot();
   try {
-    // Regression 7: before any pass is signed, JWKS immediately includes the active public JWK (never empty + cacheable).
+    // Regression 7 & R1-4: before any pass is signed, JWKS immediately includes the active public JWK with cache-control: no-store.
     const preflightRes = await pass.call('/.well-known/jwks.json');
     assert.equal(preflightRes.status, 200);
-    assert.equal(preflightRes.headers.get('cache-control'), 'public, max-age=60');
+    assert.equal(preflightRes.headers.get('cache-control'), 'no-store');
     const preflightJwks = await preflightRes.json();
     const initialPrivate = JSON.parse(pass.env.MERCHANT_JWT_PRIVATE_JWK);
     assert.equal(preflightJwks.keys.length, 1);
     assert.equal(preflightJwks.keys[0].kid, initialPrivate.kid);
     assert.equal(preflightJwks.keys[0].d, undefined, 'JWKS must never expose private d parameter');
+
+    // R1-1: pre-existing hosted key in dinkuskit_jwks is never deleted by cold/404/JWKS calls AND never published or trusted by self-hosted pass-service.
+    const foreignKeys = await createLocalTestKeys();
+    pass.sqlite.prepare('INSERT INTO dinkuskit_jwks (kid, public_jwk, created_at) VALUES (?, ?, ?)')
+      .run(foreignKeys.kid, JSON.stringify(foreignKeys.publicJwk), Math.floor(Date.now() / 1000));
+    assert.equal((await pass.call('/nonexistent-cold-route')).status, 404);
+    const jwksWithForeignRow = await pass.call('/.well-known/jwks.json');
+    assert.equal(jwksWithForeignRow.status, 200);
+    assert.equal(jwksWithForeignRow.headers.get('cache-control'), 'no-store');
+    assert.deepEqual((await jwksWithForeignRow.json()).keys.map(key => key.kid), [initialPrivate.kid]);
+    assert.deepEqual(
+      pass.sqlite.prepare('SELECT kid FROM dinkuskit_jwks').all().map(row => row.kid),
+      [foreignKeys.kid],
+      'self-hosted pass-service must never wipe existing dinkuskit_jwks rows or write new ones on JWKS/404',
+    );
 
     // Connect Commerce + Payments, save settings, and mint passes with key 1.
     const connect = async install => {
@@ -624,33 +663,41 @@ test('security regression 2 & 7: preflight JWKS publishes active key immediately
     await jwtVerify(oldSettingsPass, createLocalJWKSet(preflightJwks), { issuer: ISSUER, audience: 'dinkuskit' });
     assert.equal((await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${oldSettingsPass}` } })).status, 200);
     assert.equal((await pass.call('/api/store-connection', { headers: { authorization: `Bearer ${oldConnPass}` } })).status, 200);
+    // R1-2: self-hosted signing (token exchange, store-passes, readPaymentsBinding) never writes retired rows to dinkuskit_jwks.
+    assert.deepEqual(
+      pass.sqlite.prepare('SELECT kid FROM dinkuskit_jwks').all().map(row => row.kid),
+      [foreignKeys.kid],
+      'self-hosted signing must not write public keys to dinkuskit_jwks',
+    );
 
     // Regression 2: rotate MERCHANT_JWT_PRIVATE_JWK to a new kid.
     const nextKeys = await createLocalTestKeys();
     assert.notEqual(nextKeys.kid, initialPrivate.kid);
     pass.env.MERCHANT_JWT_PRIVATE_JWK = JSON.stringify(nextKeys.privateJwk);
 
-    // Old-key passes stop verifying immediately on commerce-settings and store-connection.
+    // Even if an old/foreign row is present in dinkuskit_jwks, old-key passes stop verifying immediately on commerce-settings and store-connection.
     const staleSettings = await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${oldSettingsPass}` } });
     assert.deepEqual([staleSettings.status, await staleSettings.json()], [401, { error: 'invalid_pass' }]);
     const staleConn = await pass.call('/api/store-connection', { headers: { authorization: `Bearer ${oldConnPass}` } });
     assert.deepEqual([staleConn.status, await staleConn.json()], [401, { error: 'invalid_pass' }]);
 
-    // JWKS publishes ONLY the new active key, and retired key rows are pruned from D1.
-    const rotatedJwks = await (await pass.call('/.well-known/jwks.json')).json();
+    // JWKS publishes ONLY the new active key with cache-control: no-store.
+    const rotatedJwksRes = await pass.call('/.well-known/jwks.json');
+    assert.equal(rotatedJwksRes.headers.get('cache-control'), 'no-store');
+    const rotatedJwks = await rotatedJwksRes.json();
     assert.deepEqual(rotatedJwks.keys.map(key => key.kid), [nextKeys.kid]);
-    const storedKids = pass.sqlite.prepare('SELECT kid FROM dinkuskit_jwks').all().map(row => row.kid);
-    assert.deepEqual(storedKids, [nextKeys.kid]);
 
-    // A fresh pass forged with the compromised old private key is also rejected.
-    const forged = await signServicePass({
-      subject: 'pass-owner-business', siteId: commerce.site_id, audience: 'dinkuskit', scope: 'commerce:settings',
-      privateJwkJson: JSON.stringify(initialPrivate),
-      pass: { issuer: ISSUER, paymentsOrigin: pass.env.PAYMENTS_ORIGIN, couponsOrigin: pass.env.COUPONS_ORIGIN, shipOrigin: pass.env.SHIP_ORIGIN },
-    });
-    assert.equal(forged.ok, true);
-    const forgedRes = await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${forged.token}` } });
-    assert.deepEqual([forgedRes.status, await forgedRes.json()], [401, { error: 'invalid_pass' }]);
+    // A fresh pass forged with the compromised old private key (or the foreign D1 key) is also rejected.
+    for (const staleKey of [initialPrivate, foreignKeys.privateJwk]) {
+      const forged = await signServicePass({
+        subject: 'pass-owner-business', siteId: commerce.site_id, audience: 'dinkuskit', scope: 'commerce:settings',
+        privateJwkJson: JSON.stringify(staleKey),
+        pass: { issuer: ISSUER, paymentsOrigin: pass.env.PAYMENTS_ORIGIN, couponsOrigin: pass.env.COUPONS_ORIGIN, shipOrigin: pass.env.SHIP_ORIGIN },
+      });
+      assert.equal(forged.ok, true);
+      const forgedRes = await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${forged.token}` } });
+      assert.deepEqual([forgedRes.status, await forgedRes.json()], [401, { error: 'invalid_pass' }]);
+    }
 
     // Fresh passes minted under the rotated key verify and succeed.
     const newPass = (await (await pass.call('/api/store-passes', {
@@ -703,6 +750,18 @@ test('security regression 3: self-hosted Commerce callback mismatch never falls 
       }),
     });
     assert.deepEqual([unsetRes.status, await unsetRes.json()], [400, { error: 'invalid_callback' }]);
+
+    // R1-5: SELF_HOSTED_COMMERCE_CALLBACK with bare ?, bare #, or non-canonical spelling fails config validation closed.
+    for (const badCallback of [
+      `${SELF_HOSTED_COMMERCE_CALLBACK}?`,
+      `${SELF_HOSTED_COMMERCE_CALLBACK}#`,
+      `${SELF_HOSTED_COMMERCE_CALLBACK}?a=1`,
+      `https://STORE.EXAMPLE.TEST${COMMERCE.callback}`,
+    ]) {
+      pass.env.SELF_HOSTED_COMMERCE_CALLBACK = badCallback;
+      const badCfgRes = await pass.call('/.well-known/jwks.json');
+      assert.deepEqual([badCfgRes.status, await badCfgRes.json()], [503, { error: 'pass_service_not_configured' }], badCallback);
+    }
   } finally { pass.close(); }
 });
 
@@ -782,17 +841,20 @@ test('security regression 5: readLimited enforces 8192 UTF-8 bytes on streamed b
   } finally { pass.close(); }
 });
 
-test('security regression 6: empty {} or malformed signing key fails config validation and Commerce token exchange enforces a valid signing key', async () => {
+test('security regression 6: empty {}, malformed, or mismatched-component signing key fails config validation and Commerce token exchange enforces a valid signing key', async () => {
   const pass = await boot();
   try {
     const validKey = pass.env.MERCHANT_JWT_PRIVATE_JWK;
-    for (const badJwk of ['{}', '{"kty":"EC","crv":"P-256","x":"bad","y":"bad","d":"bad","kid":"k1"}', 'not-json']) {
+    const keyA = await createLocalTestKeys();
+    const keyB = await createLocalTestKeys();
+    const mismatchedPrivateJwk = JSON.stringify({ ...keyA.privateJwk, d: keyB.privateJwk.d });
+    for (const badJwk of ['{}', '{"kty":"EC","crv":"P-256","x":"bad","y":"bad","d":"bad","kid":"k1"}', mismatchedPrivateJwk, 'not-json']) {
       pass.env.MERCHANT_JWT_PRIVATE_JWK = badJwk;
       const res = await pass.call('/.well-known/jwks.json');
       assert.deepEqual([res.status, await res.json()], [503, { error: 'pass_service_not_configured' }], badJwk);
     }
 
-    // Restore valid key to create and approve a Commerce connection, then invoke exchangeStoreConnectionToken with {} and undefined.
+    // Restore valid key to create and approve a Commerce connection, then invoke exchangeStoreConnectionToken with {}, mismatched EC key, and undefined.
     pass.env.MERCHANT_JWT_PRIVATE_JWK = validKey;
     const commerce = connectBody(COMMERCE);
     const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
@@ -806,14 +868,16 @@ test('security regression 6: empty {} or malformed signing key fails config vali
       proofPath: '/_emdash/api/plugins/r_selfhostedcomm01/store-proof', audience: 'dinkuskit', scope: 'store:key',
       plugin: 'commerce', grants: false, registersStore: true, turnsOn: false,
     }];
-    const badExchange = await exchangeStoreConnectionToken({
-      db: pass.env.MERCHANT_DB,
-      body: { client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier },
-      jwtPrivateJwk: '{}',
-      proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
-      extraRegistered,
-    });
-    assert.deepEqual([badExchange.status, await badExchange.json()], [503, { error: 'invalid_signing_key' }]);
+    for (const badExchangeJwk of ['{}', mismatchedPrivateJwk]) {
+      const badExchange = await exchangeStoreConnectionToken({
+        db: pass.env.MERCHANT_DB,
+        body: { client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier },
+        jwtPrivateJwk: badExchangeJwk,
+        proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
+        extraRegistered,
+      });
+      assert.deepEqual([badExchange.status, await badExchange.json()], [503, { error: 'invalid_signing_key' }]);
+    }
     const missingExchange = await exchangeStoreConnectionToken({
       db: pass.env.MERCHANT_DB,
       body: { client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier },

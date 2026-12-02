@@ -59,20 +59,25 @@ export async function validateSigningKey(privateJwkJson: string | undefined): Pr
     const privateJwk = parsed as JWK;
     const fields = signingKeyFields(privateJwk);
     if (!fields) return { ok: false, reason: 'invalid' };
-    await crypto.subtle.importKey(
+    const privateKey = await crypto.subtle.importKey(
       'jwk',
       { kty: 'EC', crv: 'P-256', x: privateJwk.x, y: privateJwk.y, d: privateJwk.d },
       { name: 'ECDSA', namedCurve: 'P-256' },
       false,
       ['sign'],
     );
-    await crypto.subtle.importKey(
+    const publicKey = await crypto.subtle.importKey(
       'jwk',
       { kty: 'EC', crv: 'P-256', x: privateJwk.x, y: privateJwk.y },
       { name: 'ECDSA', namedCurve: 'P-256' },
       false,
       ['verify'],
     );
+    const probe = new Uint8Array([1]);
+    const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, probe);
+    if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, publicKey, signature, probe)) {
+      return { ok: false, reason: 'invalid' };
+    }
     await importJWK(privateJwk, 'ES256');
     return { ok: true, kid: fields.kid, publicJwk: fields.publicJwk };
   } catch {

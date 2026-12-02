@@ -1100,7 +1100,7 @@ test('security regression R2-1..R2-5: issuer-scoped org isolation, atomic bootst
       pull(controller) {
         if (!pulledInStream) {
           pulledInStream = true;
-          // Commit a 2nd organization only after handlePassService begins streaming the body.
+          // Commit a 2nd organization only when readLimited actually pulls the stream body.
           const now = Math.floor(Date.now() / 1000);
           prod.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('race-user', 'Race', 'race@example.test', now, now);
           prod.sqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('race-user', 'race-person', now, now);
@@ -1111,7 +1111,8 @@ test('security regression R2-1..R2-5: issuer-scoped org isolation, atomic bootst
           controller.close();
         }
       },
-    });
+    }, { highWaterMark: 0 });
+    assert.equal(pulledInStream, false, 'highWaterMark: 0 must defer pull() until readLimited calls reader.read()');
     assert.equal(prod.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 1, 'must still be single-org before handlePassService starts');
     const racingTokenRes = await handlePassService(
       new Request(`${ISSUER}/api/store-connections/token`, { method: 'POST', body: racingStream, duplex: 'half' }),
@@ -1152,9 +1153,16 @@ test('security regression R2-1..R2-5: issuer-scoped org isolation, atomic bootst
         return baseDb.batch(queries);
       },
     };
+    const raceReceipt = {
+      version: 2, connection_id: started.connection_id, challenge: started.challenge, client_id: commerce.request.client_id,
+      service: commerce.request.service, site_id: started.site_id, site_origin: STORE, callback_uri: commerce.request.callback_uri,
+      code_challenge: commerce.request.code_challenge, expires_at: started.expires_at,
+    };
     const raceConsent = await handlePassService(new Request(`${ISSUER}/api/store-connections/consent`, {
       method: 'POST', headers: atomic.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
-    }), { ...atomic.env, MERCHANT_DB: racingDb });
+    }), { ...atomic.env, MERCHANT_DB: racingDb }, {
+      proofFetch: async () => ({ ok: true, transport: 'simulation', receipt: raceReceipt }),
+    });
     assert.deepEqual([raceConsent.status, await raceConsent.json()], [403, { error: 'owner_unavailable' }]);
     assert.equal(injected, true);
     assert.deepEqual(
@@ -1216,13 +1224,23 @@ test('security regression R3-1..R3-4: non-merchant D1 refusal, invalid GET conne
       headers: { authorization: `Bearer ${stagingEnv.PASS_OWNER_TOKEN}` },
       body: JSON.stringify({ connection_id: 'nonexistent-conn', action: 'approve' }),
     }), stagingEnv);
-    assert.deepEqual([stagingUnknown.status, await stagingUnknown.json()], [404, { error: 'unknown_connection' }]);
+    assert.deepEqual([stagingUnknown.status, await stagingUnknown.json()], [403, { error: 'owner_unavailable' }]);
     const stagingMismatch = await handlePassService(new Request('https://staging-passes.example.test/api/store-connections/consent', {
       method: 'POST',
       headers: { authorization: `Bearer ${stagingEnv.PASS_OWNER_TOKEN}` },
       body: JSON.stringify({ connection_id: prodPending.connection_id, action: 'approve' }),
     }), stagingEnv);
-    assert.deepEqual([stagingMismatch.status, await stagingMismatch.json()], [400, { error: 'invalid_client' }]);
+    assert.deepEqual([stagingMismatch.status, await stagingMismatch.json()], [403, { error: 'owner_unavailable' }]);
+    // R4-1: Staging starting its own Connect on an ownerless D1 that already has production's pending connection fails closed.
+    const stagingConnect = {
+      protocol_version: 2, client_id: COMMERCE.client_id, service: COMMERCE.service,
+      site_origin: 'https://staging-store.example.test', callback_uri: stagingEnv.SELF_HOSTED_COMMERCE_CALLBACK,
+      code_challenge: createHash('sha256').update(randomBytes(32).toString('base64url')).digest('base64url'), code_challenge_method: 'S256',
+    };
+    const stagingStartRes = await handlePassService(new Request('https://staging-passes.example.test/api/store-connections', {
+      method: 'POST', body: JSON.stringify(stagingConnect),
+    }), stagingEnv);
+    assert.deepEqual([stagingStartRes.status, await stagingStartRes.json()], [403, { error: 'owner_unavailable' }]);
     // Staging settings POST on uninitialized D1 must NEVER bootstrap an org.
     const stagingSettings = await handlePassService(new Request('https://staging-passes.example.test/api/commerce-settings', {
       method: 'POST',
@@ -1231,6 +1249,22 @@ test('security regression R3-1..R3-4: non-merchant D1 refusal, invalid GET conne
     }), stagingEnv);
     assert.deepEqual([stagingSettings.status, await stagingSettings.json()], [403, { error: 'owner_unavailable' }]);
     assert.equal(uninit.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 0, 'staging must leave uninitialized D1 with 0 orgs');
+
+    // R4-1: Deny on an ownerless D1 denies the connection WITHOUT bootstrapping an org, and failed proof on Approve leaves 0 orgs.
+    const denyTarget = connectBody(COMMERCE);
+    const denyPending = await (await uninit.call('/api/store-connections', { method: 'POST', body: JSON.stringify(denyTarget.request) })).json();
+    const deniedRes = await uninit.call('/api/store-connections/consent', {
+      method: 'POST', headers: uninit.owner, body: JSON.stringify({ connection_id: denyPending.connection_id, action: 'deny' }),
+    });
+    assert.deepEqual([deniedRes.status, await deniedRes.json()], [200, { approved: false }]);
+    assert.equal(uninit.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 0, 'deny must never bootstrap an organization');
+    const failedProofTarget = connectBody(COMMERCE);
+    const failedProofPending = await (await uninit.call('/api/store-connections', { method: 'POST', body: JSON.stringify(failedProofTarget.request) })).json();
+    const failedProofRes = await handlePassService(new Request(`${ISSUER}/api/store-connections/consent`, {
+      method: 'POST', headers: uninit.owner, body: JSON.stringify({ connection_id: failedProofPending.connection_id, action: 'approve' }),
+    }), uninit.env, { proofFetch: async () => ({ ok: false, reason: 'proof_unavailable', transport: 'simulation' }) });
+    assert.deepEqual([failedProofRes.status, await failedProofRes.json()], [403, { error: 'proof_unavailable' }]);
+    assert.equal(uninit.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 0, 'failed proof must never bootstrap an organization');
 
     // Production can still approve its pending store cleanly!
     assert.equal((await uninit.call('/api/store-connections/consent', {
@@ -1296,4 +1330,108 @@ test('security regression R3-1..R3-4: non-merchant D1 refusal, invalid GET conne
     assert.deepEqual([foreignCancelRes.status, await foreignCancelRes.json()], [403, { error: 'owner_unavailable' }]);
     assert.equal(uninit.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_plugin_key WHERE site_id = ?').get('mid-site').count, 1, 'foreign plugin key must remain untouched');
   } finally { uninit.close(); }
+});
+
+test('security regression R4-2..R4-6: acf_orders wildcard refusal, atomic key+grant pass check, atomic readPaymentsBinding org fence, and SQLite live-clock redemption deadline', async () => {
+  // R4-2: Foreign D1 whose sole table is acf_orders (matches SQLite LIKE '_cf_%' wildcard!) must NOT be migrated.
+  const acfSqlite = new Database(':memory:');
+  acfSqlite.exec('CREATE TABLE acf_orders (id TEXT PRIMARY KEY)');
+  const acfPass = await boot(acfSqlite);
+  try {
+    const res = await acfPass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+    assert.deepEqual([res.status, await res.json()], [403, { error: 'owner_unavailable' }]);
+    const tables = acfSqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all().map(row => row.name);
+    assert.deepEqual(tables, ['acf_orders'], 'acf_orders foreign D1 must never receive merchant migrations');
+  } finally { acfPass.close(); }
+
+  // R4-3 & R4-4: Atomic key+grant check in issueStorePass + atomic single-org fence in readPaymentsBinding.
+  const pass = await boot();
+  try {
+    const connect = async install => {
+      const body = connectBody(install);
+      const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(body.request) })).json();
+      pass.remember(started, body.request);
+      assert.equal((await pass.call('/api/store-connections/consent', {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+      })).status, 200);
+      return (await pass.call('/api/store-connections/token', {
+        method: 'POST', body: JSON.stringify({ client_id: install.client_id, connection_id: started.connection_id, code_verifier: body.verifier }),
+      })).json();
+    };
+    const commerce = await connect(COMMERCE);
+    await connect(PAYMENTS);
+    assert.equal((await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
+      body: JSON.stringify({ site_id: commerce.site_id, shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
+    })).status, 200);
+
+    // R4-3: Replace Commerce key and enable Ship between rate-limit UPDATE and store/grant SELECT in issueStorePass.
+    const { issueStorePass } = await import('../src/account/store-passes.ts');
+    const baseDb = pass.env.MERCHANT_DB;
+    let swapped = false;
+    const swapDb = {
+      prepare(sql) {
+        const q = baseDb.prepare(sql);
+        if (!swapped && sql.includes('FROM dinkuskit_store_identity i') && sql.includes('JOIN dinkuskit_plugin_key k')) {
+          swapped = true;
+          const now = Math.floor(Date.now() / 1000);
+          pass.sqlite.prepare("UPDATE dinkuskit_plugin_key SET key_hash = ? WHERE site_id = ? AND plugin = 'commerce'")
+            .run(sha256Hex(`dk_store_${'r'.repeat(43)}`), commerce.site_id);
+          pass.sqlite.prepare("INSERT OR REPLACE INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at) VALUES (?, 'ship', 0, ?, NULL)")
+            .run(commerce.site_id, now);
+        }
+        return q;
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const ownerOrg = pass.sqlite.prepare('SELECT organization_id, authority_subject FROM dinkuskit_organization').get();
+    const swappedRes = await issueStorePass({
+      db: swapDb,
+      authorization: `Bearer ${commerce.store_key}`,
+      body: { site_id: commerce.site_id, scope: 'ship:orders', audience: 'dinkus-ship' },
+      privateJwkJson: pass.env.MERCHANT_JWT_PRIVATE_JWK,
+      pass: { issuer: ISSUER, paymentsOrigin: pass.env.PAYMENTS_ORIGIN, couponsOrigin: pass.env.COUPONS_ORIGIN, shipOrigin: pass.env.SHIP_ORIGIN },
+      expectedSubject: ownerOrg.authority_subject,
+      expectedOrganizationId: ownerOrg.organization_id,
+    });
+    assert.equal(swapped, true);
+    assert.deepEqual([swappedRes.status, await swappedRes.json()], [401, { error: 'invalid_store_key' }]);
+
+    // Restore original Commerce key to mint a commerce:settings pass for R4-4.
+    pass.sqlite.prepare("UPDATE dinkuskit_plugin_key SET key_hash = ? WHERE site_id = ? AND plugin = 'commerce'")
+      .run(sha256Hex(commerce.store_key), commerce.site_id);
+    const settingsPass = (await (await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${commerce.store_key}` },
+      body: JSON.stringify({ site_id: commerce.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
+    })).json()).access_token;
+
+    // R4-4: Commit a 2nd organization right before readPaymentsBinding's grant query -> 403 owner_unavailable & 0 fetchStatus calls.
+    let statusCalls = 0;
+    let orgInjectedBeforeGrant = false;
+    const grantRaceDb = {
+      prepare(sql) {
+        if (!orgInjectedBeforeGrant && sql.includes('FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i')) {
+          orgInjectedBeforeGrant = true;
+          const now = Math.floor(Date.now() / 1000);
+          pass.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('grant-race-u', 'Race', 'grant-race@example.test', now, now);
+          pass.sqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('grant-race-u', 'grant-race-p', now, now);
+          pass.sqlite.prepare(`INSERT INTO dinkuskit_organization
+            (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+            VALUES (?, ?, 'active', ?, ?, 'admitted', ?, ?, ?)`).run('grant-race-org', 'Race Org', 'grant-race-u', 'grant-race-b', 'grant-race-u', now, now);
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const settingsRaceRes = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, { headers: { authorization: `Bearer ${settingsPass}` } }),
+      { ...pass.env, MERCHANT_DB: grantRaceDb },
+      { fetchStatus: async () => { statusCalls += 1; return { status: 200, body: {} }; } },
+    );
+    assert.equal(orgInjectedBeforeGrant, true);
+    assert.deepEqual([settingsRaceRes.status, await settingsRaceRes.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(statusCalls, 0, 'Payments /v1/status must never be called when a 2nd org commits before grant check');
+  } finally { pass.close(); }
 });

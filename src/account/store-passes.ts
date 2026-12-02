@@ -306,14 +306,21 @@ export async function issueStorePass(input: {
   const storeScopeGuard = scoped
     ? ` AND i.account_subject = ? AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ? AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
     : '';
+  // Atomically verify this exact key is still current alongside store, business, and service-grant state.
   const store = await input.db.prepare(`SELECT i.account_subject, i.site_origin, g.revoked, g.revoked_by,
       ${STORE_ACTIVE} AS store_active
     FROM dinkuskit_store_identity i
+    JOIN dinkuskit_plugin_key k ON k.site_id = i.site_id AND k.key_hash = ? AND k.plugin = ?
     LEFT JOIN dinkuskit_service_grant g ON g.site_id = i.site_id AND g.service = ?
     WHERE i.site_id = ?${storeScopeGuard}`)
-    .bind(service?.service ?? '', used.site_id, ...(scoped ? [input.expectedSubject!, input.expectedOrganizationId!] : []))
+    .bind(hash, used.plugin, service?.service ?? '', used.site_id, ...(scoped ? [input.expectedSubject!, input.expectedOrganizationId!] : []))
     .first<{ account_subject: string; site_origin: string; revoked: number | null; revoked_by: string | null; store_active: number }>();
-  if (!store) return scoped ? json(403, { error: 'owner_unavailable' }) : json(403, { error: 'store_suspended' });
+  if (!store) {
+    const stillCurrent = await input.db.prepare('SELECT 1 AS yes FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?')
+      .bind(hash, used.site_id, used.plugin).first<{ yes: number }>();
+    if (!stillCurrent) return json(401, { error: 'invalid_store_key' });
+    return scoped ? json(403, { error: 'owner_unavailable' }) : json(403, { error: 'store_suspended' });
+  }
   if (Number(store.store_active) !== 1) return json(403, { error: 'store_suspended' });
   if (service && store.revoked === 1 && store.revoked_by === 'operator') return json(403, { error: 'service_cut_off' });
   if (service && store.revoked !== 0) return json(403, { error: 'service_not_enabled' });

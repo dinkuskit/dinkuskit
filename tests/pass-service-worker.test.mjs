@@ -266,8 +266,16 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
         },
     });
     // Restarting the upgraded bundled Worker over the persisted D1 database
-    // preserves existing connections, keys and settings byte-identical.
+    // preserves existing connections, keys and settings byte-identical across D1-backed access.
     assert.equal((await call('/.well-known/jwks.json')).status, 200);
+    const restartedLookup = await call('/api/store-connections/lookup', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol_version: 2, client_id: COMMERCE.client_id, service: COMMERCE.service,
+        site_origin: STORE, callback_uri: SELF_HOSTED_COMMERCE_CALLBACK,
+      }),
+    });
+    assert.deepEqual([restartedLookup.status, await restartedLookup.json()], [200, { finish_setup: true }]);
     const afterRestart = await snapshotD1(mf);
     logRedactedSnapshot('bundled worker after persisted restart', afterRestart);
     assert.deepEqual(afterRestart.counts, beforeRestart.counts, 'restart must not add or drop authority rows');

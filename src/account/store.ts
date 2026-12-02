@@ -266,7 +266,8 @@ export async function redeemStoreConnection(db: D1Database, input: {
     : '';
   const orgMatch = input.expectedOrganizationId ? ' AND o.organization_id = ?' : '';
   const redeem = db.prepare(`UPDATE dinkuskit_store_connection SET status = 'redeemed', redeemed_at = ?
-    WHERE connection_id = ? AND status = 'approved' AND protocol_version = 2 AND account_subject = ? AND service = ? AND site_id = ? AND site_origin = ? AND expires_at > ?${orgScope}
+    WHERE connection_id = ? AND status = 'approved' AND protocol_version = 2 AND account_subject = ? AND service = ? AND site_id = ? AND site_origin = ?
+      AND expires_at > ? AND expires_at > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)${orgScope}
       AND EXISTS (SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
         JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
         WHERE o.authority_subject = ?${orgMatch} AND o.status = 'active' AND o.admission_status <> 'pending_operator' AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active')
@@ -294,7 +295,12 @@ export async function redeemStoreConnection(db: D1Database, input: {
       return 'owner_unavailable';
     }
   }
-  if (row && Date.now() > row.expiresAt) return 'expired_token';
+  if (row) {
+    const expiredRow = await db
+      .prepare("SELECT CASE WHEN ? <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) THEN 1 ELSE 0 END AS expired")
+      .bind(row.expiresAt).first<{ expired: number }>();
+    if (Date.now() >= row.expiresAt || Number(expiredRow?.expired ?? 0) === 1) return 'expired_token';
+  }
   return 'not_approved';
 }
 export async function listPublicJwks(db: D1Database): Promise<{ keys: JsonWebKey[] }> {

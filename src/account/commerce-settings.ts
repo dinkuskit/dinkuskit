@@ -39,6 +39,8 @@ export async function loadCommerceSettings(db: D1Database, siteId: string): Prom
 export async function saveCommerceSettings(db: D1Database, input: {
   subject: string; siteId: string; organizationId: string; actorUserId: string; choices: CommerceChoices;
   section?: 'shipping' | 'payments';
+  /** When true (self-hosted pass service), atomically requires dinkuskit_organization to hold only this single organization. */
+  singleOrganization?: boolean;
 }): Promise<CommerceSettings | null> {
   const { shippingMode, live } = input.choices;
   const shippingMinor = shippingMode === 'free' ? 0 : input.choices.shippingMinor;
@@ -54,6 +56,7 @@ export async function saveCommerceSettings(db: D1Database, input: {
       shipping_mode = excluded.shipping_mode, shipping_minor = excluded.shipping_minor,
       shipping_free_over_minor = excluded.shipping_free_over_minor,`;
   const paymentsUpdate = input.section === 'shipping' ? '' : 'live = excluded.live,';
+  const singleOrgGuard = input.singleOrganization ? ' AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1' : '';
   const result = await db.prepare(`INSERT INTO dinkuskit_commerce_settings
       (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at)
     SELECT ?, ?, ?, ?, 1, ?, ?, ? WHERE EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?)
@@ -61,7 +64,7 @@ export async function saveCommerceSettings(db: D1Database, input: {
         JOIN dinkuskit_organization o ON o.organization_id = m.organization_id
         JOIN dinkuskit_user_selection s ON s.user_id = m.user_id AND s.organization_id = m.organization_id
         WHERE m.organization_id = ? AND m.user_id = ? AND m.role = 'owner' AND m.status = 'active'
-          AND a.disabled = 0 AND o.status = 'active' AND o.authority_subject = ?)
+          AND a.disabled = 0 AND o.status = 'active' AND o.authority_subject = ?${singleOrgGuard})
     ON CONFLICT(site_id) DO UPDATE SET
       ${shippingUpdate}
       ${paymentsUpdate}
@@ -78,7 +81,7 @@ export type PaymentsBinding =
 export type PaymentsStatusFetch = (input: { url: string; token: string; siteId: string }) => Promise<{ status: number; body: unknown }>;
 export type PaymentsBindingResult =
   | { ok: true; binding: PaymentsBinding }
-  | { ok: false; reason: 'payments_not_connected' | 'payments_not_set_up' | 'payments_unreachable' | 'signing_unavailable' };
+  | { ok: false; reason: 'payments_not_connected' | 'payments_not_set_up' | 'payments_unreachable' | 'signing_unavailable' | 'owner_unavailable' };
 
 /** Reads the store's Payments account from Payments' own status, with a payments:admin pass this site signs. */
 async function fetchPaymentsStatus(input: { url: string; token: string; siteId: string }): Promise<{ status: number; body: unknown }> {
@@ -100,10 +103,32 @@ async function fetchPaymentsStatus(input: { url: string; token: string; siteId: 
 export async function readPaymentsBinding(input: {
   db: D1Database; subject: string; siteId: string; privateJwkJson?: string; fetchStatus?: PaymentsStatusFetch;
   pass?: PassServiceConfig;
+  /** When set (self-hosted pass service), atomically verifies single-org ownership before signing a payments:admin pass. */
+  expectedOrganizationId?: string;
 }): Promise<PaymentsBindingResult> {
-  const grant = await input.db.prepare(`SELECT g.revoked FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i ON i.site_id = g.site_id
-    WHERE g.site_id = ? AND g.service = 'payments' AND i.account_subject = ?`).bind(input.siteId, input.subject).first<{ revoked: number }>();
-  if (!grant || grant.revoked !== 0) return { ok: false, reason: 'payments_not_connected' };
+  if (input.expectedOrganizationId) {
+    const grant = await input.db.prepare(`SELECT g.revoked,
+        EXISTS (
+          SELECT 1 FROM dinkuskit_organization o
+          JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+          JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+          WHERE o.organization_id = ? AND o.authority_subject = i.account_subject
+            AND o.status = 'active' AND o.admission_status <> 'pending_operator'
+            AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'
+            AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+        ) AS org_valid
+      FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i ON i.site_id = g.site_id
+      WHERE g.site_id = ? AND g.service = 'payments' AND i.account_subject = ?`)
+      .bind(input.expectedOrganizationId, input.siteId, input.subject)
+      .first<{ revoked: number; org_valid: number }>();
+    if (!grant) return { ok: false, reason: 'payments_not_connected' };
+    if (Number(grant.org_valid) !== 1) return { ok: false, reason: 'owner_unavailable' };
+    if (grant.revoked !== 0) return { ok: false, reason: 'payments_not_connected' };
+  } else {
+    const grant = await input.db.prepare(`SELECT g.revoked FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i ON i.site_id = g.site_id
+      WHERE g.site_id = ? AND g.service = 'payments' AND i.account_subject = ?`).bind(input.siteId, input.subject).first<{ revoked: number }>();
+    if (!grant || grant.revoked !== 0) return { ok: false, reason: 'payments_not_connected' };
+  }
   const issued = await prepareServiceAccess({ subject: input.subject, siteId: input.siteId, service: 'payments', privateJwkJson: input.privateJwkJson, backdateSeconds: 2, pass: input.pass });
   if (!issued.ok) return { ok: false, reason: 'signing_unavailable' };
   if (!input.pass) await persistPublicJwk(input.db, issued.kid, issued.publicJwk);
@@ -234,8 +259,14 @@ export async function serveCommerceSettings(input: {
   if (!store) return refuse(401, 'invalid_pass');
   const settings = await loadCommerceSettings(input.db, siteId);
   if (!settings) return refuse(409, 'commerce_not_set_up');
-  const payments = await readPaymentsBinding({ db: input.db, subject, siteId, privateJwkJson: input.privateJwkJson, fetchStatus: input.fetchStatus, pass: input.pass });
-  if (!payments.ok) return refuse(payments.reason === 'signing_unavailable' || payments.reason === 'payments_unreachable' ? 503 : 409, payments.reason);
+  const payments = await readPaymentsBinding({
+    db: input.db, subject, siteId, privateJwkJson: input.privateJwkJson, fetchStatus: input.fetchStatus, pass: input.pass,
+    expectedOrganizationId: input.expectedOrganizationId,
+  });
+  if (!payments.ok) {
+    if (payments.reason === 'owner_unavailable') return refuse(403, 'owner_unavailable');
+    return refuse(payments.reason === 'signing_unavailable' || payments.reason === 'payments_unreachable' ? 503 : 409, payments.reason);
+  }
   try {
     return answer(200, checkoutSettingsJson({
       registration: input.registration, siteId, siteOrigin: store.siteOrigin, binding: payments.binding, settings,

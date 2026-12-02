@@ -2673,3 +2673,146 @@ test('security regression R9-1..R9-4: supersede older approved reconnect, same-i
     assert.deepEqual(objs, [{ type: 'view', name: 'raced_view' }], 'raced view must roll back dinkuskit_pass_service_owner cleanly');
   } finally { racedViewPass.close(); }
 });
+
+test('security regression R10-1..R10-4: pre-rollout approved reconnect ordering, spoofed owner view rejection, monotonic SQLite rate-limit bucket, and claim recheck after foreign registration', async () => {
+  const { MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
+  const { claimPendingConnection } = await import('../src/account/store.ts');
+
+  // R10-1 & R10-3 on a real self-hosted pass service.
+  const pass = await boot();
+  try {
+    const init = connectBody(COMMERCE);
+    const initStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(init.request) })).json();
+    pass.remember(initStart, init.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: initStart.connection_id, action: 'approve' }),
+    })).status, 200);
+    const initKey = (await (await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: initStart.connection_id, code_verifier: init.verifier }),
+    })).json()).store_key;
+    const ownerRow = pass.sqlite.prepare('SELECT organization_id, authority_subject FROM dinkuskit_organization').get();
+
+    // R10-1: Seed two pre-rollout already-approved reconnects created after the initial connection.
+    const older = connectBody(COMMERCE);
+    const newer = connectBody(COMMERCE);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const nowMs = Date.now();
+    pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET consented_at = ?, redeemed_at = ? WHERE connection_id = ?')
+      .run(nowSec - 10, nowSec - 10, initStart.connection_id);
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES ('pre-older', ?, 'commerce', ?, ?, ?, ?, 'chal-o', 2, ?, 5, 'approved', ?, ?, NULL, ?, ?)`)
+      .run(COMMERCE.client_id, initStart.site_id, STORE, older.request.callback_uri, older.request.code_challenge,
+        nowMs + 120_000, ownerRow.authority_subject, nowSec - 5, nowSec - 5, ownerRow.organization_id);
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES ('pre-newer', ?, 'commerce', ?, ?, ?, ?, 'chal-n', 2, ?, 5, 'approved', ?, ?, NULL, ?, ?)`)
+      .run(COMMERCE.client_id, initStart.site_id, STORE, newer.request.callback_uri, newer.request.code_challenge,
+        nowMs + 125_000, ownerRow.authority_subject, nowSec, nowSec, ownerRow.organization_id);
+
+    // Older approval cannot redeem while newer approval exists.
+    const olderBeforeNewer = await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: 'pre-older', code_verifier: older.verifier }),
+    });
+    assert.deepEqual([olderBeforeNewer.status, await olderBeforeNewer.json()], [400, { error: 'invalid_grant' }]);
+
+    // Newer approval redeems cleanly and atomically supersedes pre-older.
+    const newerRedeem = await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: 'pre-newer', code_verifier: newer.verifier }),
+    });
+    assert.equal(newerRedeem.status, 200);
+    const newerKey = (await newerRedeem.json()).store_key;
+    assert.equal(
+      pass.sqlite.prepare("SELECT status FROM dinkuskit_store_connection WHERE connection_id = 'pre-older'").get().status,
+      'denied',
+    );
+    // Even if another older pre-rollout approved row stayed 'approved' with the same consented_at second and earlier expires_at, it still cannot redeem after pre-newer.
+    const olderSameSec = connectBody(COMMERCE);
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES ('pre-older-same-sec', ?, 'commerce', ?, ?, ?, ?, 'chal-os', 2, ?, 5, 'approved', ?, ?, NULL, ?, ?)`)
+      .run(COMMERCE.client_id, initStart.site_id, STORE, olderSameSec.request.callback_uri, olderSameSec.request.code_challenge,
+        nowMs + 121_000, ownerRow.authority_subject, nowSec, nowSec, ownerRow.organization_id);
+    const olderAfterNewer = await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: 'pre-older-same-sec', code_verifier: olderSameSec.verifier }),
+    });
+    assert.deepEqual([olderAfterNewer.status, await olderAfterNewer.json()], [400, { error: 'invalid_grant' }]);
+    // Live key from newer reconnect remains active (not overwritten!).
+    assert.equal((await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${newerKey}` },
+      body: JSON.stringify({ site_id: initStart.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
+    })).status, 200);
+    assert.notEqual(newerKey, initKey);
+
+    // R10-3: Monotonic SQLite minute bucket never rewinds window_start or resets window_count.
+    const { STORE_PASS_LIMIT_PER_MINUTE } = await import('../src/account/config.ts');
+    const futureMinute = Math.floor(Date.now() / 60_000) + 5;
+    pass.sqlite.prepare("UPDATE dinkuskit_plugin_key SET window_start = ?, window_count = ? WHERE site_id = ? AND plugin = 'commerce'")
+      .run(futureMinute, STORE_PASS_LIMIT_PER_MINUTE, initStart.site_id);
+    const limited = await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${newerKey}` },
+      body: JSON.stringify({ site_id: initStart.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
+    });
+    assert.deepEqual([limited.status, await limited.json()], [429, { error: 'rate_limited' }]);
+    assert.deepEqual(
+      pass.sqlite.prepare("SELECT window_start, window_count FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = 'commerce'").get(initStart.site_id),
+      { window_start: futureMinute, window_count: STORE_PASS_LIMIT_PER_MINUTE + 1 },
+      'window_start must never rewind and window_count must not reset',
+    );
+
+    // R10-2: Racing view named dinkuskit_pass_service_owner returning the exact expected org ID is rejected.
+    const spoofSqlite = new Database(':memory:');
+    const spoofPass = await boot(spoofSqlite);
+    try {
+      const baseDb = spoofPass.env.MERCHANT_DB;
+      let viewInjected = false;
+      const spoofDb = {
+        prepare(sql) {
+          const q = baseDb.prepare(sql);
+          if (!viewInjected && sql.includes('CREATE TABLE dinkuskit_pass_service_owner')) {
+            viewInjected = true;
+            spoofSqlite.exec(
+              `CREATE VIEW dinkuskit_pass_service_owner AS SELECT 1 AS singleton, '${ownerRow.organization_id}' AS organization_id`,
+            );
+          }
+          return q;
+        },
+        batch: queries => baseDb.batch(queries),
+      };
+      const spoofRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        { ...spoofPass.env, MERCHANT_DB: spoofDb },
+      );
+      assert.equal(viewInjected, true);
+      assert.deepEqual([spoofRes.status, await spoofRes.json()], [403, { error: 'owner_unavailable' }]);
+      const tables = spoofSqlite
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all();
+      assert.deepEqual(tables, [], 'spoofed owner view must never trigger merchant migrations');
+    } finally { spoofPass.close(); }
+  } finally { pass.close(); }
+
+  // R10-4: claimPendingConnection returns null if another org registered the origin after an earlier claim.
+  const claimSqlite = new Database(':memory:');
+  claimSqlite.pragma('foreign_keys = ON');
+  for (const migration of MERCHANT_MIGRATIONS) claimSqlite.exec(migration.sql);
+  const claimDb = wrapDb(claimSqlite);
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    claimSqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES ('claim-recheck', 'dinkus-commerce', 'commerce', 'site-x', 'https://claim-x.example.test',
+        'https://claim-x.example.test/_emdash/admin/plugins/r_comm00000000001/settings', ?, 'chal-x', 2,
+        ?, 5, 'pending', NULL, NULL, NULL, ?, NULL)`)
+      .run(createHash('sha256').update('c'.repeat(43)).digest('base64url'), Date.now() + 60_000, nowSec);
+    assert.ok(await claimPendingConnection(claimDb, 'claim-recheck', 'biz-b'));
+    // Another business registers the origin after biz-b's earlier claim.
+    claimSqlite.prepare('INSERT INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at) VALUES (?, ?, ?, ?)')
+      .run('site-other', 'https://claim-x.example.test', 'biz-a', nowSec);
+    assert.equal(await claimPendingConnection(claimDb, 'claim-recheck', 'biz-b'), null);
+  } finally { claimSqlite.close(); }
+});

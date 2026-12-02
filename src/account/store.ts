@@ -206,7 +206,7 @@ export async function loadStoreConnection(db: D1Database, connectionId: string):
   return row ? mapConnection(row) : null;
 }
 export async function claimPendingConnection(db: D1Database, connectionId: string, subject: string): Promise<StoreConnection | null> {
-  await db.prepare(`UPDATE dinkuskit_store_connection SET account_subject = ? WHERE connection_id = ? AND status = 'pending'
+  const result = await db.prepare(`UPDATE dinkuskit_store_connection SET account_subject = ? WHERE connection_id = ? AND status = 'pending'
     AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS} AND protocol_version = 2
     AND (account_subject IS NULL OR account_subject = ?)
     AND (organization_id IS NULL OR organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%')
@@ -215,7 +215,8 @@ export async function claimPendingConnection(db: D1Database, connectionId: strin
       WHERE (si.site_id = dinkuskit_store_connection.site_id OR si.site_origin = dinkuskit_store_connection.site_origin)
         AND si.account_subject <> ?
     )`)
-    .bind(subject, connectionId, Date.now(), subject, subject).run();
+    .bind(subject, connectionId, Date.now(), subject, subject).run() as { meta?: { changes?: number } };
+  if ((result.meta?.changes ?? 0) === 0) return null;
   const row = await loadStoreConnection(db, connectionId);
   return row?.accountSubject === subject ? row : null;
 }
@@ -569,6 +570,23 @@ export async function redeemStoreConnection(db: D1Database, input: {
   const redeem = db.prepare(`UPDATE dinkuskit_store_connection SET status = 'redeemed', redeemed_at = ?
     WHERE connection_id = ? AND status = 'approved' AND protocol_version = 2 AND account_subject = ? AND service = ? AND site_id = ? AND site_origin = ?
       AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}${orgScope}
+      AND NOT EXISTS (
+        SELECT 1 FROM dinkuskit_store_connection newer
+        WHERE newer.site_id = dinkuskit_store_connection.site_id
+          AND newer.service = dinkuskit_store_connection.service
+          AND newer.connection_id <> dinkuskit_store_connection.connection_id
+          AND newer.status IN ('approved', 'redeemed')
+          AND (
+            COALESCE(newer.consented_at, 0) > COALESCE(dinkuskit_store_connection.consented_at, 0)
+            OR (
+              COALESCE(newer.consented_at, 0) = COALESCE(dinkuskit_store_connection.consented_at, 0)
+              AND (
+                newer.expires_at > dinkuskit_store_connection.expires_at
+                OR (newer.expires_at = dinkuskit_store_connection.expires_at AND newer.connection_id > dinkuskit_store_connection.connection_id)
+              )
+            )
+          )
+      )
       AND EXISTS (SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
         JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
         WHERE o.authority_subject = ?${orgMatch} AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active')
@@ -586,7 +604,26 @@ export async function redeemStoreConnection(db: D1Database, input: {
     ON CONFLICT(site_id, plugin) DO UPDATE SET key_hash = excluded.key_hash, created_by_user_id = excluded.created_by_user_id,
       created_at = excluded.created_at, last_used_at = NULL, window_start = 0, window_count = 0`)
     .bind(input.siteId, input.key.plugin, input.key.hash, input.key.createdByUserId, nowSeconds());
-  const [result] = await db.batch(key ? [redeem, key] : [redeem]) as { meta?: { changes?: number } }[];
+  // Also supersede any older pre-rollout approved connections for the same (site_id, service) once redeemed.
+  const supersedeOlder = db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied'
+    WHERE site_id = ? AND service = ? AND status = 'approved' AND connection_id <> ?
+      AND EXISTS (SELECT 1 FROM dinkuskit_store_connection c WHERE c.connection_id = ? AND c.status = 'redeemed')
+      AND (
+        COALESCE(consented_at, 0) < COALESCE((SELECT consented_at FROM dinkuskit_store_connection WHERE connection_id = ?), 0)
+        OR (
+          COALESCE(consented_at, 0) = COALESCE((SELECT consented_at FROM dinkuskit_store_connection WHERE connection_id = ?), 0)
+          AND (
+            expires_at < (SELECT expires_at FROM dinkuskit_store_connection WHERE connection_id = ?)
+            OR (expires_at = (SELECT expires_at FROM dinkuskit_store_connection WHERE connection_id = ?) AND connection_id < ?)
+          )
+        )
+      )`)
+    .bind(
+      input.siteId, input.service, input.connectionId,
+      input.connectionId,
+      input.connectionId, input.connectionId, input.connectionId, input.connectionId, input.connectionId,
+    );
+  const [result] = await db.batch(key ? [redeem, key, supersedeOlder] : [redeem, supersedeOlder]) as { meta?: { changes?: number } }[];
   if ((result?.meta?.changes ?? 0) > 0) return 'ok';
   const row = await loadStoreConnection(db, input.connectionId);
   if (row?.status === 'redeemed') return 'already_redeemed';

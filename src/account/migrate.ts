@@ -119,7 +119,9 @@ async function settledMerchantSchemaVersion(db: D1Database): Promise<number | nu
 async function matchesPassServiceOwner(db: D1Database, organizationId: string): Promise<boolean> {
   try {
     const owners = await db
-      .prepare('SELECT singleton, organization_id FROM dinkuskit_pass_service_owner LIMIT 2')
+      .prepare(`SELECT singleton, organization_id FROM dinkuskit_pass_service_owner
+        WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_pass_service_owner')
+        LIMIT 2`)
       .all<{ singleton: number; organization_id: string }>();
     const rows = owners.results ?? [];
     return rows.length === 1 && rows[0]!.singleton === 1 && rows[0]!.organization_id === organizationId;

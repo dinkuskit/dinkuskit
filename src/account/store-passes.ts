@@ -299,7 +299,7 @@ export async function issueStorePass(input: {
   if (service?.service === 'ship' && recipient && !isolated) return json(403, { error: 'ship_recipient_mismatch' });
   if (!service && !settingsPass) return json(400, { error: 'invalid_request' });
 
-  const minute = Math.floor(Date.now() / 60_000), hash = await hashKey(key);
+  const hash = await hashKey(key);
   const scoped = Boolean(input.expectedSubject && input.expectedOrganizationId);
   const keyScopeGuard = scoped
     ? ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
@@ -310,11 +310,16 @@ export async function issueStorePass(input: {
         WHERE i.site_id = dinkuskit_plugin_key.site_id
           AND (i.account_subject LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' OR o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%'))`;
   // Only a plugin's own key from Connect: a key pasted before Connect no longer works (store-connect-no-paste-082).
+  // Compute the minute bucket from SQLite's live clock monotonically so delayed requests never rewind window_start.
   const used = await input.db.prepare(`UPDATE dinkuskit_plugin_key SET
-      window_count = CASE WHEN window_start = ? THEN window_count + 1 ELSE 1 END,
-      window_start = ?, last_used_at = ?
+      window_count = CASE
+        WHEN MAX(window_start, CAST(unixepoch() / 60 AS INTEGER)) = window_start THEN window_count + 1
+        ELSE 1
+      END,
+      window_start = MAX(window_start, CAST(unixepoch() / 60 AS INTEGER)),
+      last_used_at = unixepoch()
     WHERE key_hash = ?${keyScopeGuard} RETURNING site_id, plugin, window_count`)
-    .bind(minute, minute, now(), hash, ...(scoped ? [input.expectedSubject!, input.expectedOrganizationId!] : []))
+    .bind(hash, ...(scoped ? [input.expectedSubject!, input.expectedOrganizationId!] : []))
     .first<{ site_id: string; plugin: KeyedPlugin; window_count: number }>();
   if (!used) {
     if (scoped) {

@@ -27,10 +27,10 @@ export function shipRecipient(siteId: string, registration?: ShipSandboxRegistra
 export function shipClaims(recipient: ShipRecipient | null): Record<string, string> {
   return recipient ? { ship_recipient: recipient.recipient, ship_generation: recipient.generation, ship_mode: recipient.mode } : {};
 }
-export function shipDestination(recipient: ShipRecipient | null) {
-  return recipient
+export function shipDestination(recipient: ShipRecipient | null, origin = SHIP_ORIGIN) {
+  return recipient && origin === SHIP_ORIGIN
     ? { origin: SHIP_SANDBOX_ORIGIN, audience: SHIP_SANDBOX_AUDIENCE, ...recipient }
-    : { origin: SHIP_ORIGIN, audience: SHIP_AUDIENCE };
+    : { origin, audience: SHIP_AUDIENCE };
 }
 export function sameShipRecipient(stored: StoredShipRecipient, current: ShipRecipient | null): boolean {
   return current ? stored.ship_recipient === current.recipient && stored.ship_generation === current.generation && stored.ship_mode === current.mode

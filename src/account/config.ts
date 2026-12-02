@@ -51,6 +51,8 @@ export const KEYED_PLUGINS: readonly KeyedPlugin[] = ['commerce', 'payments', 's
 export type RegisteredStoreService = {
   clientId: string;
   service: StoreService;
+  /** Exact HTTPS origin this installation is registered for, if any. A match then requires this exact origin, not any caller-supplied site origin. */
+  exactOrigin?: string;
   callbackPath: string;
   proofPath: string;
   audience: string;
@@ -93,7 +95,35 @@ export function isRegisteredClient(clientId: unknown, service: unknown): boolean
 /** The installation whose exact callback on this origin is `callbackUri`, or null. */
 export function registeredInstallation(clientId: unknown, service: unknown, siteOrigin: string, callbackUri: unknown): RegisteredStoreService | null {
   return REGISTERED_STORE_SERVICES.find(item =>
-    item.clientId === clientId && item.service === service && `${siteOrigin}${item.callbackPath}` === callbackUri) ?? null;
+    item.clientId === clientId && item.service === service
+    && (item.exactOrigin === undefined || item.exactOrigin === siteOrigin)
+    && `${siteOrigin}${item.callbackPath}` === callbackUri) ?? null;
+}
+export type InstallationLookupOptions = {
+  /** Overriding installations. When present for a (clientId, service) pair, hosted entries for that pair are never consulted. */
+  extraRegistered?: readonly RegisteredStoreService[];
+  /** Services whose hosted registry entries are disabled (e.g. self-hosted pass service disabling hosted Commerce callbacks). */
+  disableHostedServices?: readonly StoreService[];
+};
+/** Resolves an installation without falling through to hosted entries when overridden or disabled. */
+export function resolveRegisteredInstallation(
+  clientId: unknown,
+  service: unknown,
+  siteOrigin: string,
+  callbackUri: unknown,
+  options?: InstallationLookupOptions,
+): RegisteredStoreService | null {
+  const extra = options?.extraRegistered;
+  if (extra && extra.length > 0) {
+    const overrides = extra.filter(item => item.clientId === clientId && item.service === service);
+    if (overrides.length > 0) {
+      return overrides.find(item =>
+        (item.exactOrigin === undefined || item.exactOrigin === siteOrigin)
+        && `${siteOrigin}${item.callbackPath}` === callbackUri) ?? null;
+    }
+  }
+  if (typeof service === 'string' && options?.disableHostedServices?.includes(service as StoreService)) return null;
+  return registeredInstallation(clientId, service, siteOrigin, callbackUri);
 }
 /**
  * Passes a store key is traded for at /api/store-passes. Payments is on for a store

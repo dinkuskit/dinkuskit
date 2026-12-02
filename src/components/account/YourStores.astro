@@ -220,14 +220,15 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
   .store-id { margin: 0; padding: .25rem .6rem; background: var(--surface-soft); border: 1px solid var(--line-soft); color: var(--muted); font-size: .85rem; }
   .store-id code { color: var(--ink); }
   .store-panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; align-items: start; }
-  .store-panel { min-width: 0; padding: 1rem 1.25rem; background: var(--surface-soft); border: 1px solid var(--line-soft); }
+  .store-panel { display: grid; gap: .75rem; min-width: 0; padding: 1rem 1.25rem; background: var(--surface-soft); border: 1px solid var(--line-soft); }
   .store-panel h4 { margin: 0; font-family: var(--font-display); font-size: 1rem; }
   .store-rows { list-style: none; margin: 0; padding: 0; }
+  .store-panel .store-rows { display: grid; gap: .65rem; min-width: 0; }
   .binding-rows { margin: 1.25rem 0; background: var(--surface); border: 1px solid var(--line); }
-  .binding-rows .store-row { padding-inline: 1.25rem; }
-  .store-row { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem 1rem; flex-wrap: wrap; padding-block: .85rem; border-top: 1px solid var(--line-soft); }
-  .store-rows .store-row:first-child { border-top: 0; }
-  .store-panel .store-row:first-child { margin-top: .5rem; border-top: 1px solid var(--line-soft); }
+  .binding-rows .store-row { padding-inline: 1.25rem; border-top: 1px solid var(--line-soft); }
+  .binding-rows .store-row:first-child { border-top: 0; }
+  .store-row { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem 1rem; flex-wrap: wrap; min-width: 0; padding-block: .85rem; }
+  .store-panel .store-row { padding: .85rem 1rem; background: var(--surface); border: 1px solid var(--line); }
   .store-row-main { min-width: 0; flex: 1 1 11rem; }
   .store-row-main p { margin: 0; }
   .store-row-title { font-weight: 600; }

@@ -25,6 +25,9 @@ export const MERCHANT_MIGRATIONS: readonly Migration[] = [
 ];
 
 const LEDGER_DDL = 'CREATE TABLE IF NOT EXISTS dinkuskit_schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)';
+const SELF_HOSTED_PENDING_INDEX_NAME = 'dinkuskit_store_connection_status_org_idx';
+const SELF_HOSTED_PENDING_INDEX_DDL =
+  `CREATE INDEX IF NOT EXISTS ${SELF_HOSTED_PENDING_INDEX_NAME} ON dinkuskit_store_connection (status, expires_at, organization_id)`;
 
 function statements(sql: string): string[] {
   return sql
@@ -32,6 +35,26 @@ function statements(sql: string): string[] {
     .split(';')
     .map(part => part.trim())
     .filter(Boolean);
+}
+
+function prepareMigrationStatements(sql: string, batchTables: Map<string, string>): string[] {
+  const prepared: string[] = [];
+  for (const part of statements(sql)) {
+    const alterMatch = part.match(/^ALTER\s+TABLE\s+"?([A-Za-z0-9_]+)"?\s+ADD\s+COLUMN\s+"?([A-Za-z0-9_]+)"?\b/i);
+    if (alterMatch && hasColumnInSql(batchTables.get(alterMatch[1]!.toLowerCase()), alterMatch[2]!)) {
+      continue;
+    }
+    const createTableMatch = part.match(/^CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS\b)"?([A-Za-z0-9_]+)"?\b/i);
+    if (createTableMatch && batchTables.has(createTableMatch[1]!.toLowerCase())) {
+      continue;
+    }
+    if (batchTables.size > 0 && /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!IF\s+NOT\s+EXISTS\b)/i.test(part)) {
+      prepared.push(part.replace(/^CREATE\s+(UNIQUE\s+)?INDEX\s+/i, (_, unique: string | undefined) => `CREATE ${unique ?? ''}INDEX IF NOT EXISTS `));
+      continue;
+    }
+    prepared.push(part);
+  }
+  return prepared;
 }
 
 async function inspectMerchantTables(db: D1Database): Promise<Map<string, string>> {
@@ -49,22 +72,35 @@ function hasColumnInSql(sql: string | undefined, column: string): boolean {
 
 function appliedMigrationMilestones(tables: Map<string, string>): readonly boolean[] {
   return [
-    tables.has('user'),
-    tables.has('dinkuskit_account'),
-    tables.has('dinkuskit_store_connection'),
+    tables.has('user') && tables.has('session') && tables.has('account') && tables.has('verification'),
+    tables.has('dinkuskit_account') && tables.has('dinkuskit_site_grant') && tables.has('dinkuskit_jwks'),
+    tables.has('dinkuskit_store_connection') && tables.has('dinkuskit_site_binding'),
     tables.has('dinkuskit_organization')
+      && tables.has('dinkuskit_membership')
+      && tables.has('dinkuskit_signup_attempt')
+      && tables.has('dinkuskit_signup_profile')
+      && tables.has('dinkuskit_admission')
+      && tables.has('dinkuskit_user_selection')
       && hasColumnInSql(tables.get('dinkuskit_store_connection'), 'organization_id'),
     tables.has('dinkuskit_operator_grant'),
-    tables.has('dinkuskit_organization_notification'),
-    tables.has('dinkuskit_service_grant')
+    tables.has('dinkuskit_organization_approval_audit')
+      && tables.has('dinkuskit_organization_notification')
+      && hasColumnInSql(tables.get('dinkuskit_organization'), 'denied'),
+    tables.has('dinkuskit_store_identity')
+      && tables.has('dinkuskit_service_grant')
       && hasColumnInSql(tables.get('dinkuskit_store_connection'), 'protocol_version'),
     tables.has('dinkuskit_operator_action'),
-    hasColumnInSql(tables.get('dinkuskit_service_grant'), 'revoked_by'),
+    hasColumnInSql(tables.get('dinkuskit_service_grant'), 'revoked_by')
+      && hasColumnInSql(tables.get('dinkuskit_operator_action'), 'service_restored'),
     tables.has('dinkuskit_store_key'),
     tables.has('dinkuskit_commerce_settings'),
-    tables.has('dinkuskit_ship_sign_in'),
-    hasColumnInSql(tables.get('dinkuskit_ship_sign_in'), 'ship_mode')
-      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in_code'), 'ship_mode'),
+    tables.has('dinkuskit_ship_sign_in_code') && tables.has('dinkuskit_ship_sign_in'),
+    hasColumnInSql(tables.get('dinkuskit_ship_sign_in_code'), 'ship_recipient')
+      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in_code'), 'ship_generation')
+      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in_code'), 'ship_mode')
+      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in'), 'ship_recipient')
+      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in'), 'ship_generation')
+      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in'), 'ship_mode'),
     tables.has('dinkuskit_plugin_key'),
     hasColumnInSql(tables.get('dinkuskit_commerce_settings'), 'shipping_free_over_minor'),
     tables.has('dinkuskit_plugin_disconnect'),
@@ -229,22 +265,28 @@ function buildLedgerStatements(
  * no writes: the ledger lists every migration and the column the latest one adds exists (the first
  * thing detectedAppliedMerchantSchemaVersion checks). Otherwise null.
  */
-async function settledMerchantSchemaVersion(db: D1Database): Promise<number | null> {
+async function settledMerchantSchemaVersion(db: D1Database, requirePendingOrgIndex = false): Promise<number | null> {
   const results = await db.batch([
     db.prepare('SELECT MAX(version) AS v, COUNT(*) FILTER (WHERE version BETWEEN 1 AND ?) AS n FROM dinkuskit_schema_migrations')
       .bind(CURRENT_MERCHANT_SCHEMA_VERSION),
-    // Require physical presence of every migration milestone 1..16 in the same batched read.
-    db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'"),
+    // Require physical presence of every migration milestone 1..16 (and the self-hosted pending index when requested) in one batched read.
+    db.prepare("SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')"),
   ]).catch(() => null) as [
     { results?: { v?: number | null; n?: number }[] },
-    { results?: { name: string; sql: string | null }[] },
+    { results?: { type: string; name: string; sql: string | null }[] },
   ] | null;
   // No ledger yet; the full check creates it.
   if (!results) return null;
   const recorded = results[0]?.results?.[0];
   if (Number(recorded?.n) !== CURRENT_MERCHANT_SCHEMA_VERSION) return null;
   const tables = new Map<string, string>();
-  for (const row of results[1]?.results ?? []) tables.set(row.name.toLowerCase(), row.sql ?? '');
+  let hasPendingOrgIndex = false;
+  for (const row of results[1]?.results ?? []) {
+    const lower = row.name.toLowerCase();
+    if (row.type === 'table') tables.set(lower, row.sql ?? '');
+    else if (row.type === 'index' && lower === SELF_HOSTED_PENDING_INDEX_NAME) hasPendingOrgIndex = true;
+  }
+  if (requirePendingOrgIndex && !hasPendingOrgIndex) return null;
   return detectedAppliedMerchantSchemaVersionFromTables(tables) === CURRENT_MERCHANT_SCHEMA_VERSION
     ? Number(recorded?.v)
     : null;
@@ -329,9 +371,10 @@ export async function applyPendingMerchantMigrations(
   options?: { passServiceOrganizationId?: string },
 ): Promise<{ from: number; to: number }> {
   const ownerOrgId = options?.passServiceOrganizationId;
+  const requirePendingOrgIndex = Boolean(ownerOrgId);
   let initialFrom: number | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const settled = await settledMerchantSchemaVersion(db);
+    const settled = await settledMerchantSchemaVersion(db, requirePendingOrgIndex);
     if (settled !== null) return { from: initialFrom ?? settled, to: settled };
     const tables = await inspectMerchantTables(db);
     const recordedVersions = await recordedMerchantSchemaVersionsFromTables(db, tables);
@@ -343,21 +386,29 @@ export async function applyPendingMerchantMigrations(
       migrations: readonly Migration[],
       includeLedgerUpTo: number | null,
       batchTables: Map<string, string>,
-      deferV6Ledger = false,
+      deferLedgerVersions: readonly number[] = [],
     ): Promise<void> => {
       const prepared: ReturnType<D1Database['prepare']>[] = [];
       if (ownerOrgId) prepared.push(buildPassServiceMigrationGuard(db, ownerOrgId, batchTables));
+      const deferred = new Set(deferLedgerVersions);
       for (const migration of migrations) {
-        let sql = migration.version === 4 && hasColumnInSql(batchTables.get('dinkuskit_store_connection'), 'organization_id')
-          ? migration.sql.replace(/ALTER TABLE dinkuskit_store_connection ADD COLUMN organization_id TEXT;\s*/i, '')
-          : migration.sql;
-        if (deferV6Ledger && migration.version === 6) {
-          // Record version 6 in dinkuskit_schema_migrations ONLY after PRAGMA foreign_key_check passes.
+        let sql = migration.sql;
+        if (deferred.has(migration.version)) {
+          // Record deferred versions in dinkuskit_schema_migrations ONLY after PRAGMA foreign_key_check passes.
           sql = sql.replace(/INSERT OR IGNORE INTO dinkuskit_schema_migrations[\s\S]*?;\s*$/i, '');
         }
-        for (const part of statements(sql)) prepared.push(db.prepare(part));
+        for (const part of prepareMigrationStatements(sql, batchTables)) prepared.push(db.prepare(part));
+        if (deferred.has(migration.version)) {
+          // Clear any pre-existing premature ledger row inside the same atomic DDL batch so a retry after
+          // foreign_key_check failure cannot skip PRAGMA foreign_key_check.
+          prepared.push(db.prepare(LEDGER_DDL));
+          prepared.push(db.prepare('DELETE FROM dinkuskit_schema_migrations WHERE version = ?').bind(migration.version));
+        }
       }
       if (includeLedgerUpTo !== null && includeLedgerUpTo >= 1) {
+        if (ownerOrgId && includeLedgerUpTo === CURRENT_MERCHANT_SCHEMA_VERSION) {
+          prepared.push(db.prepare(SELF_HOSTED_PENDING_INDEX_DDL));
+        }
         prepared.push(...buildLedgerStatements(db, includeLedgerUpTo, now));
       }
       if (prepared.length === 0) return;
@@ -371,15 +422,24 @@ export async function applyPendingMerchantMigrations(
         await verifyForeignKeys(db);
       }
       const pending = MERCHANT_MIGRATIONS.filter(m => !milestones[m.version - 1]);
+      const isGapRepair = pending.some(m => milestones.slice(m.version).some(Boolean));
       if (pending.length === 0) {
+        if (milestones.some(Boolean) && recordedVersions.size > 0 && recordedVersions.size < CURRENT_MERCHANT_SCHEMA_VERSION) {
+          await verifyForeignKeys(db);
+        }
         await runBatch([], CURRENT_MERCHANT_SCHEMA_VERSION, tables);
       } else if (!hasV6Tables && milestones.some(Boolean)) {
         const upTo6 = pending.filter(m => m.version <= 6);
         const after6 = pending.filter(m => m.version > 6);
-        await runBatch(upTo6, null, tables, true);
+        await runBatch(upTo6, null, tables, [6]);
         await verifyForeignKeys(db);
         const post6Tables = await inspectMerchantTables(db);
         await runBatch(after6, CURRENT_MERCHANT_SCHEMA_VERSION, post6Tables);
+      } else if (isGapRepair) {
+        await runBatch(pending, null, tables, pending.map(m => m.version));
+        await verifyForeignKeys(db);
+        const postTables = await inspectMerchantTables(db);
+        await runBatch([], CURRENT_MERCHANT_SCHEMA_VERSION, postTables);
       } else {
         await runBatch(pending, CURRENT_MERCHANT_SCHEMA_VERSION, tables);
       }
@@ -395,7 +455,7 @@ export async function applyPendingMerchantMigrations(
         }
       }
       // A concurrent same-issuer/hosted initializer may have legitimately advanced the schema.
-      const nowSettled = await settledMerchantSchemaVersion(db);
+      const nowSettled = await settledMerchantSchemaVersion(db, requirePendingOrgIndex);
       if (nowSettled !== null) return { from: initialFrom, to: nowSettled };
       const nowVersion = await currentMerchantSchemaVersion(db);
       if (nowVersion > from) continue;
@@ -405,7 +465,7 @@ export async function applyPendingMerchantMigrations(
       throw error;
     }
   }
-  const finalSettled = await settledMerchantSchemaVersion(db);
+  const finalSettled = await settledMerchantSchemaVersion(db, requirePendingOrgIndex);
   if (finalSettled === CURRENT_MERCHANT_SCHEMA_VERSION) {
     return { from: initialFrom ?? finalSettled, to: finalSettled };
   }

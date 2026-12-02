@@ -4,9 +4,9 @@ import {
   type RegisteredStoreService, type StoreService,
 } from './config.ts';
 import {
-  approveConnectionAndBind, commerceConnected, denyOwnedStoreConnection, hasForeignPendingConnections,
+  approveConnectionAndBind, commerceConnected, denyOwnedStoreConnection,
   insertStoreConnection, loadActiveBinding, loadMerchantAccountBySubject, loadStoreConnection,
-  matchesPassServiceOwner, persistPublicJwk, redeemStoreConnection,
+  persistPublicJwk, redeemStoreConnection,
   SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX,
   type BootstrapOwnerInput, type StoreConnection,
 } from './store.ts';
@@ -19,8 +19,8 @@ import { authorizeOrganization } from './organizations.ts';
 import type { MerchantEmailBinding } from './config.ts';
 
 const S256 = 'S256';
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), {
-  status, headers: { 'content-type': 'application/json', 'cache-control': 'private, no-store' },
+const json = (status: number, body: unknown, extra: Record<string, string> = {}) => new Response(JSON.stringify(body), {
+  status, headers: { 'content-type': 'application/json', 'cache-control': 'private, no-store', ...extra },
 });
 const randomId = () => crypto.randomUUID();
 const isChallenge = (value: string) => /^[A-Za-z0-9_-]{43,128}$/.test(value);
@@ -61,6 +61,8 @@ export async function startStoreConnection(
     disableHostedServices?: readonly StoreService[];
     /** When set (self-hosted pass service), stamps organization_id and guards atomically against foreign orgs or live pending connections. */
     expectedOrganizationId?: string;
+    /** When set (self-hosted pass service), requires this configured owner user ID when an organization already exists. */
+    expectedOwnerUserId?: string;
   } = {},
 ): Promise<Response> {
   if (!body || typeof body !== 'object') return json(400, { error: 'invalid_request' });
@@ -88,8 +90,11 @@ export async function startStoreConnection(
     expiresAt: now + CONNECTION_MAX_LIFETIME_MS, intervalSeconds: 5, status: 'pending', accountSubject: null,
     consentedAt: null, redeemedAt: null, createdAt: Math.floor(now / 1000),
     organizationId: options.expectedOrganizationId ?? null,
-  }, options.expectedOrganizationId ? { singleOrganizationId: options.expectedOrganizationId } : undefined);
-  if (!inserted) return json(403, { error: 'owner_unavailable' });
+  }, options.expectedOrganizationId
+    ? { singleOrganizationId: options.expectedOrganizationId, expectedOwnerUserId: options.expectedOwnerUserId }
+    : undefined);
+  if (inserted === 'too_many_pending') return json(429, { error: 'too_many_pending_connections' }, { 'retry-after': '60' });
+  if (inserted !== 'ok') return json(403, { error: 'owner_unavailable' });
   return json(200, {
     protocol_version: STORE_CONNECTION_PROTOCOL_VERSION, site_id: siteId, connection_id: connectionId, challenge,
     verification_uri: verificationUri(baseUrl, connectionId), expires_in: Math.floor(CONNECTION_MAX_LIFETIME_MS / 1000),
@@ -222,24 +227,18 @@ export async function consentStoreConnection(input: {
   if (Date.now() >= connection.expiresAt) return { ok: false, reason: 'expired_token', status: 400 };
   if (connection.status !== 'pending') return { ok: false, reason: 'not_pending', status: 400 };
   if (input.action === 'deny') {
-    if (!await denyOwnedStoreConnection(
+    const denied = await denyOwnedStoreConnection(
       input.db,
       connection.connectionId,
       authoritySubject,
       input.singleOrganization
         ? { mode: 'self-hosted', organizationId: input.organizationId, actorUserId: input.merchant.userId }
         : { mode: 'hosted', organizationId: input.organizationId, actorUserId: input.merchant.userId },
-    )) {
-      if (input.singleOrganization) {
-        const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
-        if (
-          Number(countRow?.count ?? 0) !== 1
-          || !await matchesPassServiceOwner(input.db, input.organizationId)
-          || await hasForeignPendingConnections(input.db, input.organizationId)
-        ) {
-          return { ok: false, reason: 'owner_unavailable', status: 403 };
-        }
-      }
+    );
+    if (denied !== 'denied') {
+      if (denied === 'owner_unavailable') return { ok: false, reason: 'owner_unavailable', status: 403 };
+      if (denied === 'expired') return { ok: false, reason: 'expired_token', status: 400 };
+      if (denied === 'not_pending') return { ok: false, reason: 'not_pending', status: 400 };
       return { ok: false, reason: 'not_owner', status: 403 };
     }
     return { ok: true, redirect: connection.callbackUri };

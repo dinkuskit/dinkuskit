@@ -458,7 +458,7 @@ async function postConsent(
         actorUserId: ownerIds.userId,
         allowOwnerless: true,
       });
-      if (!denied) {
+      if (denied === 'owner_unavailable') {
         // A concurrent first-owner approval may have bootstrapped our sole owner after organizationCount returned 0.
         const bootstrapped = await selectOwner(runtime.db, ownerIds);
         if (bootstrapped) {
@@ -469,8 +469,10 @@ async function postConsent(
           });
         }
       }
-      if (!denied) {
-        if (!await matchesPassServiceOwner(runtime.db, ownerIds.organizationId) || await hasForeignPendingConnections(runtime.db, ownerIds.organizationId)) {
+      if (denied !== 'denied') {
+        if (denied === 'expired') return fromForm ? html(400, 'The connection was not changed.') : json(400, { error: 'expired_token' });
+        if (denied === 'not_pending') return fromForm ? html(400, 'The connection was not changed.') : json(400, { error: 'not_pending' });
+        if (denied === 'owner_unavailable') {
           return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
         }
         return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: 'not_owner' });
@@ -577,6 +579,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
       extraRegistered: runtime.extraRegistered,
       disableHostedServices: runtime.disableHostedServices,
       expectedOrganizationId: ownerIds.organizationId,
+      expectedOwnerUserId: ownerIds.userId,
     });
   }
   if (url.pathname === '/api/store-connections/lookup' && request.method === 'POST') {

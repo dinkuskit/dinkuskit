@@ -53,13 +53,15 @@ connected, it says to install the DinkusKit Commerce plugin in the EmDash
 store, open Commerce Settings and press Connect, then do the same in Payments
 and Ship. Set up Commerce shows which plugins are connected and the checkout
 settings Commerce reads by itself; there is no store key to make or paste.
-That section is only for those connected stores. Each store has plain-link
-**Plugins · Shipping · Payments** navigation below its origin and Store ID,
+That section is only for those connected stores. Owners see plain-link
+**Plugins · Shipping · Payments** navigation below each store's origin and ID,
 using `?store=<siteId>&tab=shipping` (or `plugins` / `payments`). The current
 link has `aria-current="page"`; the row scrolls rather than wraps, with 44px
 targets and no JavaScript requirement. The default is Plugins until Commerce
 is connected, then Shipping. Unknown store/tab selections fall back to each
-store's default without selecting a different business's store.
+store's default without selecting a different business's store. Staff with
+**See connected stores** see read-only plugin and service status directly,
+even when they follow an owner's saved Shipping or Payments link.
 
 Plugins holds the connected-plugin list, Disconnect buttons and service
 controls. Shipping has **Free shipping on every order** or **Flat charge per

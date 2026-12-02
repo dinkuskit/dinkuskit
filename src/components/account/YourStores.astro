@@ -11,8 +11,9 @@ const {
 // Legacy Inventory bindings have no plugin row here. Keep them visible, but do
 // not duplicate a store's Payments service controls above its selected tab.
 const visibleBindings = allBindings.filter(binding => binding.service !== 'payments' || !visibleStores.some(store => store.siteId === binding.siteId));
-const tabFor = (store: SitesPageView['visibleStores'][number]) => selectedStore === store.siteId && selectedTab
-  ? selectedTab : store.plugins.commerce ? 'shipping' : 'plugins';
+const tabFor = (store: SitesPageView['visibleStores'][number]) => !isOwner ? 'plugins'
+  : selectedStore === store.siteId && selectedTab ? selectedTab
+  : store.plugins.commerce ? 'shipping' : 'plugins';
 const tabHref = (siteId: string, tab: string) => `${formAction}?${new URLSearchParams({ store: siteId, tab })}#store-${siteId}`;
 const when = (seconds: number) => `${new Date(seconds * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 const SERVICE_LABEL = { payments: 'Payments', coupons: 'Coupons', ship: 'Ship' } as const;
@@ -64,8 +65,9 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
     {showingArchive ? <p><a href="/account/sites">Back to your stores</a></p> : null}
     {visibleStores.length === 0 ? null : (
       <section aria-labelledby="commerce-setup" class="store-dashboard">
-        <h2 id="commerce-setup">Set up Commerce</h2>
-        <p>Each plugin connects itself: press Connect in Commerce first, then in Payments and Ship. Commerce reads the checkout settings you choose here by itself.</p>
+        <h2 id="commerce-setup">{isOwner ? 'Set up Commerce' : 'Store connections'}</h2>
+        <p class:list={[!isOwner && 'store-connections-intro']}>{isOwner ? 'Each plugin connects itself: press Connect in Commerce first, then in Payments and Ship. Commerce reads the checkout settings you choose here by itself.'
+          : 'You can see which plugins and services are connected. Only the owner can change settings.'}</p>
         <div class="store-cards">
         {visibleStores.map(store => (
           <article class="store-card" id={`store-${store.siteId}`}>
@@ -73,13 +75,15 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
               <h3>{store.siteOrigin}</h3>
               <p class="store-id">Store ID: <code>{store.siteId}</code></p>
             </div>
-            <nav class="store-tabs" aria-label={`Settings for ${store.siteOrigin}`}>
-              {(['plugins', 'shipping', 'payments'] as const).map(tab => (
-                <a href={tabHref(store.siteId, tab)} aria-current={tabFor(store) === tab ? 'page' : undefined}>
-                  {{ plugins: 'Plugins', shipping: 'Shipping', payments: 'Payments' }[tab]}
-                </a>
-              ))}
-            </nav>
+            {isOwner ? (
+              <nav class="store-tabs" aria-label={`Settings for ${store.siteOrigin}`}>
+                {(['plugins', 'shipping', 'payments'] as const).map(tab => (
+                  <a href={tabHref(store.siteId, tab)} aria-current={tabFor(store) === tab ? 'page' : undefined}>
+                    {{ plugins: 'Plugins', shipping: 'Shipping', payments: 'Payments' }[tab]}
+                  </a>
+                ))}
+              </nav>
+            ) : null}
             {tabFor(store) === 'plugins' ? (
             <div class="store-panels">
             <section class="store-panel">
@@ -90,6 +94,7 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
                     <div class="store-row-main">
                       <p class="store-row-status">{PLUGIN_LABEL[plugin]} plugin: {store.plugins[plugin]
                         ? `connected ${when(store.plugins[plugin]!.createdAt)}, ${store.plugins[plugin]!.lastUsedAt ? `last used ${when(store.plugins[plugin]!.lastUsedAt!)}` : 'not used yet'}`
+                        : !isOwner ? 'not connected.'
                         : plugin === 'commerce' ? 'not connected. Press Connect in the Commerce plugin in EmDash.'
                         : `not connected. Press Connect or Finish setup in the ${PLUGIN_LABEL[plugin]} plugin in EmDash, after Commerce.`}</p>
                     </div>
@@ -113,8 +118,9 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
                   <li class="store-row">
                     <div class="store-row-main">
                       <p class="store-row-status">{SERVICE_LABEL[service]}: {store.services[service] === 'cut_off' ? 'Cut off by DinkusKit. Contact DinkusKit to have it restored.'
-                        : store.services[service] === 'on' ? 'On' : service === 'payments' ? 'Off. Press Connect in the Payments plugin to turn it on.'
-                        : service === 'ship' ? 'Off. Press Connect or Finish setup in the Ship plugin in EmDash to turn it on.'
+                        : store.services[service] === 'on' ? 'On'
+                        : service === 'payments' ? isOwner ? 'Off. Press Connect in the Payments plugin to turn it on.' : 'Off.'
+                        : service === 'ship' ? isOwner ? 'Off. Press Connect or Finish setup in the Ship plugin in EmDash to turn it on.' : 'Off.'
                         : inStore(service) ? 'Set up in your store. Coupons is its own EmDash plugin, so there is nothing to turn on here.' : 'Off'}</p>
                     </div>
                     {isOwner && service === 'ship' && store.services.ship === 'on' && !store.plugins.ship ? (
@@ -212,6 +218,7 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
 </Site>
 <style>
   .store-dashboard-panel { max-width: 1000px; }
+  .store-connections-intro { max-width: 68ch; }
   .store-cards { display: grid; gap: 1.25rem; margin-top: 1.25rem; }
   .store-card { display: grid; gap: 1rem; min-width: 0; padding: 1.25rem; background: var(--surface); border: 1px solid var(--line); }
   .store-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .6rem 1.25rem; flex-wrap: wrap; }

@@ -115,6 +115,13 @@ class FakeElement {
     this.listeners.set(type, listeners);
   }
 
+  focus() {
+    if (this.disabled) return;
+    let root = this;
+    while (root.parentNode && !root.hasAttribute('hidden')) root = root.parentNode;
+    if (root.tagName === 'BODY') root.activeElement = this;
+  }
+
   click() {
     if (this.disabled) return;
     for (const listener of this.listeners.get('click') ?? []) {
@@ -435,6 +442,7 @@ test('approve advances UI status and trace past WAITING_FOR_HUMAN with no stale 
   const statusMessage = `${dom.statusText.textContent}${dom.statusSuffix.textContent}`;
   assert.equal(statusMessage, 'approved. The sandboxed twin committed.');
   assert.doesNotMatch(statusMessage, /Nothing has committed yet/);
+  assert.equal(dom.root.activeElement, dom.reset, 'approval focuses the next available action');
   assert.equal(dom.actions.hasAttribute('hidden'), true, 'approval hides the gate actions');
   assert.equal(dom.approve.disabled, true, 'approve button is disabled after approval');
   assert.equal(dom.reject.disabled, true, 'reject button is disabled after approval');
@@ -462,6 +470,7 @@ test('reject updates status and advances trace with rejection entry', () => {
   const statusMessage = `${dom.statusText.textContent}${dom.statusSuffix.textContent}`;
   assert.equal(statusMessage, 'rejected. The sandboxed twin was not committed.');
   assert.doesNotMatch(statusMessage, /Nothing has committed yet/);
+  assert.equal(dom.root.activeElement, dom.reset, 'rejection focuses the next available action');
   assert.equal(dom.actions.hasAttribute('hidden'), true, 'rejection hides the gate actions');
   assert.equal(dom.traceList.children.length, 6, 'rejection appends the rejection trace step');
   assert.equal(dom.traceList.children.at(-1).getAttribute('data-sandbox-trace-decision'), 'rejected');
@@ -490,6 +499,7 @@ test('reset clears post-gate trace, preserves accessible label, and restart rest
   assert.equal(dom.emptyNote.hasAttribute('hidden'), false, 'reset shows the empty note');
   assert.equal(dom.restartWrap.hasAttribute('hidden'), false, 'reset reveals the restart control');
   assert.equal(dom.restart.textContent, 'Simulate a Dinkus Run');
+  assert.equal(dom.root.activeElement, dom.restart, 'reset focuses the revealed restart button');
 
   // Restart restores WAITING_FOR_HUMAN in memory so another full approve cycle works.
   dom.restart.click();
@@ -502,6 +512,7 @@ test('reset clears post-gate trace, preserves accessible label, and restart rest
   assert.equal(dom.actions.hasAttribute('hidden'), false, 'restart restores gate actions');
   assert.equal(dom.approve.disabled, false);
   assert.equal(dom.reject.disabled, false);
+  assert.equal(dom.root.activeElement, dom.approve, 'restart focuses the first available decision');
   assert.equal(dom.traceList.children.length, 5);
 
   dom.approve.click();

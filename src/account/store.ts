@@ -27,9 +27,9 @@ export const SELF_HOSTED_ORG_PREFIX = 'pass-owner-org-';
 export const SELF_HOSTED_BUSINESS_PREFIX = 'pass-owner-business-';
 /** Maximum concurrent live pending Connect rows per self-hosted issuer (bounds D1 storage & NO_FOREIGN_PENDING_SQL index scan). */
 export const MAX_SELF_HOSTED_PENDING_CONNECTIONS = 64;
-/** Maximum concurrent live pending Connect rows for one (site_origin, client_id) installation. */
-export const MAX_SELF_HOSTED_PENDING_PER_INSTALLATION = 4;
-/** Maximum concurrent live pending Connect rows across all unregistered site origins (reserving headroom for registered stores). */
+/** Maximum concurrent live pending Connect rows for one (site_origin, client_id) installation (3 plugins x 16 = 48 < 64, no plugin starves another and live rows are never evicted). */
+export const MAX_SELF_HOSTED_PENDING_PER_INSTALLATION = 16;
+/** Maximum concurrent live pending Connect rows across all unregistered site origins (reserving headroom for configured/registered stores). */
 export const MAX_SELF_HOSTED_PENDING_UNREGISTERED = 16;
 /** Exact integer Unix milliseconds from SQLite's live clock (avoids Julian-day float rounding). */
 export const SQLITE_NOW_MS = "CAST(round(unixepoch('subsec') * 1000) AS INTEGER)";
@@ -192,19 +192,6 @@ export async function insertStoreConnection(
         WHERE status = 'pending' AND expires_at <= ${SQLITE_NOW_MS} AND organization_id = ?
           AND ${ownerGuardSql}`)
         .bind(orgId, ...ownerGuardArgs);
-      // FIFO-evict the oldest live pending row(s) for this exact (site_origin, client_id) when at the
-      // per-installation cap so unauthenticated requests naming a real installation can never 429-lock out
-      // the merchant's own Connect/reconnect while still bounding per-installation rows to <= 4.
-      const evictInstallationOverflow = db.prepare(`DELETE FROM dinkuskit_store_connection
-        WHERE connection_id IN (
-          SELECT p.connection_id FROM dinkuskit_store_connection p
-          WHERE p.status = 'pending' AND p.expires_at > ${SQLITE_NOW_MS}
-            AND p.organization_id = ? AND p.client_id = ? AND p.site_origin = ?
-            AND ${ownerGuardSql}
-          ORDER BY p.created_at DESC, p.expires_at DESC, p.rowid DESC
-          LIMIT -1 OFFSET ?
-        )`)
-        .bind(orgId, row.clientId, row.siteOrigin, ...ownerGuardArgs, MAX_SELF_HOSTED_PENDING_PER_INSTALLATION - 1);
       const insertConn = db.prepare(`INSERT INTO dinkuskit_store_connection
         (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
          expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
@@ -242,14 +229,13 @@ export async function insertStoreConnection(
         WHEN (${ownerGuardSql}) THEN 'too_many_pending'
         ELSE 'owner_unavailable'
       END AS reason`).bind(...ownerGuardArgs);
-      const results = await db.batch([pruneExpired, evictInstallationOverflow, insertConn, diagnose]) as [
-        { meta?: { changes?: number } },
+      const results = await db.batch([pruneExpired, insertConn, diagnose]) as [
         { meta?: { changes?: number } },
         { meta?: { changes?: number } },
         { results?: { reason?: string }[] },
       ];
-      if ((results[2]?.meta?.changes ?? 0) > 0) return 'ok';
-      return results[3]?.results?.[0]?.reason === 'too_many_pending' ? 'too_many_pending' : 'owner_unavailable';
+      if ((results[1]?.meta?.changes ?? 0) > 0) return 'ok';
+      return results[2]?.results?.[0]?.reason === 'too_many_pending' ? 'too_many_pending' : 'owner_unavailable';
     } catch (error) {
       if (isMissingPassServiceOwnerTableError(error)) return 'owner_unavailable';
       throw error;
@@ -664,11 +650,17 @@ export async function approveConnectionAndBind(db: D1Database, input: {
     if (input.singleOrganization) {
       const countRow = await db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
       const orgCount = Number(countRow?.count ?? 0);
-      if (orgCount > 1) return { ok: false, reason: 'owner_unavailable' };
+      if (orgCount > 1 || (!input.bootstrapOwner && orgCount !== 1)) {
+        return { ok: false, reason: 'owner_unavailable' };
+      }
       if (orgCount === 1) {
-        const ownOrg = await db.prepare(
-          'SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?',
-        ).bind(input.organizationId, input.actorUserId).first<{ yes: number }>();
+        const ownOrg = await db.prepare(`SELECT 1 AS yes FROM dinkuskit_organization o
+          JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+          JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+          WHERE o.organization_id = ? AND o.owner_user_id = ? AND o.authority_subject = ?
+            AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+            AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0`)
+          .bind(input.organizationId, input.actorUserId, input.subject).first<{ yes: number }>();
         if (!ownOrg) return { ok: false, reason: 'owner_unavailable' };
       }
       if (!await matchesPassServiceOwner(db, input.organizationId) || await hasForeignPendingConnections(db, input.organizationId)) {
@@ -769,9 +761,18 @@ export async function redeemStoreConnection(db: D1Database, input: {
   if (row?.status === 'redeemed') return 'already_redeemed';
   if (input.expectedOrganizationId) {
     const countRow = await db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
-    const expectedOwnerActive = !input.expectedOwnerUserId || Boolean(await db.prepare(
-      `SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?`,
-    ).bind(input.expectedOrganizationId, input.expectedOwnerUserId).first<{ yes: number }>());
+    const expectedOwnerActive = Boolean(await db.prepare(
+      `SELECT 1 AS yes FROM dinkuskit_organization o
+       JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+       JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+       WHERE o.organization_id = ? AND o.authority_subject = ?
+         ${input.expectedOwnerUserId ? 'AND o.owner_user_id = ? AND m.user_id = ?' : ''}
+         AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+         AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'`,
+    ).bind(
+      input.expectedOrganizationId, input.subject,
+      ...(input.expectedOwnerUserId ? [input.expectedOwnerUserId, input.expectedOwnerUserId] : []),
+    ).first<{ yes: number }>());
     if (
       Number(countRow?.count ?? 0) !== 1
       || row?.organizationId !== input.expectedOrganizationId

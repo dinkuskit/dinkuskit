@@ -71,40 +71,54 @@ function hasColumnInSql(sql: string | undefined, column: string): boolean {
   return Boolean(sql && new RegExp(`(?:"${column}"|\\b${column}\\b)`, 'i').test(sql));
 }
 
+function hasColumnsInSql(sql: string | undefined, columns: readonly string[]): boolean {
+  return columns.every(column => hasColumnInSql(sql, column));
+}
+
 function appliedMigrationMilestones(tables: Map<string, string>): readonly boolean[] {
   return [
-    tables.has('user') && tables.has('session') && tables.has('account') && tables.has('verification'),
-    tables.has('dinkuskit_account') && tables.has('dinkuskit_site_grant') && tables.has('dinkuskit_jwks'),
-    tables.has('dinkuskit_store_connection') && tables.has('dinkuskit_site_binding'),
-    tables.has('dinkuskit_organization')
-      && tables.has('dinkuskit_membership')
+    hasColumnsInSql(tables.get('user'), ['id', 'email', 'emailVerified'])
+      && tables.has('session') && tables.has('account') && tables.has('verification'),
+    hasColumnsInSql(tables.get('dinkuskit_account'), ['user_id', 'subject', 'disabled'])
+      && tables.has('dinkuskit_site_grant')
+      && hasColumnsInSql(tables.get('dinkuskit_jwks'), ['kid', 'public_jwk']),
+    hasColumnsInSql(tables.get('dinkuskit_store_connection'), [
+      'connection_id', 'client_id', 'service', 'site_id', 'site_origin', 'callback_uri',
+      'code_challenge', 'challenge', 'expires_at', 'status', 'account_subject',
+      'consented_at', 'redeemed_at', 'created_at',
+    ])
+      && tables.has('dinkuskit_site_binding'),
+    hasColumnsInSql(tables.get('dinkuskit_organization'), [
+      'organization_id', 'name', 'status', 'owner_user_id', 'authority_subject', 'admission_status',
+    ])
+      && hasColumnsInSql(tables.get('dinkuskit_membership'), ['organization_id', 'user_id', 'role', 'status'])
       && tables.has('dinkuskit_signup_attempt')
       && tables.has('dinkuskit_signup_profile')
       && tables.has('dinkuskit_admission')
-      && tables.has('dinkuskit_user_selection')
+      && hasColumnsInSql(tables.get('dinkuskit_user_selection'), ['user_id', 'organization_id'])
       && hasColumnInSql(tables.get('dinkuskit_store_connection'), 'organization_id'),
     tables.has('dinkuskit_operator_grant'),
     tables.has('dinkuskit_organization_approval_audit')
       && tables.has('dinkuskit_organization_notification')
       && hasColumnInSql(tables.get('dinkuskit_organization'), 'denied'),
-    tables.has('dinkuskit_store_identity')
-      && tables.has('dinkuskit_service_grant')
+    hasColumnsInSql(tables.get('dinkuskit_store_identity'), ['site_id', 'site_origin', 'account_subject', 'created_at'])
+      && hasColumnsInSql(tables.get('dinkuskit_service_grant'), ['site_id', 'service', 'revoked', 'granted_at', 'revoked_at'])
       && hasColumnInSql(tables.get('dinkuskit_store_connection'), 'protocol_version'),
     tables.has('dinkuskit_operator_action'),
     hasColumnInSql(tables.get('dinkuskit_service_grant'), 'revoked_by')
       && hasColumnInSql(tables.get('dinkuskit_operator_action'), 'service_restored'),
     tables.has('dinkuskit_store_key'),
-    tables.has('dinkuskit_commerce_settings'),
+    hasColumnsInSql(tables.get('dinkuskit_commerce_settings'), [
+      'site_id', 'shipping_mode', 'shipping_minor', 'shipping_revision', 'live', 'updated_by_user_id', 'updated_at',
+    ]),
     tables.has('dinkuskit_ship_sign_in_code') && tables.has('dinkuskit_ship_sign_in'),
-    hasColumnInSql(tables.get('dinkuskit_ship_sign_in_code'), 'ship_recipient')
-      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in_code'), 'ship_generation')
-      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in_code'), 'ship_mode')
-      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in'), 'ship_recipient')
-      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in'), 'ship_generation')
-      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in'), 'ship_mode'),
-    tables.has('dinkuskit_plugin_key'),
+    hasColumnsInSql(tables.get('dinkuskit_ship_sign_in_code'), ['ship_recipient', 'ship_generation', 'ship_mode'])
+      && hasColumnsInSql(tables.get('dinkuskit_ship_sign_in'), ['ship_recipient', 'ship_generation', 'ship_mode']),
+    hasColumnsInSql(tables.get('dinkuskit_plugin_key'), [
+      'site_id', 'plugin', 'key_hash', 'created_by_user_id', 'created_at', 'last_used_at', 'window_start', 'window_count',
+    ]),
     hasColumnInSql(tables.get('dinkuskit_commerce_settings'), 'shipping_free_over_minor'),
-    tables.has('dinkuskit_plugin_disconnect'),
+    hasColumnsInSql(tables.get('dinkuskit_plugin_disconnect'), ['site_id', 'plugin', 'disconnected_at']),
   ];
 }
 
@@ -126,6 +140,13 @@ async function recordedMerchantSchemaVersionsFromTables(db: D1Database, tables: 
 export async function currentMerchantSchemaVersion(db: D1Database): Promise<number> {
   const tables = await inspectMerchantTables(db);
   return detectedAppliedMerchantSchemaVersionFromTables(tables);
+}
+
+class SchemaMismatchError extends Error {
+  constructor() {
+    super('merchant_migration_schema_mismatch');
+    this.name = 'SchemaMismatchError';
+  }
 }
 
 class ForeignKeyCheckError extends Error {
@@ -416,19 +437,19 @@ export async function applyPendingMerchantMigrations(
     };
     try {
       const hasV6Tables = milestones[5];
-      const missingRecordedAppliedVersion = MERCHANT_MIGRATIONS.some(
-        m => milestones[m.version - 1] && !recordedVersions.has(m.version),
-      );
-      // If any physically present migration milestone is missing from the ledger (e.g. v6 never recorded,
-      // or v7 missing on physical v1..v15 while v16 is pending), verify foreign keys before advancing or
-      // backfilling the missing ledger rows.
-      if ((hasV6Tables && !recordedVersions.has(6)) || missingRecordedAppliedVersion) {
-        await verifyForeignKeys(db);
-      }
       const pending = MERCHANT_MIGRATIONS.filter(m => !milestones[m.version - 1]);
       const hasPreexistingTables = [...tables.keys()].some(
         name => !name.startsWith('sqlite_') && !name.startsWith('_cf_') && name !== 'dinkuskit_pass_service_owner',
       );
+      const missingRecordedAppliedVersion = MERCHANT_MIGRATIONS.some(
+        m => milestones[m.version - 1] && !recordedVersions.has(m.version),
+      );
+      // On any pre-existing database performing migration or schema/ledger repair (including a complete
+      // 1..16 ledger missing the v16 table, or a missing prior ledger entry), verify foreign keys before
+      // advancing or recording the ledger.
+      if (hasPreexistingTables && (hasV6Tables || missingRecordedAppliedVersion)) {
+        await verifyForeignKeys(db);
+      }
       const isGapRepair = pending.some(m => milestones.slice(m.version).some(Boolean));
       if (pending.length === 0) {
         await runBatch([], CURRENT_MERCHANT_SCHEMA_VERSION, tables);
@@ -447,10 +468,13 @@ export async function applyPendingMerchantMigrations(
       } else {
         await runBatch(pending, CURRENT_MERCHANT_SCHEMA_VERSION, tables);
       }
+      if (hasPreexistingTables && await settledMerchantSchemaVersion(db, requirePendingOrgIndex) !== CURRENT_MERCHANT_SCHEMA_VERSION) {
+        throw new SchemaMismatchError();
+      }
       return { from: initialFrom, to: CURRENT_MERCHANT_SCHEMA_VERSION };
     } catch (error) {
-      // Foreign-key check violations and PRAGMA errors are terminal and must never be bypassed by retry.
-      if (error instanceof ForeignKeyCheckError) {
+      // Foreign-key check violations, schema mismatches, and PRAGMA errors are terminal and must never be bypassed by retry.
+      if (error instanceof ForeignKeyCheckError || error instanceof SchemaMismatchError) {
         throw error;
       }
       if (ownerOrgId) {

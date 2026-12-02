@@ -1,5 +1,6 @@
 import {
-  ACCOUNT_ISSUER, COMMERCE_CLIENT_ID, COMMERCE_SERVICE, COUPONS_ORIGIN, PAYMENTS_ORIGIN, SHIP_ORIGIN,
+  ACCOUNT_ISSUER, COMMERCE_CLIENT_ID, COMMERCE_SERVICE, COUPONS_ORIGIN, INVENTORY_SERVICE,
+  PAYMENTS_ORIGIN, SHIP_ORIGIN,
   type RegisteredStoreService, type StoreService,
 } from './config.ts';
 import { validateSigningKey } from './jwt.ts';
@@ -149,6 +150,6 @@ export async function readPassServiceRuntime(env: PassServiceEnv): Promise<PassS
     privateJwk,
     signingKey: { kid: validatedKey.kid, publicJwk: validatedKey.publicJwk },
     extraRegistered,
-    disableHostedServices: [COMMERCE_SERVICE],
+    disableHostedServices: [COMMERCE_SERVICE, INVENTORY_SERVICE],
   };
 }

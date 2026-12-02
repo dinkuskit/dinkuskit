@@ -2983,3 +2983,294 @@ test('security regression R11-1..R11-4: same-second redeemed key beats higher-ex
     } finally { mixedPass.close(); }
   } finally { pass.close(); }
 });
+
+test('security regression R12-1..R12-6: ambiguous same-second hosted approvals fail closed, atomic migration guard blocks late foreign org, markerless backfill rejects foreign pending rows, warm view-swap refusal, warm/cold foreign-pending parity, and redeemed_at >= consented_at', async () => {
+  const { MERCHANT_MIGRATIONS, backfillPassServiceOwner } = await import('../src/account/migrate.ts');
+  const {
+    approveConnectionAndBind, denyOwnedStoreConnection, insertStoreConnection, redeemStoreConnection,
+  } = await import('../src/account/store.ts');
+
+  // R12-1: Two pre-rollout hosted approvals sharing exact consented_at = T both fail closed without
+  // overwriting the earlier live key or denying each other; a fresh approval supersedes both and redeems.
+  const hostedSqlite = new Database(':memory:');
+  const hostedDb = wrapDb(hostedSqlite);
+  try {
+    for (const migration of MERCHANT_MIGRATIONS) hostedSqlite.exec(migration.sql);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const futureMs = Date.now() + 300_000;
+    const earlierT = nowSec - 10;
+    const sharedT = nowSec - 2;
+    hostedSqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('hosted-u1', 'Owner', 'hosted@example.test', nowSec, nowSec);
+    hostedSqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('hosted-u1', 'hosted-person-1', nowSec, nowSec);
+    hostedSqlite.prepare(`INSERT INTO dinkuskit_organization
+      (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+      VALUES ('hosted-org-r12', 'Hosted', 'active', 'hosted-u1', 'hosted-biz-1', 'admitted', 'hosted-u1', ?, ?)`).run(nowSec, nowSec);
+    hostedSqlite.prepare(`INSERT INTO dinkuskit_membership
+      (organization_id, user_id, role, status, permissions, created_at, updated_at)
+      VALUES ('hosted-org-r12', 'hosted-u1', 'owner', 'active', '[]', ?, ?)`).run(nowSec, nowSec);
+    hostedSqlite.prepare('INSERT INTO dinkuskit_user_selection (user_id, organization_id, updated_at) VALUES (?, ?, ?)').run('hosted-u1', 'hosted-org-r12', nowSec);
+    hostedSqlite.prepare('INSERT INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at) VALUES (?, ?, ?, ?)').run('hosted-site-1', STORE, 'hosted-biz-1', earlierT);
+    hostedSqlite.prepare('INSERT INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at) VALUES (?, ?, 0, ?, NULL)').run('hosted-site-1', 'payments', earlierT);
+    hostedSqlite.prepare(`INSERT INTO dinkuskit_plugin_key
+      (site_id, plugin, key_hash, created_by_user_id, created_at, last_used_at, window_start, window_count)
+      VALUES ('hosted-site-1', 'payments', 'live-key-hash-earlier', 'hosted-u1', ?, NULL, 0, 0)`).run(earlierT);
+    const seedHostedConn = (id, status, consentedAt, redeemedAt = null) => {
+      hostedSqlite.prepare(`INSERT INTO dinkuskit_store_connection
+        (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+         expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+        VALUES (?, ?, 'payments', 'hosted-site-1', ?, ?, 'cc', 'ch', 2, ?, 5, ?, 'hosted-biz-1', ?, ?, ?, 'hosted-org-r12')`)
+        .run(id, PAYMENTS.client_id, STORE, STORE + PAYMENTS.callback, futureMs, status, consentedAt, redeemedAt, earlierT);
+    };
+    seedHostedConn('hosted-live-0', 'redeemed', earlierT, earlierT);
+    seedHostedConn('hosted-ambig-a', 'approved', sharedT);
+    seedHostedConn('hosted-ambig-b', 'approved', sharedT);
+
+    const resA = await redeemStoreConnection(hostedDb, {
+      connectionId: 'hosted-ambig-a', subject: 'hosted-biz-1', siteId: 'hosted-site-1', siteOrigin: STORE, service: 'payments',
+      key: { plugin: 'payments', hash: 'hash-a', createdByUserId: 'hosted-u1' },
+    });
+    assert.equal(resA, 'not_approved', 'ambiguous same-second hosted approval A must fail closed');
+    assert.equal(hostedSqlite.prepare('SELECT key_hash FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = ?').get('hosted-site-1', 'payments').key_hash, 'live-key-hash-earlier');
+    assert.equal(hostedSqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get('hosted-ambig-b').status, 'approved', 'failed redemption A must not deny peer B');
+
+    const resB = await redeemStoreConnection(hostedDb, {
+      connectionId: 'hosted-ambig-b', subject: 'hosted-biz-1', siteId: 'hosted-site-1', siteOrigin: STORE, service: 'payments',
+      key: { plugin: 'payments', hash: 'hash-b', createdByUserId: 'hosted-u1' },
+    });
+    assert.equal(resB, 'not_approved', 'ambiguous same-second hosted approval B must also fail closed');
+    assert.equal(hostedSqlite.prepare('SELECT key_hash FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = ?').get('hosted-site-1', 'payments').key_hash, 'live-key-hash-earlier');
+
+    // A fresh hosted approval cleanly supersedes both ambiguous approvals and redeems.
+    seedHostedConn('hosted-fresh-c', 'pending', null);
+    hostedSqlite.prepare('UPDATE dinkuskit_store_connection SET account_subject = NULL, organization_id = NULL WHERE connection_id = ?').run('hosted-fresh-c');
+    const approvedC = await approveConnectionAndBind(hostedDb, {
+      connectionId: 'hosted-fresh-c', subject: 'hosted-biz-1', actorUserId: 'hosted-u1', organizationId: 'hosted-org-r12',
+      siteId: 'hosted-site-1', siteOrigin: STORE, service: 'payments',
+    });
+    assert.deepEqual(approvedC, { ok: true });
+    assert.equal(hostedSqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get('hosted-ambig-a').status, 'denied');
+    assert.equal(hostedSqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get('hosted-ambig-b').status, 'denied');
+    const resC = await redeemStoreConnection(hostedDb, {
+      connectionId: 'hosted-fresh-c', subject: 'hosted-biz-1', siteId: 'hosted-site-1', siteOrigin: STORE, service: 'payments',
+      key: { plugin: 'payments', hash: 'hash-c', createdByUserId: 'hosted-u1' },
+    });
+    assert.equal(resC, 'ok');
+    assert.equal(hostedSqlite.prepare('SELECT key_hash FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = ?').get('hosted-site-1', 'payments').key_hash, 'hash-c');
+  } finally { hostedSqlite.close(); }
+
+  const pass = await boot();
+  try {
+    const connectPlugin = async (install) => {
+      const body = connectBody(install);
+      const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(body.request) })).json();
+      pass.remember(started, body.request);
+      assert.equal((await pass.call('/api/store-connections/consent', {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+      })).status, 200);
+      const tokRes = await pass.call('/api/store-connections/token', {
+        method: 'POST', body: JSON.stringify({ client_id: install.client_id, connection_id: started.connection_id, code_verifier: body.verifier }),
+      });
+      return { started, body, exchanged: tokRes, token: await tokRes.json() };
+    };
+    const commerce = await connectPlugin(COMMERCE);
+    const payments = await connectPlugin(PAYMENTS);
+    assert.equal(commerce.exchanged.status, 200);
+    assert.equal(payments.exchanged.status, 200);
+    const siteId = commerce.started.site_id;
+    const ownerRow = pass.sqlite.prepare('SELECT organization_id, owner_user_id, authority_subject FROM dinkuskit_organization').get();
+
+    // R12-2: Lost empty-DB claim where a foreign org commits AFTER verifyExistingOwnerMarkerState
+    // and RIGHT BEFORE migration 16's db.batch executes -> atomic migration guard rolls back migration 16.
+    const lateRaceSqlite = new Database(':memory:');
+    const lateRacePass = await boot(lateRaceSqlite);
+    try {
+      const lateBase = lateRacePass.env.MERCHANT_DB;
+      let claimSeeded = false;
+      let lateForeignOrgInjected = false;
+      const lateRaceDb = {
+        prepare(sql) {
+          const q = lateBase.prepare(sql);
+          q._sql = sql;
+          if (!claimSeeded && sql.includes('CREATE TABLE dinkuskit_pass_service_owner')) {
+            claimSeeded = true;
+            // Concurrent same-issuer claim + clean schema v1..v15 (0 orgs, 0 pending rows) so verifyExistingOwnerMarkerState passes!
+            lateRaceSqlite.exec(`CREATE TABLE dinkuskit_pass_service_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), organization_id TEXT NOT NULL)`);
+            lateRaceSqlite.prepare('INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id) VALUES (1, ?)').run(ownerRow.organization_id);
+            for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 15)) lateRaceSqlite.exec(migration.sql);
+          }
+          return q;
+        },
+        batch(queries) {
+          if (!lateForeignOrgInjected && queries.some(q => typeof q._sql === 'string' && q._sql.includes('CREATE TABLE dinkuskit_plugin_disconnect'))) {
+            lateForeignOrgInjected = true;
+            const now = Math.floor(Date.now() / 1000);
+            lateRaceSqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('late-u', 'Late', 'late@example.test', now, now);
+            lateRaceSqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('late-u', 'late-p', now, now);
+            lateRaceSqlite.prepare(`INSERT INTO dinkuskit_organization
+              (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+              VALUES ('foreign-late-org', 'Foreign Late', 'active', 'late-u', 'late-biz', 'admitted', 'late-u', ?, ?)`).run(now, now);
+          }
+          return lateBase.batch(queries);
+        },
+      };
+      const lateRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        { ...lateRacePass.env, MERCHANT_DB: lateRaceDb },
+      );
+      assert.equal(claimSeeded, true);
+      assert.equal(lateForeignOrgInjected, true);
+      assert.deepEqual([lateRes.status, await lateRes.json()], [403, { error: 'owner_unavailable' }]);
+      assert.equal(
+        lateRaceSqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get().count,
+        0,
+        'atomic migration guard must roll back migration 16 when foreign org commits right before batch',
+      );
+      assert.equal(
+        lateRaceSqlite.prepare('SELECT MAX(version) AS v FROM dinkuskit_schema_migrations').get().v,
+        15,
+        'schema ledger must remain at version 15 after rolled-back migration 16',
+      );
+    } finally { lateRacePass.close(); }
+
+    // R12-3: Markerless pre-upgrade schema-15 DB with sole matching org + existing live foreign pending
+    // connection (no race) fails closed without creating dinkuskit_pass_service_owner or running migration 16.
+    const backfillSqlite = new Database(':memory:');
+    for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 15)) backfillSqlite.exec(migration.sql);
+    const nowSec = Math.floor(Date.now() / 1000);
+    backfillSqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run(ownerRow.owner_user_id, 'Owner', 'owner@example.test', nowSec, nowSec);
+    backfillSqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run(ownerRow.owner_user_id, 'person-r12', nowSec, nowSec);
+    backfillSqlite.prepare(`INSERT INTO dinkuskit_organization
+      (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+      VALUES (?, 'Owner', 'active', ?, ?, 'admitted', ?, ?, ?)`).run(ownerRow.organization_id, ownerRow.owner_user_id, ownerRow.authority_subject, ownerRow.owner_user_id, nowSec, nowSec);
+    backfillSqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES ('hosted-pending-preupgrade', 'dinkus-commerce-emdash', 'commerce', 'other-site', 'https://other.example.test',
+       'https://other.example.test/_emdash/admin/plugins/r_other/settings', 'cc', 'ch', 2, ?, 5, 'pending', NULL, NULL, NULL, ?, NULL)`)
+      .run(Date.now() + 60_000, nowSec);
+    const backfillPass = await boot(backfillSqlite);
+    try {
+      assert.equal(await backfillPassServiceOwner(backfillPass.env.MERCHANT_DB, ownerRow.organization_id), 'failed');
+      const backfillRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        backfillPass.env,
+      );
+      assert.deepEqual([backfillRes.status, await backfillRes.json()], [403, { error: 'owner_unavailable' }]);
+      assert.equal(
+        backfillSqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE name IN ('dinkuskit_pass_service_owner', 'dinkuskit_plugin_disconnect')").get().count,
+        0,
+        'markerless backfill with live foreign pending connection must create neither marker table nor migration 16',
+      );
+    } finally { backfillPass.close(); }
+
+    // R12-4: Warm isolate (cached migrated binding) on ownerless DB where dinkuskit_pass_service_owner
+    // is swapped to a view refuses both HTTP routes and direct SQL ownerless writes.
+    const warmViewPass = await boot();
+    try {
+      const startBody = connectBody(COMMERCE);
+      const initStart = await warmViewPass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(startBody.request) });
+      assert.equal(initStart.status, 200);
+      const { connection_id: pendingConnId, site_id: warmSiteId } = await initStart.json();
+      assert.equal(warmViewPass.sqlite.prepare('SELECT COUNT(*) AS c FROM dinkuskit_organization').get().c, 0);
+
+      // Replace marker table with a view returning the exact same singleton on the already-warm isolate!
+      warmViewPass.sqlite.exec('DROP TABLE dinkuskit_pass_service_owner');
+      warmViewPass.sqlite.exec(`CREATE VIEW dinkuskit_pass_service_owner AS SELECT 1 AS singleton, '${ownerRow.organization_id}' AS organization_id`);
+
+      const warmStart = await warmViewPass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+      assert.deepEqual([warmStart.status, await warmStart.json()], [403, { error: 'owner_unavailable' }]);
+      const warmApprove = await warmViewPass.call('/api/store-connections/consent', {
+        method: 'POST', headers: warmViewPass.owner, body: JSON.stringify({ connection_id: pendingConnId, action: 'approve' }),
+      });
+      assert.deepEqual([warmApprove.status, await warmApprove.json()], [403, { error: 'owner_unavailable' }]);
+      const warmDeny = await warmViewPass.call('/api/store-connections/consent', {
+        method: 'POST', headers: warmViewPass.owner, body: JSON.stringify({ connection_id: pendingConnId, action: 'deny' }),
+      });
+      assert.deepEqual([warmDeny.status, await warmDeny.json()], [403, { error: 'owner_unavailable' }]);
+
+      // Even direct store.ts SQL writes against the spoofed view fail closed atomically!
+      assert.equal(await insertStoreConnection(warmViewPass.env.MERCHANT_DB, {
+        connectionId: 'direct-view-conn', protocolVersion: 2, clientId: COMMERCE.client_id, service: 'commerce',
+        siteId: warmSiteId, siteOrigin: STORE, callbackUri: SELF_HOSTED_COMMERCE_CALLBACK,
+        codeChallenge: 'cc', challenge: 'ch', expiresAt: Date.now() + 60_000, intervalSeconds: 5,
+        status: 'pending', accountSubject: null, consentedAt: null, redeemedAt: null, createdAt: nowSec,
+      }, { singleOrganizationId: ownerRow.organization_id }), false);
+      assert.equal(await denyOwnedStoreConnection(warmViewPass.env.MERCHANT_DB, pendingConnId, ownerRow.authority_subject, {
+        mode: 'self-hosted', organizationId: ownerRow.organization_id, actorUserId: ownerRow.owner_user_id, allowOwnerless: true,
+      }), false);
+      const directBoot = await approveConnectionAndBind(warmViewPass.env.MERCHANT_DB, {
+        connectionId: pendingConnId, subject: ownerRow.authority_subject, actorUserId: ownerRow.owner_user_id,
+        organizationId: ownerRow.organization_id, siteId: warmSiteId, siteOrigin: STORE, service: 'commerce',
+        singleOrganization: true,
+        bootstrapOwner: {
+          userId: ownerRow.owner_user_id, email: 'owner@example.test', personSubject: 'person-view',
+          businessSubject: ownerRow.authority_subject, organizationId: ownerRow.organization_id, organizationName: 'Owner',
+        },
+      });
+      assert.equal(directBoot.ok, false);
+      assert.equal(warmViewPass.sqlite.prepare('SELECT COUNT(*) AS c FROM dinkuskit_organization').get().c, 0);
+    } finally { warmViewPass.close(); }
+
+    // R12-5: Warm and cold Workers behave identically (both 403 owner_unavailable) when an active owner
+    // and a live foreign pending connection coexist; both recover to 200 once the foreign row expires.
+    const commercePassRes = await pass.call('/api/store-passes', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${commerce.token.store_key}` },
+      body: JSON.stringify({ audience: 'dinkuskit', scope: 'commerce:settings', site_id: siteId }),
+    });
+    assert.equal(commercePassRes.status, 200);
+    const { access_token: commercePass } = await commercePassRes.json();
+    const saveRes = await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: pass.owner,
+      body: JSON.stringify({ site_id: siteId, shipping_mode: 'free', payments_mode: 'test' }),
+    });
+    assert.equal(saveRes.status, 200);
+
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES ('r12-foreign-live', 'dinkus-commerce-emdash', 'commerce', 'other-site', 'https://other.example.test',
+       'https://other.example.test/_emdash/admin/plugins/r_other/settings', 'cc', 'ch', 2, ?, 5, 'pending', NULL, NULL, NULL, ?, NULL)`)
+      .run(Date.now() + 60_000, nowSec);
+    const settingsDeps = { fetchStatus: async () => ({ status: 200, body: { state: 'ready', bindingRef: 'bind_r12', connectionEvidence: { provider: 'stripe', accountRef: 'acct_r12' } } }) };
+    const warmSettingsGet = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, { headers: { authorization: `Bearer ${commercePass}` } }),
+      pass.env, settingsDeps,
+    );
+    const coldSettingsGet = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, { headers: { authorization: `Bearer ${commercePass}` } }),
+      { ...pass.env, MERCHANT_DB: wrapDb(pass.sqlite) }, settingsDeps,
+    );
+    const warmSettingsPost = await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: pass.owner,
+      body: JSON.stringify({ site_id: siteId, shipping_mode: 'free', payments_mode: 'test' }),
+    });
+    const coldSettingsPost = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, {
+        method: 'POST', headers: pass.owner,
+        body: JSON.stringify({ site_id: siteId, shipping_mode: 'free', payments_mode: 'test' }),
+      }),
+      { ...pass.env, MERCHANT_DB: wrapDb(pass.sqlite) },
+    );
+    assert.deepEqual([warmSettingsGet.status, await warmSettingsGet.json()], [403, { error: 'owner_unavailable' }]);
+    assert.deepEqual([coldSettingsGet.status, await coldSettingsGet.json()], [403, { error: 'owner_unavailable' }]);
+    assert.deepEqual([warmSettingsPost.status, await warmSettingsPost.json()], [403, { error: 'owner_unavailable' }]);
+    assert.deepEqual([coldSettingsPost.status, await coldSettingsPost.json()], [403, { error: 'owner_unavailable' }]);
+    pass.sqlite.prepare("UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = 'r12-foreign-live'").run(Date.now() - 1000);
+    const recoveredGet = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, { headers: { authorization: `Bearer ${commercePass}` } }),
+      pass.env, settingsDeps,
+    );
+    assert.equal(recoveredGet.status, 200);
+
+    // R12-6: Monotonic same-second reconnect consent (consented_at = T+1 redeemed in second T)
+    // persists redeemed_at >= consented_at so redemption never precedes consent in the audit log.
+    const futureConsent = Math.floor(Date.now() / 1000) + 5;
+    pass.sqlite.prepare("UPDATE dinkuskit_store_connection SET consented_at = ? WHERE service = 'commerce' AND status = 'redeemed'").run(futureConsent);
+    const rapidReconnect = await connectPlugin(COMMERCE);
+    assert.equal(rapidReconnect.exchanged.status, 200);
+    const rapidRow = pass.sqlite.prepare('SELECT consented_at, redeemed_at FROM dinkuskit_store_connection WHERE connection_id = ?').get(rapidReconnect.started.connection_id);
+    assert.equal(rapidRow.consented_at, futureConsent + 1);
+    assert.ok(rapidRow.redeemed_at >= rapidRow.consented_at, `expected redeemed_at (${rapidRow.redeemed_at}) >= consented_at (${rapidRow.consented_at})`);
+  } finally { pass.close(); }
+});

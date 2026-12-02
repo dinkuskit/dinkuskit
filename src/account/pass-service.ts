@@ -7,7 +7,10 @@ import { DEFAULT_ORGANIZATION_NAME } from './organizations.ts';
 import { canonicalAccountId } from './identity.ts';
 import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassServiceRuntime } from './pass-config.ts';
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
-import { applyPendingMerchantMigrations, backfillPassServiceOwner, claimPassServiceDatabase, matchesPassServiceOwner } from './migrate.ts';
+import {
+  applyPendingMerchantMigrations, backfillPassServiceOwner, claimPassServiceDatabase,
+  matchesPassServiceOwner, PassServiceOwnerGuardError,
+} from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
 import {
   denyOwnedStoreConnection, hasForeignPendingConnections, loadStoreConnection,
@@ -164,6 +167,16 @@ async function verifyExistingOwnerMarkerState(db: D1Database, organizationId: st
   return true;
 }
 
+async function runGuardedMigrations(db: D1Database, organizationId: string): Promise<boolean> {
+  try {
+    await applyPendingMerchantMigrations(db, { passServiceOrganizationId: organizationId });
+    return true;
+  } catch (error) {
+    if (error instanceof PassServiceOwnerGuardError) return false;
+    throw error;
+  }
+}
+
 async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
   if (migrated.get(db) === ids.organizationId) return true;
   // Never run migrations against a mistakenly bound foreign (merchant or non-merchant) or multi-organization D1 database.
@@ -184,29 +197,38 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
     if (claimed === 'existing_same_owner' && !await verifyExistingOwnerMarkerState(db, ids.organizationId)) {
       return false;
     }
-    await applyPendingMerchantMigrations(db);
+    if (!await runGuardedMigrations(db, ids.organizationId)) return false;
     migrated.set(db, ids.organizationId);
     return true;
   }
   if (tableNames.includes('dinkuskit_pass_service_owner')) {
     if (!await verifyExistingOwnerMarkerState(db, ids.organizationId)) return false;
     // Owned by this exact issuer (including recovery from an interrupted initial migration).
-    await applyPendingMerchantMigrations(db);
+    if (!await runGuardedMigrations(db, ids.organizationId)) return false;
     migrated.set(db, ids.organizationId);
     return true;
   }
   // Pre-existing database without a pass-service ownership marker: ONLY accept an already-established
-  // pre-upgrade self-hosted DB whose sole organization row matches this exact issuer.
-  // Never adopt a 0-org hosted database or any foreign/non-merchant database.
-  if (!tableNames.includes('dinkuskit_organization')) return false;
+  // pre-upgrade self-hosted DB whose sole organization row matches this exact issuer and has zero
+  // live foreign pending connections. Never adopt a 0-org hosted database or any foreign/non-merchant database.
+  if (!tableNames.includes('dinkuskit_organization') || !tableNames.includes('dinkuskit_store_connection')) return false;
   const existing = await db.prepare('SELECT organization_id FROM dinkuskit_organization LIMIT 2')
     .all<{ organization_id: string }>();
   const rows = existing.results ?? [];
   if (rows.length !== 1 || rows[0]!.organization_id !== ids.organizationId) {
     return false;
   }
-  if (!await backfillPassServiceOwner(db, ids.organizationId)) return false;
-  await applyPendingMerchantMigrations(db);
+  try {
+    if (await hasForeignPendingConnections(db, ids.organizationId)) return false;
+  } catch {
+    return false;
+  }
+  const backfilled = await backfillPassServiceOwner(db, ids.organizationId);
+  if (backfilled === 'failed') return false;
+  if (backfilled === 'existing_same_owner' && !await verifyExistingOwnerMarkerState(db, ids.organizationId)) {
+    return false;
+  }
+  if (!await runGuardedMigrations(db, ids.organizationId)) return false;
   migrated.set(db, ids.organizationId);
   return true;
 }
@@ -321,7 +343,7 @@ async function postJsonSettings(request: Request, runtime: PassServiceRuntime, o
   if (Object.keys(record).some(key => !allowed.has(key))) return json(400, { error: 'invalid_request' });
   const body = settingsFromRecord(record, record.shipping_mode === 'flat');
   if (!body) return json(400, { error: 'invalid_request' });
-  if (!await ensureDedicatedSchema(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
+  if (!await verifyDedicatedDb(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
   const owner = await selectOwner(runtime.db, ownerIds);
   if (!owner) return json(403, { error: 'owner_unavailable' });
   const saved = await saveOwnedSettings(runtime, owner, body);
@@ -335,7 +357,7 @@ async function postSettingsForm(request: Request, runtime: PassServiceRuntime, o
   const params = new URLSearchParams(limited.text);
   const token = params.get('owner_token') ?? '';
   if (params.getAll('owner_token').length !== 1 || !await sameSecret(token, runtime.ownerToken)) return html(401, 'The owner token was not accepted.');
-  if (!await ensureDedicatedSchema(runtime.db, ownerIds)) return html(403, 'This pass service owner is unavailable.');
+  if (!await verifyDedicatedDb(runtime.db, ownerIds)) return html(403, 'This pass service owner is unavailable.');
   const owner = await selectOwner(runtime.db, ownerIds);
   if (!owner) return html(403, 'This pass service has no owner yet.');
   const body = settingsFromRecord({
@@ -482,11 +504,20 @@ async function postJson(request: Request): Promise<{ ok: true; value: unknown } 
   catch { return { ok: false, response: json(400, { error: 'invalid_request' }) }; }
 }
 
-async function allowSelfHostedDb(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
+async function verifyDedicatedDb(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
   if (!await ensureDedicatedSchema(db, ids)) return false;
+  if (!await matchesPassServiceOwner(db, ids.organizationId)) return false;
+  try {
+    return !await hasForeignPendingConnections(db, ids.organizationId);
+  } catch {
+    return false;
+  }
+}
+
+async function allowSelfHostedDb(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
+  if (!await verifyDedicatedDb(db, ids)) return false;
   if (await selectOwner(db, ids)) return true;
-  if (await organizationCount(db) !== 0) return false;
-  return !await hasForeignPendingConnections(db, ids.organizationId);
+  return await organizationCount(db) === 0;
 }
 
 export async function handlePassService(request: Request, env: PassServiceEnv, deps: PassServiceDeps = {}): Promise<Response> {
@@ -555,7 +586,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   if (url.pathname === '/api/store-connections/finish' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    if (!await ensureDedicatedSchema(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
+    if (!await verifyDedicatedDb(runtime.db, ownerIds)) return json(403, { error: 'owner_unavailable' });
     const owner = await selectOwner(runtime.db, ownerIds);
     if (!owner) return json(403, { error: 'owner_unavailable' });
     return finishStoreSetup({

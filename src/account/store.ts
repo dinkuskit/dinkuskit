@@ -27,6 +27,9 @@ export const SELF_HOSTED_ORG_PREFIX = 'pass-owner-org-';
 export const SELF_HOSTED_BUSINESS_PREFIX = 'pass-owner-business-';
 /** Exact integer Unix milliseconds from SQLite's live clock (avoids Julian-day float rounding). */
 export const SQLITE_NOW_MS = "CAST(round(unixepoch('subsec') * 1000) AS INTEGER)";
+const PASS_SERVICE_OWNER_TABLE_GUARD = `EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_pass_service_owner')
+  AND EXISTS (SELECT 1 FROM dinkuskit_pass_service_owner WHERE singleton = 1 AND organization_id = ?)
+  AND (SELECT COUNT(*) FROM dinkuskit_pass_service_owner) = 1`;
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
 /**
@@ -148,7 +151,7 @@ export async function insertStoreConnection(
         )
         OR (
           NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-          AND EXISTS (SELECT 1 FROM dinkuskit_pass_service_owner WHERE singleton = 1 AND organization_id = ?)
+          AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
         )
       )
       AND NOT EXISTS (
@@ -239,7 +242,7 @@ export async function denyOwnedStoreConnection(
   if (options.mode === 'self-hosted') {
     const orgClause = options.allowOwnerless
       ? `AND NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-        AND EXISTS (SELECT 1 FROM dinkuskit_pass_service_owner WHERE singleton = 1 AND organization_id = ?)`
+        AND ${PASS_SERVICE_OWNER_TABLE_GUARD}`
       : `AND EXISTS (
           SELECT 1 FROM dinkuskit_organization o
           JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
@@ -412,7 +415,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
             )
             OR (
               NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-              AND EXISTS (SELECT 1 FROM dinkuskit_pass_service_owner WHERE singleton = 1 AND organization_id = ?)
+              AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
               AND NOT EXISTS (SELECT 1 FROM "user" WHERE email = ? AND id <> ?)
               AND NOT EXISTS (SELECT 1 FROM dinkuskit_account WHERE user_id = ? AND disabled = 1)
             )
@@ -575,9 +578,10 @@ export async function redeemStoreConnection(db: D1Database, input: {
     : ` AND o.organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%'`;
   // Statement 0 atomically transitions approved -> 'redeemed' (changes() = 1 on winner, 0 on loser).
   // Statement 1 (optional key upsert, unconditional ON CONFLICT DO UPDATE) runs iff changes() > 0,
-  // preserving changes() = 1 on winner and 0 on loser. Statement 2 (superseding older pre-rollout
-  // approvals) also gates on changes() > 0 so a losing concurrent exchange executes zero writes.
-  const redeem = db.prepare(`UPDATE dinkuskit_store_connection SET status = 'redeemed', redeemed_at = ?
+  // preserving changes() = 1 on winner and 0 on loser. Statement 2 (superseding strictly older
+  // pre-rollout approvals) also gates on changes() > 0 so a losing concurrent exchange executes zero writes.
+  const redeem = db.prepare(`UPDATE dinkuskit_store_connection
+    SET status = 'redeemed', redeemed_at = MAX(?, COALESCE(consented_at, 0))
     WHERE connection_id = ? AND status = 'approved' AND protocol_version = 2 AND account_subject = ? AND service = ? AND site_id = ? AND site_origin = ?
       AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}${orgScope}
       AND NOT EXISTS (
@@ -585,10 +589,8 @@ export async function redeemStoreConnection(db: D1Database, input: {
         WHERE newer.site_id = dinkuskit_store_connection.site_id
           AND newer.service = dinkuskit_store_connection.service
           AND newer.connection_id <> dinkuskit_store_connection.connection_id
-          AND (
-            (newer.status = 'redeemed' AND COALESCE(newer.consented_at, 0) >= COALESCE(dinkuskit_store_connection.consented_at, 0))
-            OR (newer.status = 'approved' AND COALESCE(newer.consented_at, 0) > COALESCE(dinkuskit_store_connection.consented_at, 0))
-          )
+          AND newer.status IN ('approved', 'redeemed')
+          AND COALESCE(newer.consented_at, 0) >= COALESCE(dinkuskit_store_connection.consented_at, 0)
       )
       AND EXISTS (SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
         JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
@@ -609,7 +611,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
     .bind(input.siteId, input.key.plugin, input.key.hash, input.key.createdByUserId, nowSeconds());
   const supersedeOlder = db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied'
     WHERE changes() > 0 AND site_id = ? AND service = ? AND status = 'approved' AND connection_id <> ?
-      AND COALESCE(consented_at, 0) <= COALESCE((SELECT consented_at FROM dinkuskit_store_connection WHERE connection_id = ?), -1)`)
+      AND COALESCE(consented_at, 0) < COALESCE((SELECT consented_at FROM dinkuskit_store_connection WHERE connection_id = ?), -1)`)
     .bind(input.siteId, input.service, input.connectionId, input.connectionId);
   const [result] = await db.batch(
     key ? [redeem, key, supersedeOlder] : [redeem, supersedeOlder],

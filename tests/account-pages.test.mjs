@@ -189,6 +189,21 @@ test('a store with nothing left on leaves Your stores for the archive', async ()
     assert.match(before, /kept\.stores\.example/);
     assert.match(before, /retired\.stores\.example/);
     assert.match(before, /Revoke inventory/);
+    // Dashboard layout: wide store cards with structured rows, never the narrow account form.
+    assert.doesNotMatch(before, /account-form store-setup/, 'store cards are not squeezed into .account-form');
+    assert.match(before, /class="account-panel store-dashboard-panel/);
+    assert.match(before, /<article class="store-card[^"]*" id="store-/);
+    assert.match(before, /class="store-card-head[^"]*"[^>]*>\s*<h3[^>]*>https:\/\/\w+\.stores\.example<\/h3>\s*<p class="store-id[^"]*"[^>]*>Store ID: <code[^>]*>/);
+    assert.match(before, /<ul aria-label="Connected plugins" class="store-rows/);
+    assert.match(before, /<ul aria-label="Services" class="store-rows/);
+    assert.match(before, /<li class="store-row/);
+    assert.match(before, /class="store-rows binding-rows/);
+    const shipping = await page(runtime, owner, `/account/sites?store=${encodeURIComponent(kept.siteId)}&tab=shipping`);
+    assert.match(shipping, /<fieldset class="checkout-fieldset[^"]*"[^>]*>\s*<legend[^>]*>Shipping charge<\/legend>/);
+    assert.match(shipping, /class="checkout-help[^"]*"[^>]*>Needs Commerce 0\.7\.0 or later; an older Commerce charges the flat amount\.<\/p>/);
+    assert.match(shipping, /aria-label="Flat charge in dollars"/);
+    const payments = await page(runtime, owner, `/account/sites?store=${encodeURIComponent(kept.siteId)}&tab=payments`);
+    assert.match(payments, /<fieldset class="checkout-fieldset[^"]*"[^>]*>\s*<legend[^>]*>Payments<\/legend>/);
     assert.doesNotMatch(before, /press Connect in the store to connect again/);
     const revoke = await request(runtime, owner, '/account/sites', {
       method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },

@@ -201,6 +201,7 @@ export async function consentStoreConnection(input: {
   if (!connection) return { ok: false, reason: 'unknown_connection', status: 404 };
   if (connection.protocolVersion !== STORE_CONNECTION_PROTOCOL_VERSION) return { ok: false, reason: 'unsupported_protocol', status: 400 };
   if (input.singleOrganization && connection.organizationId !== input.organizationId) return { ok: false, reason: 'owner_unavailable', status: 403 };
+  if (!input.singleOrganization && connection.organizationId?.startsWith(SELF_HOSTED_ORG_PREFIX)) return { ok: false, reason: 'organization_forbidden', status: 403 };
   if (connection.accountSubject && connection.accountSubject !== authoritySubject) return { ok: false, reason: 'not_owner', status: 403 };
   if (Date.now() >= connection.expiresAt) return { ok: false, reason: 'expired_token', status: 400 };
   if (connection.status !== 'pending') return { ok: false, reason: 'not_pending', status: 400 };
@@ -209,7 +210,9 @@ export async function consentStoreConnection(input: {
       input.db,
       connection.connectionId,
       authoritySubject,
-      input.singleOrganization ? { expectedOrganizationId: input.organizationId } : undefined,
+      input.singleOrganization
+        ? { expectedOrganizationId: input.organizationId, actorUserId: input.merchant.userId }
+        : { organizationId: input.organizationId, actorUserId: input.merchant.userId },
     )) {
       return { ok: false, reason: 'not_owner', status: 403 };
     }

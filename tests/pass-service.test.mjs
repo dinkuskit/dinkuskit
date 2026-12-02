@@ -1819,8 +1819,9 @@ test('security regression R6-1..R6-6: single-clock bootstrap batch, hosted refus
     );
     assert.equal(expiredMidBatch, true);
     assert.deepEqual([approved.status, await approved.json()], [200, { approved: true }]);
-    assert.ok(seenBatchSql.length >= 7, 'expected single atomic approve+bootstrap batch');
-    assert.ok(seenBatchSql[0].includes("SET status = 'approved'"), 'Statement 0 must perform the atomic pending->approved transition');
+    assert.ok(seenBatchSql.length >= 8, 'expected single atomic approve+bootstrap batch');
+    assert.ok(seenBatchSql[0].includes('SET status = ?, account_subject = ?'), 'Statement 0 must perform the atomic pending->attemptStatus transition');
+    assert.ok(seenBatchSql.at(-1).includes("SET status = 'approved'"), 'final statement must finalize attemptStatus->approved');
     for (const sql of seenBatchSql.slice(1)) {
       assert.equal(sql.includes('unixepoch'), false, 'subsequent batch statements must not re-evaluate SQLite live clock');
     }
@@ -1992,5 +1993,280 @@ test('security regression R6-1..R6-6: single-clock bootstrap batch, hosted refus
     assert.equal(suspendedBeforeCancel, true);
     assert.deepEqual([cancelWhileSuspended.status, await cancelWhileSuspended.json()], [403, { error: 'owner_unavailable' }]);
     assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_plugin_key WHERE site_id = ?').get(firstStart.site_id).count, 1);
+  } finally { pass.close(); }
+});
+
+test('security regression R7-1..R7-7: hosted claim/approve/start isolation, zero-write losing approval batch, hosted cancel suspension guard, hosted deny actor binding, atomic empty-DB claim, and live settings form preservation', async () => {
+  // R7-5: Empty-table snapshot race with concurrent hosted schema-15 initialization applies ZERO migration 16 DDL.
+  const raceSqlite = new Database(':memory:');
+  const { MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
+  const racePass = await boot(raceSqlite);
+  try {
+    const baseDb = racePass.env.MERCHANT_DB;
+    let hostedInitRaced = false;
+    const racingEmptyDb = {
+      prepare(sql) {
+        const q = baseDb.prepare(sql);
+        if (!hostedInitRaced && sql.includes('CREATE TABLE dinkuskit_schema_migrations')) {
+          hostedInitRaced = true;
+          for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 15)) {
+            raceSqlite.exec(migration.sql);
+          }
+        }
+        return q;
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const racedRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+      { ...racePass.env, MERCHANT_DB: racingEmptyDb },
+    );
+    assert.equal(hostedInitRaced, true);
+    assert.deepEqual([racedRes.status, await racedRes.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(
+      raceSqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get().count,
+      0,
+      'atomic empty-DB claim must abort cleanly without applying migration 16 to raced hosted schema-15 DB',
+    );
+  } finally { racePass.close(); }
+
+  // R7-1, R7-2, R7-6, R7-7 on a self-hosted pass service.
+  const pass = await boot();
+  try {
+    const { claimPendingConnection, approveConnectionAndBind, denyOwnedStoreConnection } = await import('../src/account/store.ts');
+    const { startStoreConnection, consentStoreConnection } = await import('../src/account/connect.ts');
+    const { cancelPluginKey } = await import('../src/account/store-passes.ts');
+
+    const commerce = connectBody(COMMERCE);
+    const pending = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
+    pass.remember(pending, commerce.request);
+    const stampedOrgId = pass.sqlite.prepare('SELECT organization_id FROM dinkuskit_store_connection WHERE connection_id = ?').get(pending.connection_id).organization_id;
+    assert.ok(stampedOrgId && stampedOrgId.startsWith('pass-owner-org-'));
+
+    // R7-1: Hosted claimPendingConnection refuses self-hosted pending row and leaves account_subject NULL.
+    const claimedByHosted = await claimPendingConnection(pass.env.MERCHANT_DB, pending.connection_id, 'hosted-attacker-sub');
+    assert.equal(claimedByHosted, null);
+    assert.equal(
+      pass.sqlite.prepare('SELECT account_subject FROM dinkuskit_store_connection WHERE connection_id = ?').get(pending.connection_id).account_subject,
+      null,
+    );
+
+    // R7-6: Hosted startStoreConnection refuses to insert a NULL-org pending row into an ownerless D1 holding a live self-hosted pending row.
+    const hostedStartOwnerless = await startStoreConnection(
+      pass.env.MERCHANT_DB,
+      connectBody(COMMERCE).request,
+      'https://dinkuskit.com',
+      {
+        extraRegistered: [{
+          clientId: COMMERCE.client_id, service: 'commerce', exactOrigin: STORE, callbackPath: COMMERCE.callback,
+          proofPath: '/_emdash/api/plugins/r_selfhostedcomm01/store-proof', audience: 'dinkuskit', scope: 'store:key',
+          plugin: 'commerce', grants: false, registersStore: true, turnsOn: false,
+        }],
+      },
+    );
+    assert.deepEqual([hostedStartOwnerless.status, await hostedStartOwnerless.json()], [403, { error: 'owner_unavailable' }]);
+
+    // R7-2: Concurrent losing approval batch executes ZERO writes (cannot recreate a removed owner membership or upsert a grant).
+    const firstReceipt = {
+      version: 2, connection_id: pending.connection_id, challenge: pending.challenge, client_id: commerce.request.client_id,
+      service: commerce.request.service, site_id: pending.site_id, site_origin: STORE, callback_uri: commerce.request.callback_uri,
+      code_challenge: commerce.request.code_challenge, expires_at: pending.expires_at,
+    };
+    let loserBatchRan = false;
+    const baseDb = pass.env.MERCHANT_DB;
+    const losingRaceDb = {
+      prepare: sql => baseDb.prepare(sql),
+      async batch(queries) {
+        if (!loserBatchRan && queries.length >= 7) {
+          loserBatchRan = true;
+          // Winner approves the connection cleanly first...
+          assert.equal((await pass.call('/api/store-connections/consent', {
+            method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: pending.connection_id, action: 'approve' }),
+          })).status, 200);
+          // ...then owner membership is removed concurrently BEFORE loser's batch runs!
+          pass.sqlite.prepare('DELETE FROM dinkuskit_membership').run();
+        }
+        return baseDb.batch(queries);
+      },
+    };
+    const loserRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: pending.connection_id, action: 'approve' }),
+      }),
+      { ...pass.env, MERCHANT_DB: losingRaceDb },
+      { proofFetch: async () => ({ ok: true, transport: 'simulation', receipt: firstReceipt }) },
+    );
+    assert.equal(loserBatchRan, true);
+    assert.deepEqual([loserRes.status, await loserRes.json()], [409, { error: 'approval_failed' }]);
+    assert.equal(
+      pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_membership').get().count,
+      0,
+      'losing approval batch must execute 0 writes and never recreate removed membership',
+    );
+    // Restore owner membership so subsequent checks run against a normal active self-hosted org.
+    const nowSec = Math.floor(Date.now() / 1000);
+    const orgRow = pass.sqlite.prepare('SELECT organization_id, owner_user_id, authority_subject FROM dinkuskit_organization').get();
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_membership
+      (organization_id, user_id, role, status, permissions, created_at, updated_at)
+      VALUES (?, ?, 'owner', 'active', '[]', ?, ?)`).run(orgRow.organization_id, orgRow.owner_user_id, nowSec, nowSec);
+
+    // R7-6 (active org): Hosted startStoreConnection ALSO refuses a D1 owned by a self-hosted org.
+    const hostedStartOwned = await startStoreConnection(
+      pass.env.MERCHANT_DB,
+      connectBody(COMMERCE).request,
+      'https://dinkuskit.com',
+      {
+        extraRegistered: [{
+          clientId: COMMERCE.client_id, service: 'commerce', exactOrigin: STORE, callbackPath: COMMERCE.callback,
+          proofPath: '/_emdash/api/plugins/r_selfhostedcomm01/store-proof', audience: 'dinkuskit', scope: 'store:key',
+          plugin: 'commerce', grants: false, registersStore: true, turnsOn: false,
+        }],
+      },
+    );
+    assert.deepEqual([hostedStartOwned.status, await hostedStartOwned.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_store_connection WHERE organization_id IS NULL').get().count, 0);
+
+    // R7-7: Settings HTML form defaults Payments to Keep current (""), refuses blank on first save, and preserves live=1 when editing shipping.
+    const settingsHtml = await (await pass.call('/account/settings')).text();
+    assert.match(settingsHtml, /<option value="" selected>/);
+    const firstBlankPayments = await pass.call('/account/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        owner_token: pass.env.PASS_OWNER_TOKEN,
+        site_id: pending.site_id,
+        shipping_mode: 'free',
+        shipping_amount: '0.00',
+        shipping_free_over: '',
+        payments_mode: '',
+      }).toString(),
+    });
+    assert.equal(firstBlankPayments.status, 400);
+    assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_commerce_settings').get().count, 0);
+
+    // Explicitly save Live mode first.
+    const saveLive = await pass.call('/account/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        owner_token: pass.env.PASS_OWNER_TOKEN,
+        site_id: pending.site_id,
+        shipping_mode: 'free',
+        shipping_amount: '0.00',
+        shipping_free_over: '',
+        payments_mode: 'live',
+      }).toString(),
+    });
+    assert.equal(saveLive.status, 200);
+    assert.equal(pass.sqlite.prepare('SELECT live FROM dinkuskit_commerce_settings WHERE site_id = ?').get(pending.site_id).live, 1);
+
+    // Edit ONLY shipping charge leaving Payments at default "" -> updates shipping revision while keeping live = 1!
+    const editShippingOnly = await pass.call('/account/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        owner_token: pass.env.PASS_OWNER_TOKEN,
+        site_id: pending.site_id,
+        shipping_mode: 'flat',
+        shipping_amount: '7.50',
+        shipping_free_over: '',
+        payments_mode: '',
+      }).toString(),
+    });
+    assert.equal(editShippingOnly.status, 200);
+    assert.deepEqual(
+      pass.sqlite.prepare('SELECT shipping_mode, shipping_minor, shipping_revision, live FROM dinkuskit_commerce_settings WHERE site_id = ?').get(pending.site_id),
+      { shipping_mode: 'flat', shipping_minor: 750, shipping_revision: 2, live: 1 },
+    );
+
+    // R7-1 (hosted approve), R7-3 (hosted cancel during suspension), and R7-4 (hosted deny after ownership transfer).
+    const hostedSqlite = new Database(':memory:');
+    hostedSqlite.pragma('foreign_keys = ON');
+    for (const migration of MERCHANT_MIGRATIONS) hostedSqlite.exec(migration.sql);
+    const hostedDb = wrapDb(hostedSqlite);
+    try {
+      hostedSqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('old-owner', 'Old', 'old@example.test', nowSec, nowSec);
+      hostedSqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('new-owner', 'New', 'new@example.test', nowSec, nowSec);
+      hostedSqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('old-owner', 'old-p', nowSec, nowSec);
+      hostedSqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('new-owner', 'new-p', nowSec, nowSec);
+      hostedSqlite.prepare(`INSERT INTO dinkuskit_organization
+        (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+        VALUES ('hosted-org-1', 'Hosted 1', 'active', 'new-owner', 'hosted-biz-1', 'admitted', 'old-owner', ?, ?)`).run(nowSec, nowSec);
+      hostedSqlite.prepare(`INSERT INTO dinkuskit_membership
+        (organization_id, user_id, role, status, permissions, created_at, updated_at)
+        VALUES ('hosted-org-1', 'new-owner', 'owner', 'active', '[]', ?, ?)`).run(nowSec, nowSec);
+      hostedSqlite.prepare('INSERT INTO dinkuskit_user_selection (user_id, organization_id, updated_at) VALUES (?, ?, ?)').run('new-owner', 'hosted-org-1', nowSec);
+      hostedSqlite.prepare('INSERT INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at) VALUES (?, ?, ?, ?)')
+        .run('hosted-site-1', 'https://hosted1.example.test', 'hosted-biz-1', nowSec);
+      const hostedKey = `dk_store_${'k'.repeat(43)}`;
+      hostedSqlite.prepare("INSERT INTO dinkuskit_plugin_key (site_id, plugin, key_hash, created_by_user_id, created_at, last_used_at, window_start, window_count) VALUES ('hosted-site-1', 'commerce', ?, 'new-owner', ?, NULL, 0, 0)")
+        .run(sha256Hex(hostedKey), nowSec);
+      hostedSqlite.prepare(`INSERT INTO dinkuskit_store_connection
+        (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+         expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+        VALUES ('hosted-pending-deny', 'dinkus-commerce', 'commerce', 'hosted-site-1', 'https://hosted1.example.test',
+          'https://hosted1.example.test/_emdash/admin/plugins/r_hosted000000001/settings', ?, 'chal-d', 2,
+          ?, 5, 'pending', NULL, NULL, NULL, ?, NULL)`)
+        .run(createHash('sha256').update('d'.repeat(43)).digest('base64url'), Date.now() + 60_000, nowSec);
+
+      // R7-4: Former owner cannot Deny after ownership transferred to new-owner.
+      const formerOwnerDeny = await denyOwnedStoreConnection(hostedDb, 'hosted-pending-deny', 'hosted-biz-1', {
+        organizationId: 'hosted-org-1',
+        actorUserId: 'old-owner',
+      });
+      assert.equal(formerOwnerDeny, false);
+      assert.equal(
+        hostedSqlite.prepare("SELECT status FROM dinkuskit_store_connection WHERE connection_id = 'hosted-pending-deny'").get().status,
+        'pending',
+      );
+
+      // R7-1: Hosted approveConnectionAndBind and consentStoreConnection refuse a self-hosted-stamped pending row.
+      hostedSqlite.prepare(`INSERT INTO dinkuskit_store_connection
+        (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+         expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+        VALUES ('sh-stamped-conn', 'dinkus-commerce', 'commerce', 'hosted-site-1', 'https://hosted1.example.test',
+          'https://hosted1.example.test/_emdash/admin/plugins/r_hosted000000001/settings', ?, 'chal-sh', 2,
+          ?, 5, 'pending', NULL, NULL, NULL, ?, 'pass-owner-org-deadbeef0000000000000000')`)
+        .run(createHash('sha256').update('s'.repeat(43)).digest('base64url'), Date.now() + 60_000, nowSec);
+      const hostedApproveSh = await approveConnectionAndBind(hostedDb, {
+        connectionId: 'sh-stamped-conn', subject: 'hosted-biz-1', organizationId: 'hosted-org-1', actorUserId: 'new-owner',
+        siteId: 'hosted-site-1', siteOrigin: 'https://hosted1.example.test', service: 'commerce', grant: false,
+      });
+      assert.deepEqual(hostedApproveSh, { ok: false, reason: 'owner_unavailable' });
+      const hostedConsentSh = await consentStoreConnection({
+        db: hostedDb,
+        merchant: { userId: 'new-owner', email: 'new@example.test', subject: 'hosted-biz-1', accountId: 'acct', organizationId: 'hosted-org-1' },
+        organizationId: 'hosted-org-1',
+        connectionId: 'sh-stamped-conn',
+        action: 'approve',
+        proofFetch: async () => { throw new Error('must_not_fetch_proof_for_self_hosted_row'); },
+      });
+      assert.deepEqual(hostedConsentSh, { ok: false, reason: 'organization_forbidden', status: 403 });
+      assert.equal(
+        hostedSqlite.prepare("SELECT organization_id FROM dinkuskit_store_connection WHERE connection_id = 'sh-stamped-conn'").get().organization_id,
+        'pass-owner-org-deadbeef0000000000000000',
+      );
+
+      // R7-3: Hosted cancelPluginKey refuses when the hosted organization is suspended, leaving key & approved connection intact.
+      hostedSqlite.prepare(`INSERT INTO dinkuskit_store_connection
+        (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+         expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+        VALUES ('hosted-approved-keep', 'dinkus-commerce', 'commerce', 'hosted-site-1', 'https://hosted1.example.test',
+          'https://hosted1.example.test/_emdash/admin/plugins/r_hosted000000001/settings', ?, 'chal-k', 2,
+          ?, 5, 'approved', 'hosted-biz-1', ?, NULL, ?, 'hosted-org-1')`)
+        .run(createHash('sha256').update('k'.repeat(43)).digest('base64url'), Date.now() + 60_000, nowSec, nowSec);
+      hostedSqlite.prepare("UPDATE dinkuskit_organization SET status = 'suspended' WHERE organization_id = 'hosted-org-1'").run();
+      const suspendedCancel = await cancelPluginKey({
+        db: hostedDb,
+        authorization: `Bearer ${hostedKey}`,
+        body: { site_id: 'hosted-site-1' },
+      });
+      assert.deepEqual([suspendedCancel.status, await suspendedCancel.json()], [403, { error: 'store_suspended' }]);
+      assert.equal(hostedSqlite.prepare("SELECT COUNT(*) AS count FROM dinkuskit_plugin_key WHERE site_id = 'hosted-site-1'").get().count, 1);
+      assert.equal(
+        hostedSqlite.prepare("SELECT status FROM dinkuskit_store_connection WHERE connection_id = 'hosted-approved-keep'").get().status,
+        'approved',
+      );
+    } finally { hostedSqlite.close(); }
   } finally { pass.close(); }
 });

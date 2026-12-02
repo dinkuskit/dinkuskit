@@ -121,6 +121,32 @@ export async function isMerchantSchemaSettled(db: D1Database): Promise<boolean> 
   return (await settledMerchantSchemaVersion(db)) === CURRENT_MERCHANT_SCHEMA_VERSION;
 }
 
+/**
+ * Atomically claims a brand-new empty D1 database before applying remaining merchant migrations.
+ * Creates both dinkuskit_schema_migrations and 0001_better_auth tables WITHOUT IF NOT EXISTS in one
+ * transaction, so if a hosted initializer raced in and created any table (v1..v15), SQLite rolls back
+ * atomically with zero schema changes applied to the foreign database.
+ */
+export async function claimEmptyMerchantDatabase(db: D1Database): Promise<boolean> {
+  const now = Math.floor(Date.now() / 1000);
+  const v1 = MERCHANT_MIGRATIONS[0]!;
+  try {
+    await db.batch([
+      db.prepare(`CREATE TABLE dinkuskit_schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      )`),
+      ...statements(v1.sql).map(part => db.prepare(part)),
+      db.prepare('INSERT INTO dinkuskit_schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+        .bind(v1.version, v1.name, now),
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function applyPendingMerchantMigrations(db: D1Database): Promise<{ from: number; to: number }> {
   const settled = await settledMerchantSchemaVersion(db);
   if (settled !== null) return { from: settled, to: settled };

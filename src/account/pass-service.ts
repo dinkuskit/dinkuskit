@@ -2,12 +2,12 @@ import {
   consentStoreConnection, exchangeStoreConnectionToken, finishStoreSetup, lookupStoreConnection, startStoreConnection,
 } from './connect.ts';
 import { resolveRegisteredInstallation, STORE_CONNECTION_PROTOCOL_VERSION } from './config.ts';
-import { dollarsToMinor, saveCommerceSettings, serveCommerceSettings, type CommerceChoices } from './commerce-settings.ts';
+import { dollarsToMinor, loadCommerceSettings, saveCommerceSettings, serveCommerceSettings, type CommerceChoices } from './commerce-settings.ts';
 import { DEFAULT_ORGANIZATION_NAME } from './organizations.ts';
 import { canonicalAccountId } from './identity.ts';
 import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassServiceRuntime } from './pass-config.ts';
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
-import { applyPendingMerchantMigrations, isMerchantSchemaSettled } from './migrate.ts';
+import { applyPendingMerchantMigrations, claimEmptyMerchantDatabase, isMerchantSchemaSettled } from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
 import {
   denyOwnedStoreConnection, hasForeignPendingConnections, loadStoreConnection,
@@ -151,6 +151,9 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
     .map(row => row.name)
     .filter(name => !name.startsWith('sqlite_') && !name.startsWith('_cf_'));
   if (tableNames.length === 0) {
+    // Atomically claim the empty database before running remaining migrations so a concurrent hosted
+    // initializer creating schema v1..v15 fails our claim cleanly with zero DDL applied to that DB.
+    if (!await claimEmptyMerchantDatabase(db)) return false;
     await applyPendingMerchantMigrations(db);
     migrated.add(db);
     return true;
@@ -225,7 +228,7 @@ function settingsFormPage(message: string): string {
 <label>Shipping <select name="shipping_mode"><option value="free">Free</option><option value="flat">Flat amount</option></select></label>
 <label>Flat amount in dollars <input name="shipping_amount" value="0.00"></label>
 <label>Free shipping over (dollars, optional) <input name="shipping_free_over"></label>
-<label>Payments <select name="payments_mode"><option value="test">Test</option><option value="live">Live</option></select></label>
+<label>Payments <select name="payments_mode"><option value="" selected>Keep current (choose Test or Live on first save)</option><option value="test">Test</option><option value="live">Live</option></select></label>
 <button type="submit">Save checkout settings</button>
 </form>
 </body></html>`;
@@ -261,15 +264,20 @@ function parseChoices(body: SettingsBody): { ok: true; choices: CommerceChoices 
   return { ok: true, choices: { shippingMode: body.shipping_mode, shippingMinor, freeOverMinor, live } };
 }
 
-async function saveOwnedSettings(runtime: PassServiceRuntime, owner: PassOwner, body: SettingsBody): Promise<{ ok: true; revision: number } | { ok: false; status: number; error: string }> {
+async function saveOwnedSettings(
+  runtime: PassServiceRuntime,
+  owner: PassOwner,
+  body: SettingsBody,
+  section?: 'shipping' | 'payments',
+): Promise<{ ok: true; revision: number; live: boolean } | { ok: false; status: number; error: string }> {
   const parsed = parseChoices(body);
   if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
   const saved = await saveCommerceSettings(runtime.db, {
     subject: owner.subject, siteId: body.site_id, organizationId: owner.organizationId, actorUserId: owner.userId, choices: parsed.choices,
-    singleOrganization: true,
+    section, singleOrganization: true,
   });
   if (!saved) return { ok: false, status: 403, error: 'forbidden' };
-  return { ok: true, revision: saved.shippingRevision };
+  return { ok: true, revision: saved.shippingRevision, live: saved.live };
 }
 
 async function postJsonSettings(request: Request, runtime: PassServiceRuntime, ownerIds: PassOwnerIds): Promise<Response> {
@@ -310,6 +318,14 @@ async function postSettingsForm(request: Request, runtime: PassServiceRuntime, o
     shipping_free_over: params.get('shipping_free_over') ?? '',
   }, true);
   if (!body) return html(400, settingsFormPage('Enter the store ID, shipping and payments mode.'));
+  if (body.payments_mode === '') {
+    if (!/^[A-Za-z0-9_-]{1,200}$/.test(body.site_id)) return html(400, settingsFormPage('Those settings were not accepted.'));
+    const existing = await loadCommerceSettings(runtime.db, body.site_id);
+    if (!existing) return html(400, settingsFormPage('Choose Test or Live payments for the first save.'));
+    const saved = await saveOwnedSettings(runtime, owner, { ...body, payments_mode: existing.live ? 'live' : 'test' }, 'shipping');
+    if (!saved.ok) return html(saved.status, settingsFormPage(saved.error === 'forbidden' ? 'That store is not connected here.' : 'Those settings were not accepted.'));
+    return html(200, settingsFormPage(`Saved. Shipping revision ${saved.revision}. Payments mode stayed ${saved.live ? 'Live' : 'Test'}.`));
+  }
   const saved = await saveOwnedSettings(runtime, owner, body);
   if (!saved.ok) return html(saved.status, settingsFormPage(saved.error === 'forbidden' ? 'That store is not connected here.' : 'Those settings were not accepted.'));
   return html(200, settingsFormPage(`Saved. Shipping revision ${saved.revision}. Commerce reads this once Payments is connected.`));

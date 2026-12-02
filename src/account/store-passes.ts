@@ -116,9 +116,14 @@ export async function cancelPluginKey(input: {
           AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
           AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'
           AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
-    : ` AND NOT EXISTS (SELECT 1 FROM dinkuskit_store_identity i
-        LEFT JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
-        WHERE i.site_id = ? AND (i.account_subject LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' OR o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%'))`;
+    : ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i
+        JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+        JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+        WHERE i.site_id = ? AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%'
+          AND o.organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%'
+          AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+          AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active')`;
   const scopeArgs = scoped ? [row.site_id, input.expectedSubject!, input.expectedOrganizationId!] : [row.site_id];
   // One transaction, and only while this exact key is still current: a key the owner already
   // disconnected (or replaced) cancels nothing, so it cannot deny a Connect approved since.
@@ -130,10 +135,15 @@ export async function cancelPluginKey(input: {
       .bind(hash, row.site_id, row.plugin, ...scopeArgs),
   ]) as { meta?: { changes?: number } }[];
   if ((deleted?.meta?.changes ?? 0) === 0) {
-    if (scoped) {
-      const stillExists = await input.db.prepare('SELECT 1 AS yes FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?')
-        .bind(hash, row.site_id, row.plugin).first<{ yes: number }>();
-      if (stillExists) return json(403, { error: 'owner_unavailable' });
+    const stillExists = await input.db.prepare('SELECT 1 AS yes FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?')
+      .bind(hash, row.site_id, row.plugin).first<{ yes: number }>();
+    if (stillExists) {
+      if (scoped) return json(403, { error: 'owner_unavailable' });
+      const selfHostedStore = await input.db.prepare(`SELECT 1 AS yes FROM dinkuskit_store_identity i
+        LEFT JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        WHERE i.site_id = ? AND (i.account_subject LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' OR o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%')`)
+        .bind(row.site_id).first<{ yes: number }>();
+      if (!selfHostedStore) return json(403, { error: 'store_suspended' });
     }
     return json(401, { error: 'invalid_store_key' });
   }

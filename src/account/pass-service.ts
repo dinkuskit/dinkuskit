@@ -311,7 +311,7 @@ async function saveOwnedSettings(
     subject: owner.subject, siteId: body.site_id, organizationId: owner.organizationId, actorUserId: owner.userId, choices: parsed.choices,
     section,
   });
-  if (!saved.ok) return { ok: false, status: 403, error: saved.reason };
+  if (!saved.ok) return { ok: false, status: saved.reason === 'settings_missing' ? 400 : 403, error: saved.reason };
   return { ok: true, revision: saved.settings.shippingRevision, live: saved.settings.live };
 }
 
@@ -377,7 +377,14 @@ async function postSettingsForm(request: Request, runtime: PassServiceRuntime, o
         shipping_free_over: existing.freeOverMinor ? (existing.freeOverMinor / 100).toFixed(2) : '',
       };
     const saved = await saveOwnedSettings(runtime, owner, merged, section);
-    if (!saved.ok) return html(saved.status, settingsFormPage(saved.error === 'forbidden' ? 'That store is not connected here.' : 'Those settings were not accepted.'));
+    if (!saved.ok) {
+      const msg = saved.error === 'settings_missing'
+        ? (body.shipping_mode === '' ? 'Choose Free or Flat amount shipping for the first save.' : 'Choose Test or Live payments for the first save.')
+        : saved.error === 'forbidden'
+          ? 'That store is not connected here.'
+          : 'Those settings were not accepted.';
+      return html(saved.status, settingsFormPage(msg));
+    }
     return html(200, settingsFormPage(
       section === 'shipping'
         ? `Saved. Shipping revision ${saved.revision}. Payments mode stayed ${saved.live ? 'Live' : 'Test'}.`

@@ -192,6 +192,19 @@ export async function insertStoreConnection(
         WHERE status = 'pending' AND expires_at <= ${SQLITE_NOW_MS} AND organization_id = ?
           AND ${ownerGuardSql}`)
         .bind(orgId, ...ownerGuardArgs);
+      // FIFO-evict the oldest live pending row(s) for this exact (site_origin, client_id) when at the
+      // per-installation cap so unauthenticated requests naming a real installation can never 429-lock out
+      // the merchant's own Connect/reconnect while still bounding per-installation rows to <= 4.
+      const evictInstallationOverflow = db.prepare(`DELETE FROM dinkuskit_store_connection
+        WHERE connection_id IN (
+          SELECT p.connection_id FROM dinkuskit_store_connection p
+          WHERE p.status = 'pending' AND p.expires_at > ${SQLITE_NOW_MS}
+            AND p.organization_id = ? AND p.client_id = ? AND p.site_origin = ?
+            AND ${ownerGuardSql}
+          ORDER BY p.created_at DESC, p.expires_at DESC, p.rowid DESC
+          LIMIT -1 OFFSET ?
+        )`)
+        .bind(orgId, row.clientId, row.siteOrigin, ...ownerGuardArgs, MAX_SELF_HOSTED_PENDING_PER_INSTALLATION - 1);
       const insertConn = db.prepare(`INSERT INTO dinkuskit_store_connection
         (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
          expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
@@ -229,13 +242,14 @@ export async function insertStoreConnection(
         WHEN (${ownerGuardSql}) THEN 'too_many_pending'
         ELSE 'owner_unavailable'
       END AS reason`).bind(...ownerGuardArgs);
-      const results = await db.batch([pruneExpired, insertConn, diagnose]) as [
+      const results = await db.batch([pruneExpired, evictInstallationOverflow, insertConn, diagnose]) as [
+        { meta?: { changes?: number } },
         { meta?: { changes?: number } },
         { meta?: { changes?: number } },
         { results?: { reason?: string }[] },
       ];
-      if ((results[1]?.meta?.changes ?? 0) > 0) return 'ok';
-      return results[2]?.results?.[0]?.reason === 'too_many_pending' ? 'too_many_pending' : 'owner_unavailable';
+      if ((results[2]?.meta?.changes ?? 0) > 0) return 'ok';
+      return results[3]?.results?.[0]?.reason === 'too_many_pending' ? 'too_many_pending' : 'owner_unavailable';
     } catch (error) {
       if (isMissingPassServiceOwnerTableError(error)) return 'owner_unavailable';
       throw error;

@@ -426,10 +426,13 @@ export async function applyPendingMerchantMigrations(
         await verifyForeignKeys(db);
       }
       const pending = MERCHANT_MIGRATIONS.filter(m => !milestones[m.version - 1]);
+      const hasPreexistingTables = [...tables.keys()].some(
+        name => !name.startsWith('sqlite_') && !name.startsWith('_cf_') && name !== 'dinkuskit_pass_service_owner',
+      );
       const isGapRepair = pending.some(m => milestones.slice(m.version).some(Boolean));
       if (pending.length === 0) {
         await runBatch([], CURRENT_MERCHANT_SCHEMA_VERSION, tables);
-      } else if (!hasV6Tables && milestones.some(Boolean)) {
+      } else if (!hasV6Tables && hasPreexistingTables) {
         const upTo6 = pending.filter(m => m.version <= 6);
         const after6 = pending.filter(m => m.version > 6);
         await runBatch(upTo6, null, tables, [6]);

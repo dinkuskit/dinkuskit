@@ -300,6 +300,7 @@ export async function joinableStore(
   registered: { service: string; plugin: string | null; registersStore: boolean },
   expectedOrganizationId?: string,
   expectedOwnerUserId?: string,
+  requireEstablishedOwner = false,
 ): Promise<Joinable> {
   type JoinableStoreRow = {
     site_id: string; organization_id: string; authority_subject: string;
@@ -309,21 +310,22 @@ export async function joinableStore(
   if (expectedOrganizationId) {
     const ownerUserGuard = expectedOwnerUserId ? ' AND o.owner_user_id = ? AND m.user_id = ?' : '';
     const ownerUserArgs = expectedOwnerUserId ? [expectedOwnerUserId, expectedOwnerUserId] : [];
+    const activeOrgExists = `EXISTS (
+      SELECT 1 FROM dinkuskit_organization o
+      JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+      JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+      WHERE o.organization_id = ?${ownerUserGuard}
+        AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+        AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
+        AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+    )`;
+    const orgStateSql = requireEstablishedOwner
+      ? activeOrgExists
+      : `(NOT EXISTS (SELECT 1 FROM dinkuskit_organization) OR ${activeOrgExists})`;
     const ownerOkStmt = db.prepare(`SELECT (
       ${PASS_SERVICE_OWNER_TABLE_GUARD}
       AND ${NO_FOREIGN_PENDING_SQL}
-      AND (
-        NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-        OR EXISTS (
-          SELECT 1 FROM dinkuskit_organization o
-          JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
-          JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
-          WHERE o.organization_id = ?${ownerUserGuard}
-            AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
-            AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
-            AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
-        )
-      )
+      AND ${orgStateSql}
     ) AS owner_ok`).bind(expectedOrganizationId, expectedOrganizationId, expectedOrganizationId, ...ownerUserArgs);
     const storeStmt = db.prepare(`SELECT i.site_id, o.organization_id, o.authority_subject, o.owner_user_id, o.name, u.email, u.emailVerified AS verified
       FROM dinkuskit_store_identity i
@@ -447,7 +449,10 @@ export async function finishStoreSetup(input: {
   // The verifier first: only the plugin that started this connection may finish it.
   if (await sha256Base64Url(body.code_verifier) !== connection.codeChallenge) return json(400, { error: 'invalid_grant' });
   if (connection.status !== 'pending') return json(400, { error: 'not_pending' });
-  const joinable = await joinableStore(input.db, connection.siteOrigin, registered, input.expectedOrganizationId, input.expectedOwnerUserId);
+  const joinable = await joinableStore(
+    input.db, connection.siteOrigin, registered, input.expectedOrganizationId, input.expectedOwnerUserId,
+    Boolean(input.expectedOrganizationId),
+  );
   if (!joinable.ok) {
     if (joinable.reason === 'owner_unavailable') return json(403, { error: 'owner_unavailable' });
     return json(409, { error: joinable.reason });
@@ -478,6 +483,7 @@ export async function finishStoreSetup(input: {
     siteId: connection.siteId, siteOrigin: connection.siteOrigin, service: connection.service,
     grant: registered.grants, registersStore: registered.registersStore, turnsOn: registered.turnsOn, ownerPresent: false,
     singleOrganization: Boolean(input.expectedOrganizationId),
+    preloadedConnection: connection,
   });
   if (!approved.ok) {
     if (approved.reason === 'owner_unavailable') return json(403, { error: 'owner_unavailable' });

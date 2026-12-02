@@ -38,12 +38,14 @@ export async function loadCommerceSettings(db: D1Database, siteId: string): Prom
 
 export type SaveCommerceSettingsResult =
   | { ok: true; settings: CommerceSettings }
-  | { ok: false; reason: 'owner_unavailable' | 'forbidden' };
+  | { ok: false; reason: 'owner_unavailable' | 'settings_missing' | 'forbidden' };
 
 /**
  * Self-hosted checkout settings save with atomic single-organization owner diagnosis:
  * missing-marker exceptions and owner/isolation failures inside the write batch return
  * 'owner_unavailable' directly so concurrent marker recovery cannot convert them to 'forbidden'.
+ * Partial-section saves ('shipping' or 'payments') are UPDATE-only so a disappeared settings row
+ * can never be recreated via INSERT with a stale value for the unsubmitted section.
  */
 export async function saveOwnedCommerceSettings(db: D1Database, input: {
   subject: string; siteId: string; organizationId: string; actorUserId: string; choices: CommerceChoices;
@@ -58,14 +60,18 @@ export async function saveOwnedCommerceSettings(db: D1Database, input: {
   if (freeOverMinor !== null && (!Number.isSafeInteger(freeOverMinor) || freeOverMinor < 1 || freeOverMinor > 100_000_00)) {
     return { ok: false, reason: 'forbidden' };
   }
-  const shippingUpdate = input.section === 'payments' ? '' : `
-      shipping_revision = dinkuskit_commerce_settings.shipping_revision
-        + (dinkuskit_commerce_settings.shipping_mode IS NOT excluded.shipping_mode OR dinkuskit_commerce_settings.shipping_minor IS NOT excluded.shipping_minor
-          OR dinkuskit_commerce_settings.shipping_free_over_minor IS NOT excluded.shipping_free_over_minor),
-      shipping_mode = excluded.shipping_mode, shipping_minor = excluded.shipping_minor,
-      shipping_free_over_minor = excluded.shipping_free_over_minor,`;
-  const paymentsUpdate = input.section === 'shipping' ? '' : 'live = excluded.live,';
   const singleOrgGuard = ` AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`;
+  const authWhere = `EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?)
+    AND EXISTS (SELECT 1 FROM dinkuskit_membership m JOIN dinkuskit_account a ON a.user_id = m.user_id
+      JOIN dinkuskit_organization o ON o.organization_id = m.organization_id
+      JOIN dinkuskit_user_selection s ON s.user_id = m.user_id AND s.organization_id = m.organization_id
+      WHERE m.organization_id = ? AND m.user_id = ? AND o.owner_user_id = ? AND m.role = 'owner' AND m.status = 'active'
+        AND a.disabled = 0 AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND o.authority_subject = ?${singleOrgGuard})`;
+  const authArgs = [
+    input.siteId, input.subject,
+    input.organizationId, input.actorUserId, input.actorUserId, input.subject,
+    input.organizationId, input.organizationId,
+  ];
   type SettingsRow = {
     shipping_mode: 'free' | 'flat';
     shipping_minor: number;
@@ -75,25 +81,41 @@ export async function saveOwnedCommerceSettings(db: D1Database, input: {
   };
   let results: [
     { meta?: { changes?: number } },
-    { results?: { reason?: 'owner_unavailable' | 'forbidden' }[] },
+    { results?: { reason?: 'owner_unavailable' | 'settings_missing' | 'forbidden' }[] },
     { results?: SettingsRow[] },
   ];
   try {
-    const upsertStmt = db.prepare(`INSERT INTO dinkuskit_commerce_settings
-        (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at)
-      SELECT ?, ?, ?, ?, 1, ?, ?, ? WHERE EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?)
-        AND EXISTS (SELECT 1 FROM dinkuskit_membership m JOIN dinkuskit_account a ON a.user_id = m.user_id
-          JOIN dinkuskit_organization o ON o.organization_id = m.organization_id
-          JOIN dinkuskit_user_selection s ON s.user_id = m.user_id AND s.organization_id = m.organization_id
-          WHERE m.organization_id = ? AND m.user_id = ? AND o.owner_user_id = ? AND m.role = 'owner' AND m.status = 'active'
-            AND a.disabled = 0 AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND o.authority_subject = ?${singleOrgGuard})
-      ON CONFLICT(site_id) DO UPDATE SET
-        ${shippingUpdate}
-        ${paymentsUpdate}
-        updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at`)
-      .bind(input.siteId, shippingMode, shippingMinor, freeOverMinor, live ? 1 : 0, input.actorUserId, now(),
-        input.siteId, input.subject, input.organizationId, input.actorUserId, input.actorUserId, input.subject,
-        input.organizationId, input.organizationId);
+    const writeStmt = input.section === 'shipping'
+      ? db.prepare(`UPDATE dinkuskit_commerce_settings
+          SET shipping_revision = shipping_revision
+                + (shipping_mode IS NOT ? OR shipping_minor IS NOT ? OR shipping_free_over_minor IS NOT ?),
+              shipping_mode = ?, shipping_minor = ?, shipping_free_over_minor = ?,
+              updated_by_user_id = ?, updated_at = ?
+          WHERE site_id = ? AND ${authWhere}`)
+          .bind(
+            shippingMode, shippingMinor, freeOverMinor,
+            shippingMode, shippingMinor, freeOverMinor,
+            input.actorUserId, now(),
+            input.siteId,
+            ...authArgs,
+          )
+      : input.section === 'payments'
+        ? db.prepare(`UPDATE dinkuskit_commerce_settings
+            SET live = ?, updated_by_user_id = ?, updated_at = ?
+            WHERE site_id = ? AND ${authWhere}`)
+            .bind(live ? 1 : 0, input.actorUserId, now(), input.siteId, ...authArgs)
+        : db.prepare(`INSERT INTO dinkuskit_commerce_settings
+            (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at)
+          SELECT ?, ?, ?, ?, 1, ?, ?, ? WHERE ${authWhere}
+          ON CONFLICT(site_id) DO UPDATE SET
+            shipping_revision = dinkuskit_commerce_settings.shipping_revision
+              + (dinkuskit_commerce_settings.shipping_mode IS NOT excluded.shipping_mode OR dinkuskit_commerce_settings.shipping_minor IS NOT excluded.shipping_minor
+                OR dinkuskit_commerce_settings.shipping_free_over_minor IS NOT excluded.shipping_free_over_minor),
+            shipping_mode = excluded.shipping_mode, shipping_minor = excluded.shipping_minor,
+            shipping_free_over_minor = excluded.shipping_free_over_minor,
+            live = excluded.live,
+            updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at`)
+            .bind(input.siteId, shippingMode, shippingMinor, freeOverMinor, live ? 1 : 0, input.actorUserId, now(), ...authArgs);
     const diagStmt = db.prepare(`SELECT CASE
       WHEN NOT (
         ${PASS_SERVICE_OWNER_TABLE_GUARD}
@@ -104,15 +126,16 @@ export async function saveOwnedCommerceSettings(db: D1Database, input: {
             AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
         )
       ) THEN 'owner_unavailable'
+      WHEN ? = 1 AND NOT EXISTS (SELECT 1 FROM dinkuskit_commerce_settings WHERE site_id = ?) THEN 'settings_missing'
       ELSE 'forbidden'
     END AS reason`)
-      .bind(input.organizationId, input.organizationId, input.organizationId, input.actorUserId);
+      .bind(input.organizationId, input.organizationId, input.organizationId, input.actorUserId, input.section ? 1 : 0, input.siteId);
     const readBackStmt = db.prepare(
       'SELECT shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live FROM dinkuskit_commerce_settings WHERE site_id = ?',
     ).bind(input.siteId);
-    results = await db.batch([upsertStmt, diagStmt, readBackStmt]) as [
+    results = await db.batch([writeStmt, diagStmt, readBackStmt]) as [
       { meta?: { changes?: number } },
-      { results?: { reason?: 'owner_unavailable' | 'forbidden' }[] },
+      { results?: { reason?: 'owner_unavailable' | 'settings_missing' | 'forbidden' }[] },
       { results?: SettingsRow[] },
     ];
   } catch (error) {
@@ -120,7 +143,8 @@ export async function saveOwnedCommerceSettings(db: D1Database, input: {
     throw error;
   }
   if ((results[0]?.meta?.changes ?? 0) === 0) {
-    return { ok: false, reason: results[1]?.results?.[0]?.reason === 'owner_unavailable' ? 'owner_unavailable' : 'forbidden' };
+    const reason = results[1]?.results?.[0]?.reason;
+    return { ok: false, reason: reason === 'owner_unavailable' || reason === 'settings_missing' ? reason : 'forbidden' };
   }
   const row = results[2]?.results?.[0];
   if (!row) return { ok: false, reason: 'forbidden' };

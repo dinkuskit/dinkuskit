@@ -91,7 +91,9 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
   assert.ok(script, `dry-run wrote ${names.join(', ')}`);
 
   const keys = await createLocalTestKeys();
+  const keySet = createLocalJWKSet({ keys: [keys.publicJwk] });
   const receipts = new Map();
+  let paymentsStatusVerified = 0;
   const ownerToken = 'owner-token-0123456789abcd';
   let mf;
   try {
@@ -106,9 +108,24 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
           MERCHANT_JWT_PRIVATE_JWK: JSON.stringify(keys.privateJwk),
           SELF_HOSTED_COMMERCE_CALLBACK,
         },
-        outboundService(request) {
+        async outboundService(request) {
           const url = new URL(request.url);
           if (url.pathname === '/v1/status') {
+            if (url.origin !== 'https://payments.example.test') return new Response('wrong_origin', { status: 403 });
+            const bearer = request.headers.get('authorization')?.match(/^Bearer ([^\s]+)$/i)?.[1];
+            const siteHeader = request.headers.get('x-dinkus-site');
+            if (!bearer || !siteHeader) return new Response('missing_auth', { status: 401 });
+            try {
+              const { payload } = await jwtVerify(bearer, keySet, {
+                issuer: ISSUER, audience: 'dinkus-payments', algorithms: ['ES256'],
+              });
+              if (payload.scope !== 'payments:admin' || payload.site_id !== siteHeader) {
+                return new Response('bad_claims', { status: 403 });
+              }
+            } catch {
+              return new Response('invalid_jwt', { status: 401 });
+            }
+            paymentsStatusVerified += 1;
             return Response.json({ state: 'ready', bindingRef: 'bind_test', connectionEvidence: { provider: 'stripe', accountRef: 'acct_teststore' } });
           }
           const receipt = receipts.get(url.searchParams.get('connection_id') ?? '');
@@ -162,6 +179,8 @@ test('the pass-service bundle connects a store and refuses a bad store key', asy
     const { payload } = await jwtVerify(issued.access_token, createLocalJWKSet(jwks), { issuer: ISSUER, audience: 'dinkuskit' });
     assert.equal(payload.exp - payload.iat, 300);
     const settings = await call('/api/commerce-settings', { headers: { authorization: `Bearer ${issued.access_token}` } });
+    assert.equal(settings.status, 200);
+    assert.equal(paymentsStatusVerified, 1, 'bundled Worker must verify Payments destination origin and payments:admin ES256 bearer');
     const document = JSON.parse(await settings.text());
     assert.equal(document.issuer, ISSUER);
     assert.equal(document.shipping.amount.minor, '500');

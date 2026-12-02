@@ -4521,14 +4521,13 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       'pending',
     );
 
-    // R18-3 / R19-8: Owned Deny when a pending connection expires right after Deny reads it AND another
+    // R18-3 / R20-6: Owned Deny when a pending connection expires right after Deny reads it AND another
     // Connect prunes the expired row before the Deny batch runs returns 400 expired_token (not 400 not_pending).
+    // Deterministic zero-sleep test: connection keeps its normal 10-minute expires_at during preflight, and
+    // the hook backdates + prunes via real Connect + advances Date.now inside try/finally (zero wall-clock race!).
     const prunedDenyStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) })).json();
-    // Generous 250ms window so preflight never expires early under scheduler pauses; hook deterministically waits past it.
-    const pruneTargetExpiresAt = Date.now() + 250;
-    pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = ?')
-      .run(pruneTargetExpiresAt, prunedDenyStart.connection_id);
     let prunedBeforeDeny = false;
+    const realDateNow = Date.now;
     const prunedDenyDb = {
       prepare(sql) {
         return Object.assign(baseDb.prepare(sql), { _sql: sql });
@@ -4536,10 +4535,9 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       async batch(queries) {
         if (!prunedBeforeDeny && queries.some(q => typeof q._sql === 'string' && q._sql.includes("SET status = 'denied'"))) {
           prunedBeforeDeny = true;
-          while (Date.now() <= pruneTargetExpiresAt + 5) {
-            await new Promise(resolve => setTimeout(resolve, 10));
-          }
-          // Another Connect prunes the now-expired pending row before Deny's batch runs!
+          const nowReal = realDateNow();
+          pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = ?')
+            .run(nowReal - 1000, prunedDenyStart.connection_id);
           const otherRes = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
           assert.equal(otherRes.status, 200);
           assert.equal(
@@ -4547,26 +4545,44 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
             undefined,
             'expired connection must be pruned by the concurrent Connect before Deny runs',
           );
+          Date.now = () => prunedDenyStart.expires_at + 1000;
+          return baseDb.batch(queries.map(q => {
+            if (typeof q._sql === 'string' && q._sql.includes('WHEN NOT EXISTS (SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ?)')) {
+              return baseDb.prepare(q._sql).bind(
+                ownerRow.organization_id, ownerRow.organization_id,
+                ownerRow.organization_id, ownerRow.authority_subject, ownerRow.owner_user_id, ownerRow.owner_user_id,
+                prunedDenyStart.connection_id,
+                prunedDenyStart.expires_at, prunedDenyStart.expires_at, prunedDenyStart.expires_at + 1000, prunedDenyStart.expires_at,
+                prunedDenyStart.connection_id, ownerRow.organization_id,
+                prunedDenyStart.connection_id,
+                prunedDenyStart.connection_id, prunedDenyStart.expires_at + 1000,
+              );
+            }
+            return q;
+          }));
         }
         return baseDb.batch(queries);
       },
     };
-    const prunedDenyRes = await handlePassService(
-      new Request(`${ISSUER}/api/store-connections/consent`, {
-        method: 'POST', headers: pass.owner,
-        body: JSON.stringify({ connection_id: prunedDenyStart.connection_id, action: 'deny' }),
-      }),
-      { ...pass.env, MERCHANT_DB: prunedDenyDb },
-    );
+    let prunedDenyRes;
+    try {
+      prunedDenyRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections/consent`, {
+          method: 'POST', headers: pass.owner,
+          body: JSON.stringify({ connection_id: prunedDenyStart.connection_id, action: 'deny' }),
+        }),
+        { ...pass.env, MERCHANT_DB: prunedDenyDb },
+      );
+    } finally {
+      Date.now = realDateNow;
+    }
     assert.equal(prunedBeforeDeny, true);
     assert.deepEqual([prunedDenyRes.status, await prunedDenyRes.json()], [400, { error: 'expired_token' }]);
 
-    // R19-7: Owned Deny when the connection expires and is pruned BETWEEN pass-service.ts's initial
-    // loadStoreConnection and consentStoreConnection still returns 400 expired_token (NOT 404 unknown_connection)!
+    // R19-7 / R20-6: Owned Deny when the connection expires and is pruned BETWEEN pass-service.ts's initial
+    // loadStoreConnection and consentStoreConnection still returns 400 expired_token (NOT 404 unknown_connection),
+    // tested deterministically with zero wall-clock race!
     const preBatchPruneStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) })).json();
-    const preBatchExpiresAt = Date.now() + 250;
-    pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = ?')
-      .run(preBatchExpiresAt, preBatchPruneStart.connection_id);
     let prunedBeforeConsent = false;
     const preBatchPruneDb = {
       prepare(sql) {
@@ -4580,15 +4596,15 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
                 async first() {
                   if (!prunedBeforeConsent) {
                     prunedBeforeConsent = true;
-                    while (Date.now() <= preBatchExpiresAt + 5) {
-                      await new Promise(resolve => setTimeout(resolve, 10));
-                    }
+                    pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = ?')
+                      .run(realDateNow() - 1000, preBatchPruneStart.connection_id);
                     const otherRes = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
                     assert.equal(otherRes.status, 200);
                     assert.equal(
                       pass.sqlite.prepare('SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ?').get(preBatchPruneStart.connection_id),
                       undefined,
                     );
+                    Date.now = () => preBatchPruneStart.expires_at + 1000;
                   }
                   return bound.first();
                 },
@@ -4600,13 +4616,18 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       },
       batch: queries => baseDb.batch(queries),
     };
-    const preBatchPruneRes = await handlePassService(
-      new Request(`${ISSUER}/api/store-connections/consent`, {
-        method: 'POST', headers: pass.owner,
-        body: JSON.stringify({ connection_id: preBatchPruneStart.connection_id, action: 'deny' }),
-      }),
-      { ...pass.env, MERCHANT_DB: preBatchPruneDb },
-    );
+    let preBatchPruneRes;
+    try {
+      preBatchPruneRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections/consent`, {
+          method: 'POST', headers: pass.owner,
+          body: JSON.stringify({ connection_id: preBatchPruneStart.connection_id, action: 'deny' }),
+        }),
+        { ...pass.env, MERCHANT_DB: preBatchPruneDb },
+      );
+    } finally {
+      Date.now = realDateNow;
+    }
     assert.equal(prunedBeforeConsent, true);
     assert.deepEqual([preBatchPruneRes.status, await preBatchPruneRes.json()], [400, { error: 'expired_token' }]);
 
@@ -4837,24 +4858,32 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
     assert.deepEqual([approveRaceRes.status, await approveRaceRes.json()], [403, { error: 'owner_unavailable' }]);
     restoreOwner();
 
-    // R17-4c / R18-4: Self-hosted Connect enforces per-installation (4), unregistered (16), and global (64)
-    // live pending caps atomically, isolating legitimate plugins & registered stores from single-origin floods,
-    // and prunes expired same-org pending rows atomically on the next Connect start.
+    // R17-4c / R18-4 / R20-1: Self-hosted Connect FIFO-evicts the oldest pending row per installation at
+    // cap=4 (so unauthenticated requests naming a real installation never 429-lock out the merchant),
+    // enforces unregistered (16) and global (64) live pending caps atomically, and prunes expired rows.
     const INVENTORY = { client_id: 'dinkus-inventory-emdash', service: 'inventory', callback: '/_emdash/admin/plugins/dinkus-inventory/inventory' };
     const connectBodyFor = (install, origin) => {
       const b = connectBody(install);
       return { ...b, request: { ...b.request, site_origin: origin, callback_uri: origin + install.callback } };
     };
     pass.sqlite.prepare("DELETE FROM dinkuskit_store_connection WHERE status = 'pending'").run();
-    // 1) One unregistered origin hits the per-installation cap at 4 rows (5th -> 429), while another origin succeeds!
-    for (let i = 0; i < MAX_SELF_HOSTED_PENDING_PER_INSTALLATION; i += 1) {
+    // 1) One unregistered origin stays bounded at 4 live rows via FIFO eviction (5th evicts 1st, never exceeds 4).
+    const spam0Ids = [];
+    for (let i = 0; i < MAX_SELF_HOSTED_PENDING_PER_INSTALLATION + 1; i += 1) {
       const res = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, 'https://spam-0.example.test').request) });
       assert.equal(res.status, 200);
+      spam0Ids.push((await res.json()).connection_id);
     }
-    const perInstallCapped = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, 'https://spam-0.example.test').request) });
-    assert.equal(perInstallCapped.status, 429);
-    assert.equal(perInstallCapped.headers.get('retry-after'), '60');
-    assert.deepEqual(await perInstallCapped.json(), { error: 'too_many_pending_connections' });
+    assert.equal(
+      pass.sqlite.prepare("SELECT COUNT(*) AS c FROM dinkuskit_store_connection WHERE status = 'pending' AND site_origin = 'https://spam-0.example.test'").get().c,
+      MAX_SELF_HOSTED_PENDING_PER_INSTALLATION,
+      'per-installation live pending count must remain strictly capped at 4 via FIFO eviction',
+    );
+    assert.equal(
+      pass.sqlite.prepare('SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ?').get(spam0Ids[0]),
+      undefined,
+      'oldest pending row for that installation must be FIFO-evicted on the 5th request',
+    );
     // 2) Fill remaining unregistered slots across distinct origins up to MAX_SELF_HOSTED_PENDING_UNREGISTERED (16).
     for (let origIdx = 1; origIdx < MAX_SELF_HOSTED_PENDING_UNREGISTERED / MAX_SELF_HOSTED_PENDING_PER_INSTALLATION; origIdx += 1) {
       for (let i = 0; i < MAX_SELF_HOSTED_PENDING_PER_INSTALLATION; i += 1) {
@@ -4865,12 +4894,21 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
     // 17th unregistered origin is rejected with 429!
     const unregCapped = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, 'https://spam-over.example.test').request) });
     assert.equal(unregCapped.status, 429);
-    // Meanwhile the registered store's Commerce, Payments, and Ship ALL STILL SUCCEED!
-    for (const install of [COMMERCE, PAYMENTS, SHIP]) {
+    // Meanwhile flooding 6 requests naming the real installation (STORE, COMMERCE) NEVER 429-locks out the merchant!
+    for (let i = 0; i < MAX_SELF_HOSTED_PENDING_PER_INSTALLATION + 2; i += 1) {
+      const res = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+      assert.equal(res.status, 200, `real installation Connect #${i + 1} must succeed via FIFO eviction`);
+    }
+    assert.equal(
+      pass.sqlite.prepare("SELECT COUNT(*) AS c FROM dinkuskit_store_connection WHERE status = 'pending' AND site_origin = ? AND client_id = ?")
+        .get(STORE, COMMERCE.client_id).c,
+      MAX_SELF_HOSTED_PENDING_PER_INSTALLATION,
+    );
+    for (const install of [PAYMENTS, SHIP]) {
       const res = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(install).request) });
       assert.equal(res.status, 200, `registered store ${install.service} must not be starved by unregistered flood`);
     }
-    // 3) Global cap (64) across registered stores rejects the 65th row with 429!
+    // 3) Global cap (64) across distinct registered stores rejects a new installation's 65th row with 429!
     const existingLive = pass.sqlite.prepare("SELECT COUNT(*) AS c FROM dinkuskit_store_connection WHERE status = 'pending'").get().c;
     const needed = MAX_SELF_HOSTED_PENDING_CONNECTIONS - existingLive;
     for (let i = 0; i < needed; i += 1) {
@@ -4966,7 +5004,140 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       }),
     });
     assert.deepEqual([coldV17Res.status, await coldV17Res.json()], [200, { finish_setup: true }]);
+
+    // R20-3: Shipping-only HTML form save is UPDATE-only — if the settings row disappears between
+    // loadCommerceSettings and saveOwnedCommerceSettings, it returns 400 and NEVER recreates the row with stale Live mode!
+    pass.sqlite.prepare('UPDATE dinkuskit_commerce_settings SET live = 1 WHERE site_id = ?').run(siteId);
+    let deletedBeforeShipUpdate = false;
+    const shipDeleteRaceDb = {
+      prepare(sql) {
+        if (!deletedBeforeShipUpdate && sql.includes('UPDATE dinkuskit_commerce_settings')) {
+          deletedBeforeShipUpdate = true;
+          pass.sqlite.prepare('DELETE FROM dinkuskit_commerce_settings WHERE site_id = ?').run(siteId);
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const shipOnlyFormRes = await handlePassService(
+      new Request(`${ISSUER}/account/settings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          owner_token: pass.env.PASS_OWNER_TOKEN,
+          site_id: siteId,
+          shipping_mode: 'flat',
+          shipping_amount: '6.00',
+          payments_mode: '',
+        }).toString(),
+      }),
+      { ...pass.env, MERCHANT_DB: shipDeleteRaceDb },
+    );
+    assert.equal(deletedBeforeShipUpdate, true);
+    assert.equal(shipOnlyFormRes.status, 400);
+    assert.equal(
+      pass.sqlite.prepare('SELECT COUNT(*) AS c FROM dinkuskit_commerce_settings WHERE site_id = ?').get(siteId).c,
+      0,
+      'shipping-only edit must never INSERT a disappeared settings row with stale Live mode',
+    );
+
+    // R20-5: Finish passes preloadedConnection to approveConnectionAndBind — if another Connect prunes
+    // the expired row after proof validation, Finish returns 400 expired_token (NOT 409 unsupported_protocol)!
+    const finishPruneBody = connectBody(SHIP);
+    const finishPruneStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(finishPruneBody.request) })).json();
+    let prunedAfterFinishProof = false;
+    let finishPruneRes;
+    try {
+      finishPruneRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections/finish`, {
+          method: 'POST',
+          body: JSON.stringify({
+            client_id: SHIP.client_id, connection_id: finishPruneStart.connection_id, code_verifier: finishPruneBody.verifier,
+          }),
+        }),
+        pass.env,
+        {
+          proofFetch: async () => {
+            prunedAfterFinishProof = true;
+            pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = ?')
+              .run(realDateNow() - 1000, finishPruneStart.connection_id);
+            const otherRes = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+            assert.equal(otherRes.status, 200);
+            assert.equal(
+              pass.sqlite.prepare('SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ?').get(finishPruneStart.connection_id),
+              undefined,
+            );
+            const receipt = {
+              version: 2, connection_id: finishPruneStart.connection_id, challenge: finishPruneStart.challenge,
+              client_id: SHIP.client_id, service: 'ship', site_id: finishPruneStart.site_id, site_origin: STORE,
+              callback_uri: STORE + SHIP.callback, code_challenge: finishPruneBody.request.code_challenge, expires_at: finishPruneStart.expires_at,
+            };
+            Date.now = () => finishPruneStart.expires_at + 1000;
+            return { ok: true, transport: 'simulation', receipt };
+          },
+        },
+      );
+    } finally {
+      Date.now = realDateNow;
+    }
+    assert.equal(prunedAfterFinishProof, true);
+    assert.deepEqual([finishPruneRes.status, await finishPruneRes.json()], [400, { error: 'expired_token' }]);
+
+    // R20-4: Finish when the sole organization disappears between preflight selectOwner and joinableStore
+    // returns 403 owner_unavailable (NOT 409 owner_approval_required)!
+    const finishDropOrgBody = connectBody(SHIP);
+    const finishDropOrgStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(finishDropOrgBody.request) })).json();
+    let droppedSoleOrg = false;
+    const dropOrgFinishDb = {
+      prepare(sql) {
+        if (!droppedSoleOrg && sql.includes('FROM dinkuskit_store_identity i') && sql.includes('dinkuskit_plugin_key')) {
+          droppedSoleOrg = true;
+          pass.sqlite.exec('PRAGMA foreign_keys = OFF; DELETE FROM dinkuskit_organization; PRAGMA foreign_keys = ON;');
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const dropOrgFinishRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/finish`, {
+        method: 'POST',
+        body: JSON.stringify({
+          client_id: SHIP.client_id, connection_id: finishDropOrgStart.connection_id, code_verifier: finishDropOrgBody.verifier,
+        }),
+      }),
+      { ...pass.env, MERCHANT_DB: dropOrgFinishDb },
+    );
+    assert.equal(droppedSoleOrg, true);
+    assert.deepEqual([dropOrgFinishRes.status, await dropOrgFinishRes.json()], [403, { error: 'owner_unavailable' }]);
   } finally { pass.close(); }
+
+  // R20-2: Partial restore retaining dinkuskit_membership with orphan rows while satisfying ZERO complete
+  // migration milestones must still run v6 foreign-key verification and fail closed (never writing ledger v16)!
+  const zeroMilestoneSqlite = new Database(':memory:');
+  try {
+    zeroMilestoneSqlite.exec(`PRAGMA foreign_keys = OFF;
+      CREATE TABLE dinkuskit_membership (
+        organization_id TEXT NOT NULL REFERENCES dinkuskit_organization (organization_id),
+        user_id TEXT NOT NULL REFERENCES "user" (id),
+        role TEXT NOT NULL DEFAULT 'member',
+        status TEXT NOT NULL DEFAULT 'active',
+        permissions TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (organization_id, user_id)
+      );
+      INSERT INTO dinkuskit_membership (organization_id, user_id, role, status, permissions, created_at, updated_at)
+      VALUES ('orphan-org', 'orphan-user', 'owner', 'active', '[]', 1, 1);`);
+    await assert.rejects(
+      () => applyPendingMerchantMigrations(wrapDb(zeroMilestoneSqlite)),
+      /merchant_migration_foreign_key_check_failed|FOREIGN KEY constraint failed/,
+    );
+    assert.equal(
+      zeroMilestoneSqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get(),
+      undefined,
+      'zero-milestone partial restore with orphan rows must never advance to v16',
+    );
+  } finally { zeroMilestoneSqlite.close(); }
 
   // R19-2: Before first approval (dinkuskit_store_identity empty), explicitly configured Commerce origin
   // is exempt from the 16-row unregistered quota so unrelated floods cannot block initial Commerce setup!

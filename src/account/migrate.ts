@@ -47,52 +47,48 @@ function hasColumnInSql(sql: string | undefined, column: string): boolean {
   return Boolean(sql && new RegExp(`(?:"${column}"|\\b${column}\\b)`, 'i').test(sql));
 }
 
-function detectedAppliedMerchantSchemaVersionFromTables(tables: Map<string, string>): number {
-  if (tables.has('dinkuskit_plugin_disconnect')) return 16;
-  if (hasColumnInSql(tables.get('dinkuskit_commerce_settings'), 'shipping_free_over_minor')) return 15;
-  if (tables.has('dinkuskit_plugin_key')) return 14;
-  if (
-    hasColumnInSql(tables.get('dinkuskit_ship_sign_in'), 'ship_mode')
-    && hasColumnInSql(tables.get('dinkuskit_ship_sign_in_code'), 'ship_mode')
-  ) return 13;
-  if (tables.has('dinkuskit_ship_sign_in')) return 12;
-  if (tables.has('dinkuskit_commerce_settings')) return 11;
-  if (tables.has('dinkuskit_store_key')) return 10;
-  if (hasColumnInSql(tables.get('dinkuskit_service_grant'), 'revoked_by')) return 9;
-  if (tables.has('dinkuskit_operator_action')) return 8;
-  if (
-    tables.has('dinkuskit_service_grant')
-    && hasColumnInSql(tables.get('dinkuskit_store_connection'), 'protocol_version')
-  ) return 7;
-  if (tables.has('dinkuskit_organization_notification')) return 6;
-  if (tables.has('dinkuskit_operator_grant')) return 5;
-  if (
+function appliedMigrationMilestones(tables: Map<string, string>): readonly boolean[] {
+  return [
+    tables.has('user'),
+    tables.has('dinkuskit_account'),
+    tables.has('dinkuskit_store_connection'),
     tables.has('dinkuskit_organization')
-    && hasColumnInSql(tables.get('dinkuskit_store_connection'), 'organization_id')
-  ) return 4;
-  if (tables.has('dinkuskit_store_connection')) return 3;
-  if (tables.has('dinkuskit_account')) return 2;
-  if (tables.has('user')) return 1;
-  return 0;
+      && hasColumnInSql(tables.get('dinkuskit_store_connection'), 'organization_id'),
+    tables.has('dinkuskit_operator_grant'),
+    tables.has('dinkuskit_organization_notification'),
+    tables.has('dinkuskit_service_grant')
+      && hasColumnInSql(tables.get('dinkuskit_store_connection'), 'protocol_version'),
+    tables.has('dinkuskit_operator_action'),
+    hasColumnInSql(tables.get('dinkuskit_service_grant'), 'revoked_by'),
+    tables.has('dinkuskit_store_key'),
+    tables.has('dinkuskit_commerce_settings'),
+    tables.has('dinkuskit_ship_sign_in'),
+    hasColumnInSql(tables.get('dinkuskit_ship_sign_in'), 'ship_mode')
+      && hasColumnInSql(tables.get('dinkuskit_ship_sign_in_code'), 'ship_mode'),
+    tables.has('dinkuskit_plugin_key'),
+    hasColumnInSql(tables.get('dinkuskit_commerce_settings'), 'shipping_free_over_minor'),
+    tables.has('dinkuskit_plugin_disconnect'),
+  ];
 }
 
-async function recordedMerchantSchemaVersionFromTables(db: D1Database, tables: Map<string, string>): Promise<number> {
-  if (!tables.has('dinkuskit_schema_migrations')) return 0;
-  const row = await db.prepare('SELECT MAX(version) AS v FROM dinkuskit_schema_migrations').first<{ v: number | null }>();
-  return Number(row?.v ?? 0);
+function detectedAppliedMerchantSchemaVersionFromTables(tables: Map<string, string>): number {
+  let version = 0;
+  for (const ok of appliedMigrationMilestones(tables)) {
+    if (!ok) break;
+    version += 1;
+  }
+  return version;
 }
 
-async function merchantSchemaVersionFromTables(db: D1Database, tables: Map<string, string>): Promise<number> {
-  const detected = detectedAppliedMerchantSchemaVersionFromTables(tables);
-  // Never let an overstated ledger mask missing physical schema (e.g. ledger 16 with v16 table absent).
-  const recorded = await recordedMerchantSchemaVersionFromTables(db, tables);
-  if (recorded > 0 && recorded < detected) return detected;
-  return recorded > 0 ? Math.min(recorded, detected) : detected;
+async function recordedMerchantSchemaVersionsFromTables(db: D1Database, tables: Map<string, string>): Promise<Set<number>> {
+  if (!tables.has('dinkuskit_schema_migrations')) return new Set();
+  const rows = await db.prepare('SELECT version FROM dinkuskit_schema_migrations').all<{ version: number }>();
+  return new Set((rows.results ?? []).map(row => Number(row.version)));
 }
 
 export async function currentMerchantSchemaVersion(db: D1Database): Promise<number> {
   const tables = await inspectMerchantTables(db);
-  return merchantSchemaVersionFromTables(db, tables);
+  return detectedAppliedMerchantSchemaVersionFromTables(tables);
 }
 
 class ForeignKeyCheckError extends Error {
@@ -237,16 +233,21 @@ async function settledMerchantSchemaVersion(db: D1Database): Promise<number | nu
   const results = await db.batch([
     db.prepare('SELECT MAX(version) AS v, COUNT(*) FILTER (WHERE version BETWEEN 1 AND ?) AS n FROM dinkuskit_schema_migrations')
       .bind(CURRENT_MERCHANT_SCHEMA_VERSION),
-    // Require physical presence of the latest migration objects (v16 table and v15 column), not just ledger rows.
-    db.prepare(`SELECT COUNT(*) AS ok FROM sqlite_master WHERE type = 'table' AND (
-      LOWER(name) = 'dinkuskit_plugin_disconnect'
-      OR (LOWER(name) = 'dinkuskit_commerce_settings' AND sql LIKE '%shipping_free_over_minor%')
-    )`),
-  ]).catch(() => null) as { results?: { v?: number | null; n?: number; ok?: number }[] }[] | null;
+    // Require physical presence of every migration milestone 1..16 in the same batched read.
+    db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'"),
+  ]).catch(() => null) as [
+    { results?: { v?: number | null; n?: number }[] },
+    { results?: { name: string; sql: string | null }[] },
+  ] | null;
   // No ledger yet; the full check creates it.
   if (!results) return null;
-  const [[recorded], [latest]] = results.map(result => result.results ?? []);
-  return Number(recorded?.n) === CURRENT_MERCHANT_SCHEMA_VERSION && Number(latest?.ok) === 2 ? Number(recorded?.v) : null;
+  const recorded = results[0]?.results?.[0];
+  if (Number(recorded?.n) !== CURRENT_MERCHANT_SCHEMA_VERSION) return null;
+  const tables = new Map<string, string>();
+  for (const row of results[1]?.results ?? []) tables.set(row.name.toLowerCase(), row.sql ?? '');
+  return detectedAppliedMerchantSchemaVersionFromTables(tables) === CURRENT_MERCHANT_SCHEMA_VERSION
+    ? Number(recorded?.v)
+    : null;
 }
 
 export type PassServiceClaimResult = 'claimed' | 'existing_same_owner' | 'failed';
@@ -333,7 +334,8 @@ export async function applyPendingMerchantMigrations(
     const settled = await settledMerchantSchemaVersion(db);
     if (settled !== null) return { from: initialFrom ?? settled, to: settled };
     const tables = await inspectMerchantTables(db);
-    const recorded = await recordedMerchantSchemaVersionFromTables(db, tables);
+    const recordedVersions = await recordedMerchantSchemaVersionsFromTables(db, tables);
+    const milestones = appliedMigrationMilestones(tables);
     const from = detectedAppliedMerchantSchemaVersionFromTables(tables);
     if (initialFrom === null) initialFrom = from;
     const now = Math.floor(Date.now() / 1000);
@@ -362,15 +364,16 @@ export async function applyPendingMerchantMigrations(
       await db.batch(prepared);
     };
     try {
-      // If v6 tables exist physically but version 6 was never recorded (e.g. prior run failed FK check),
-      // verify foreign keys before advancing to v7..v16 or recording version 6+.
-      if (from >= 6 && recorded < 6) {
+      const hasV6Tables = milestones[5];
+      // If v6 tables exist physically but version 6 was never recorded (even if a higher premature ledger
+      // row like v16 exists), verify foreign keys before advancing or recording version 6+.
+      if (hasV6Tables && !recordedVersions.has(6)) {
         await verifyForeignKeys(db);
       }
-      const pending = MERCHANT_MIGRATIONS.filter(m => m.version > from);
+      const pending = MERCHANT_MIGRATIONS.filter(m => !milestones[m.version - 1]);
       if (pending.length === 0) {
-        await runBatch([], from, tables);
-      } else if (from > 0 && from < 6) {
+        await runBatch([], CURRENT_MERCHANT_SCHEMA_VERSION, tables);
+      } else if (!hasV6Tables && milestones.some(Boolean)) {
         const upTo6 = pending.filter(m => m.version <= 6);
         const after6 = pending.filter(m => m.version > 6);
         await runBatch(upTo6, null, tables, true);

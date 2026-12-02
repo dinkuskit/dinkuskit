@@ -4145,3 +4145,172 @@ test('security regression R15-1..R15-6: non-bypassable v6 FK check across retrie
     restoreMarker();
   } finally { pass.close(); }
 });
+
+test('security regression R16-1..R16-4: premature v16 ledger row cannot skip v6 FK check, post-preflight owner transfer blocked on cancel/pass/payments, missing v15 column repaired despite v16 table, and dropped marker on owned Deny returns owner_unavailable', async () => {
+  const { applyPendingMerchantMigrations, MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
+
+  // R16-1: Physical v5 with orphaned FK row + premature v16 ledger row (no v6 row) fails FK check on BOTH 1st and 2nd calls.
+  const premFkSqlite = new Database(':memory:');
+  try {
+    for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 5)) premFkSqlite.exec(migration.sql);
+    premFkSqlite.prepare("INSERT OR IGNORE INTO dinkuskit_schema_migrations (version, name, applied_at) VALUES (16, '0016_plugin_disconnect.sql', 1)").run();
+    premFkSqlite.pragma('foreign_keys = OFF');
+    premFkSqlite.prepare(`INSERT INTO dinkuskit_membership
+      (organization_id, user_id, role, status, permissions, created_at, updated_at)
+      VALUES ('ghost-org', 'ghost-user', 'owner', 'active', '[]', 1, 1)`).run();
+    premFkSqlite.pragma('foreign_keys = ON');
+    await assert.rejects(() => applyPendingMerchantMigrations(wrapDb(premFkSqlite)), /merchant_migration_foreign_key_check_failed/);
+    await assert.rejects(() => applyPendingMerchantMigrations(wrapDb(premFkSqlite)), /merchant_migration_foreign_key_check_failed/);
+    assert.equal(premFkSqlite.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get().c, 0);
+  } finally { premFkSqlite.close(); }
+
+  const pass = await boot();
+  try {
+    const connectPlugin = async (install) => {
+      const body = connectBody(install);
+      const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(body.request) })).json();
+      pass.remember(started, body.request);
+      assert.equal((await pass.call('/api/store-connections/consent', {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+      })).status, 200);
+      const tokRes = await pass.call('/api/store-connections/token', {
+        method: 'POST', body: JSON.stringify({ client_id: install.client_id, connection_id: started.connection_id, code_verifier: body.verifier }),
+      });
+      return { started, body, exchanged: tokRes, token: await tokRes.json() };
+    };
+    const commerce = await connectPlugin(COMMERCE);
+    const payments = await connectPlugin(PAYMENTS);
+    assert.equal(commerce.exchanged.status, 200);
+    assert.equal(payments.exchanged.status, 200);
+    const siteId = commerce.started.site_id;
+    const ownerRow = pass.sqlite.prepare('SELECT organization_id, owner_user_id, authority_subject FROM dinkuskit_organization').get();
+    const nowSec = Math.floor(Date.now() / 1000);
+    assert.equal((await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: pass.owner,
+      body: JSON.stringify({ site_id: siteId, shipping_mode: 'free', payments_mode: 'test' }),
+    })).status, 200);
+    const settingsPass = (await (await pass.call('/api/store-passes', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${commerce.token.store_key}` },
+      body: JSON.stringify({ audience: 'dinkuskit', scope: 'commerce:settings', site_id: siteId }),
+    })).json()).access_token;
+
+    // R16-3: Missing v15 shipping_free_over_minor column while v16 dinkuskit_plugin_disconnect table & v16 ledger exist
+    // -> migrator detects gap at v14, runs missing migration 15 cleanly without crashing on existing v16 table.
+    const gapV15Sqlite = new Database(':memory:');
+    gapV15Sqlite.exec(`CREATE TABLE dinkuskit_pass_service_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), organization_id TEXT NOT NULL)`);
+    gapV15Sqlite.prepare('INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id) VALUES (1, ?)').run(ownerRow.organization_id);
+    for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 14 || m.version === 16)) gapV15Sqlite.exec(migration.sql);
+    for (const migration of MERCHANT_MIGRATIONS) {
+      gapV15Sqlite.prepare('INSERT OR IGNORE INTO dinkuskit_schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(migration.version, migration.name, nowSec);
+    }
+    const gapV15Pass = await boot(gapV15Sqlite);
+    try {
+      const gapStart = await gapV15Pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+      assert.equal(gapStart.status, 200);
+      const cols = gapV15Sqlite.prepare('PRAGMA table_info("dinkuskit_commerce_settings")').all().map(c => c.name);
+      assert.ok(cols.includes('shipping_free_over_minor'), 'missing v15 shipping_free_over_minor column must be repaired even when v16 table already exists');
+    } finally { gapV15Pass.close(); }
+
+    // R16-2: Post-preflight owner transfer blocks key cancel, pass issuance, and Payments status authorization.
+    pass.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('r16-other-u', 'Other', 'r16-other@example.test', nowSec, nowSec);
+    pass.sqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('r16-other-u', 'r16-other-p', nowSec, nowSec);
+    const transferOwner = () => {
+      pass.sqlite.prepare("UPDATE dinkuskit_membership SET role = 'member' WHERE organization_id = ? AND user_id = ?").run(ownerRow.organization_id, ownerRow.owner_user_id);
+      pass.sqlite.prepare(`INSERT OR REPLACE INTO dinkuskit_membership (organization_id, user_id, role, status, permissions, created_at, updated_at)
+        VALUES (?, 'r16-other-u', 'owner', 'active', '[]', ?, ?)`).run(ownerRow.organization_id, nowSec, nowSec);
+      pass.sqlite.prepare("UPDATE dinkuskit_organization SET owner_user_id = 'r16-other-u' WHERE organization_id = ?").run(ownerRow.organization_id);
+    };
+    const restoreOwner = () => {
+      pass.sqlite.prepare("DELETE FROM dinkuskit_membership WHERE organization_id = ? AND user_id = 'r16-other-u'").run(ownerRow.organization_id);
+      pass.sqlite.prepare("UPDATE dinkuskit_membership SET role = 'owner' WHERE organization_id = ? AND user_id = ?").run(ownerRow.organization_id, ownerRow.owner_user_id);
+      pass.sqlite.prepare('UPDATE dinkuskit_organization SET owner_user_id = ? WHERE organization_id = ?').run(ownerRow.owner_user_id, ownerRow.organization_id);
+    };
+    const baseDb = pass.env.MERCHANT_DB;
+
+    // 2a) cancelPluginKey
+    let xferCancel = false;
+    const cancelRaceDb = {
+      prepare(sql) {
+        if (!xferCancel && sql.includes('DELETE FROM dinkuskit_plugin_key')) { xferCancel = true; transferOwner(); }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const cancelRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-keys/cancel`, {
+        method: 'POST', headers: { authorization: `Bearer ${commerce.token.store_key}` },
+        body: JSON.stringify({ site_id: siteId }),
+      }),
+      { ...pass.env, MERCHANT_DB: cancelRaceDb },
+    );
+    assert.equal(xferCancel, true);
+    assert.deepEqual([cancelRes.status, await cancelRes.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(pass.sqlite.prepare("SELECT COUNT(*) AS c FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = 'commerce'").get(siteId).c, 1);
+    restoreOwner();
+
+    // 2b) issueStorePass
+    let xferPass = false;
+    const passRaceDb = {
+      prepare(sql) {
+        if (!xferPass && sql.includes('UPDATE dinkuskit_plugin_key SET')) { xferPass = true; transferOwner(); }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const passRaceRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-passes`, {
+        method: 'POST', headers: { authorization: `Bearer ${commerce.token.store_key}` },
+        body: JSON.stringify({ audience: 'dinkuskit', scope: 'commerce:settings', site_id: siteId }),
+      }),
+      { ...pass.env, MERCHANT_DB: passRaceDb },
+    );
+    assert.equal(xferPass, true);
+    assert.deepEqual([passRaceRes.status, await passRaceRes.json()], [403, { error: 'owner_unavailable' }]);
+    restoreOwner();
+
+    // 2c) readPaymentsBinding (/v1/status)
+    let xferPay = false;
+    let xferStatusCalls = 0;
+    const payRaceDb = {
+      prepare(sql) {
+        if (!xferPay && sql.includes('FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i')) { xferPay = true; transferOwner(); }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const payRaceRes = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, { headers: { authorization: `Bearer ${settingsPass}` } }),
+      { ...pass.env, MERCHANT_DB: payRaceDb },
+      { fetchStatus: async () => { xferStatusCalls += 1; return { status: 200, body: {} }; } },
+    );
+    assert.equal(xferPay, true);
+    assert.deepEqual([payRaceRes.status, await payRaceRes.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(xferStatusCalls, 0);
+    restoreOwner();
+
+    // R16-4: Dropping dinkuskit_pass_service_owner after preflight on Deny with an established owner
+    // returns 403 owner_unavailable (not 403 not_owner).
+    const denyStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) })).json();
+    let droppedForOwnedDeny = false;
+    const dropOwnedDenyDb = {
+      prepare(sql) {
+        if (!droppedForOwnedDeny && sql.includes("SET status = 'denied'")) {
+          droppedForOwnedDeny = true;
+          pass.sqlite.exec('DROP TABLE dinkuskit_pass_service_owner');
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const dropOwnedDenyRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: pass.owner,
+        body: JSON.stringify({ connection_id: denyStart.connection_id, action: 'deny' }),
+      }),
+      { ...pass.env, MERCHANT_DB: dropOwnedDenyDb },
+    );
+    assert.equal(droppedForOwnedDeny, true);
+    assert.deepEqual([dropOwnedDenyRes.status, await dropOwnedDenyRes.json()], [403, { error: 'owner_unavailable' }]);
+  } finally { pass.close(); }
+});

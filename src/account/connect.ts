@@ -4,8 +4,9 @@ import {
   type RegisteredStoreService, type StoreService,
 } from './config.ts';
 import {
-  approveConnectionAndBind, commerceConnected, denyOwnedStoreConnection, insertStoreConnection, loadActiveBinding,
-  loadMerchantAccountBySubject, loadStoreConnection, persistPublicJwk, redeemStoreConnection,
+  approveConnectionAndBind, commerceConnected, denyOwnedStoreConnection, hasForeignPendingConnections,
+  insertStoreConnection, loadActiveBinding, loadMerchantAccountBySubject, loadStoreConnection,
+  matchesPassServiceOwner, persistPublicJwk, redeemStoreConnection,
   SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX,
   type BootstrapOwnerInput, type StoreConnection,
 } from './store.ts';
@@ -229,6 +230,16 @@ export async function consentStoreConnection(input: {
         ? { mode: 'self-hosted', organizationId: input.organizationId, actorUserId: input.merchant.userId }
         : { mode: 'hosted', organizationId: input.organizationId, actorUserId: input.merchant.userId },
     )) {
+      if (input.singleOrganization) {
+        const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+        if (
+          Number(countRow?.count ?? 0) !== 1
+          || !await matchesPassServiceOwner(input.db, input.organizationId)
+          || await hasForeignPendingConnections(input.db, input.organizationId)
+        ) {
+          return { ok: false, reason: 'owner_unavailable', status: 403 };
+        }
+      }
       return { ok: false, reason: 'not_owner', status: 403 };
     }
     return { ok: true, redirect: connection.callbackUri };

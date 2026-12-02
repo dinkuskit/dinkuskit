@@ -308,8 +308,12 @@ async function saveOwnedSettings(
     section, singleOrganization: true,
   });
   if (!saved) {
+    const ownerMatches = Boolean(await runtime.db.prepare(
+      'SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?',
+    ).bind(owner.organizationId, owner.userId).first<{ yes: number }>());
     if (
       await organizationCount(runtime.db) !== 1
+      || !ownerMatches
       || !await matchesPassServiceOwner(runtime.db, owner.organizationId)
       || await hasForeignPendingConnections(runtime.db, owner.organizationId)
     ) {
@@ -616,6 +620,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
       db: runtime.db, authorization: request.headers.get('authorization'), body: body.value,
       privateJwkJson: runtime.privateJwk, pass: runtime.config,
       expectedSubject: ownerIds.businessSubject, expectedOrganizationId: ownerIds.organizationId,
+      expectedOwnerUserId: ownerIds.userId,
     });
   }
   if (url.pathname === '/api/store-keys/cancel' && request.method === 'POST') {
@@ -625,6 +630,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     return cancelPluginKey({
       db: runtime.db, authorization: request.headers.get('authorization'), body: body.value,
       expectedSubject: ownerIds.businessSubject, expectedOrganizationId: ownerIds.organizationId,
+      expectedOwnerUserId: ownerIds.userId,
     });
   }
   if (url.pathname === '/api/commerce-settings' && request.method === 'GET') {
@@ -634,6 +640,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
       fetchStatus: deps.fetchStatus, freeOver: url.searchParams.get('shipping') === 'free-over',
       pass: runtime.config, jwks: activeJwks,
       expectedSubject: ownerIds.businessSubject, expectedOrganizationId: ownerIds.organizationId,
+      expectedOwnerUserId: ownerIds.userId,
     });
   }
   if (url.pathname === '/api/commerce-settings' && request.method === 'POST') return postJsonSettings(request, runtime, ownerIds);
@@ -642,6 +649,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     return serveStoreConnection({
       db: runtime.db, authorization: request.headers.get('authorization'), pass: runtime.config, jwks: activeJwks,
       expectedSubject: ownerIds.businessSubject, expectedOrganizationId: ownerIds.organizationId,
+      expectedOwnerUserId: ownerIds.userId,
     });
   }
   return json(404, { error: 'not_found' });

@@ -71,14 +71,14 @@ export async function saveCommerceSettings(db: D1Database, input: {
         AND EXISTS (SELECT 1 FROM dinkuskit_membership m JOIN dinkuskit_account a ON a.user_id = m.user_id
           JOIN dinkuskit_organization o ON o.organization_id = m.organization_id
           JOIN dinkuskit_user_selection s ON s.user_id = m.user_id AND s.organization_id = m.organization_id
-          WHERE m.organization_id = ? AND m.user_id = ? AND m.role = 'owner' AND m.status = 'active'
+          WHERE m.organization_id = ? AND m.user_id = ? AND o.owner_user_id = ? AND m.role = 'owner' AND m.status = 'active'
             AND a.disabled = 0 AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND o.authority_subject = ?${singleOrgGuard})
       ON CONFLICT(site_id) DO UPDATE SET
         ${shippingUpdate}
         ${paymentsUpdate}
         updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at`)
       .bind(input.siteId, shippingMode, shippingMinor, freeOverMinor, live ? 1 : 0, input.actorUserId, now(),
-        input.siteId, input.subject, input.organizationId, input.actorUserId, input.subject,
+        input.siteId, input.subject, input.organizationId, input.actorUserId, input.actorUserId, input.subject,
         ...(input.singleOrganization ? [input.organizationId, input.organizationId] : [])).run() as { meta?: { changes?: number } };
   } catch (error) {
     if (input.singleOrganization && isMissingPassServiceOwnerTableError(error)) return null;
@@ -118,6 +118,8 @@ export async function readPaymentsBinding(input: {
   pass?: PassServiceConfig;
   /** When set (self-hosted pass service), atomically verifies single-org ownership before signing a payments:admin pass. */
   expectedOrganizationId?: string;
+  /** When set (self-hosted pass service), atomically requires this configured owner user ID to remain the active owner. */
+  expectedOwnerUserId?: string;
 }): Promise<PaymentsBindingResult> {
   if (input.expectedOrganizationId) {
     let grant: { revoked: number; org_valid: number } | null;
@@ -128,6 +130,7 @@ export async function readPaymentsBinding(input: {
             JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
             JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
             WHERE o.organization_id = ? AND o.authority_subject = i.account_subject
+              ${input.expectedOwnerUserId ? 'AND o.owner_user_id = ? AND m.user_id = ?' : ''}
               AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
               AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'
               AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
@@ -136,7 +139,11 @@ export async function readPaymentsBinding(input: {
           ) AS org_valid
         FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i ON i.site_id = g.site_id
         WHERE g.site_id = ? AND g.service = 'payments' AND i.account_subject = ?`)
-        .bind(input.expectedOrganizationId, input.expectedOrganizationId, input.expectedOrganizationId, input.siteId, input.subject)
+        .bind(
+          input.expectedOrganizationId,
+          ...(input.expectedOwnerUserId ? [input.expectedOwnerUserId, input.expectedOwnerUserId] : []),
+          input.expectedOrganizationId, input.expectedOrganizationId, input.siteId, input.subject,
+        )
         .first<{ revoked: number; org_valid: number }>();
     } catch (error) {
       if (isMissingPassServiceOwnerTableError(error)) return { ok: false, reason: 'owner_unavailable' };
@@ -243,6 +250,7 @@ export async function serveCommerceSettings(input: {
   /** When set (self-hosted pass service), enforces single-organization authority in SQL. */
   expectedSubject?: string;
   expectedOrganizationId?: string;
+  expectedOwnerUserId?: string;
 }): Promise<Response> {
   const refuse = (status: number, error: string) => answer(status, JSON.stringify({ error }));
   const token = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
@@ -263,7 +271,7 @@ export async function serveCommerceSettings(input: {
   // Atomically read store active state, commerce settings, and all service grants before AND after
   // /v1/status so a concurrent save (Live -> Test) + Payments binding change can never be spliced together.
   const orgFence = input.expectedOrganizationId
-    ? ` AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ? AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1) AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`
+    ? ` AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ?${input.expectedOwnerUserId ? ' AND o.owner_user_id = ?' : ''} AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1) AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`
     : ` AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' AND NOT EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.authority_subject = i.account_subject AND o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%')`;
   type CheckoutSnapshotRow = {
     site_origin: string; active: number;
@@ -285,7 +293,12 @@ export async function serveCommerceSettings(input: {
         LEFT JOIN dinkuskit_commerce_settings s ON s.site_id = i.site_id
         WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
         .bind(siteId, subject, ...(input.expectedOrganizationId
-          ? [input.expectedOrganizationId, input.expectedOrganizationId, input.expectedOrganizationId]
+          ? [
+            input.expectedOrganizationId,
+            ...(input.expectedOwnerUserId ? [input.expectedOwnerUserId] : []),
+            input.expectedOrganizationId,
+            input.expectedOrganizationId,
+          ]
           : []))
         .first<CheckoutSnapshotRow>();
     } catch (error) {
@@ -297,8 +310,12 @@ export async function serveCommerceSettings(input: {
     if (!snapshot) {
       if (input.expectedOrganizationId) {
         const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+        const ownerMatches = !input.expectedOwnerUserId || Boolean(await input.db.prepare(
+          'SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?',
+        ).bind(input.expectedOrganizationId, input.expectedOwnerUserId).first<{ yes: number }>());
         if (
           Number(countRow?.count ?? 0) !== 1
+          || !ownerMatches
           || !await matchesPassServiceOwner(input.db, input.expectedOrganizationId)
           || await hasForeignPendingConnections(input.db, input.expectedOrganizationId)
         ) {
@@ -334,7 +351,7 @@ export async function serveCommerceSettings(input: {
     if (beforeRefusal) return beforeRefusal;
     const payments = await readPaymentsBinding({
       db: input.db, subject, siteId, privateJwkJson: input.privateJwkJson, fetchStatus: input.fetchStatus, pass: input.pass,
-      expectedOrganizationId: input.expectedOrganizationId,
+      expectedOrganizationId: input.expectedOrganizationId, expectedOwnerUserId: input.expectedOwnerUserId,
     });
     if (!payments.ok) {
       if (payments.reason === 'owner_unavailable') return refuse(403, 'owner_unavailable');

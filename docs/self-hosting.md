@@ -74,7 +74,7 @@ Create the signing key:
 node scripts/generate-signing-key.mjs | npx wrangler secret put MERCHANT_JWT_PRIVATE_JWK --config pass-service/wrangler.jsonc
 ```
 
-You type the saved owner token on the approve page and on the checkout-settings page. The signing key is also never shown again — it lives only as `MERCHANT_JWT_PRIVATE_JWK` in Cloudflare. To rotate or replace it, generate a new one and put the secret again; the worker publishes and trusts only the public key derived from the currently configured `MERCHANT_JWT_PRIVATE_JWK` and serves `/.well-known/jwks.json` with `cache-control: no-store`, so passes signed with the old key stop verifying immediately once the new secret is live.
+You type the saved owner token on the approve page and on the checkout-settings page. The signing key is also never shown again — it lives only as `MERCHANT_JWT_PRIVATE_JWK` in Cloudflare. To rotate or replace it, generate a new one and put the secret again; the pass service immediately publishes and accepts only the public key derived from the currently configured `MERCHANT_JWT_PRIVATE_JWK` and serves `/.well-known/jwks.json` with `cache-control: no-store`. Downstream verifiers (Payments and Ship) stop trusting unexpired passes from the previous key once they refresh JWKS, and at latest when those passes' 5-minute TTL expires.
 
 Deploy when the settings and secrets are in place:
 

@@ -580,9 +580,11 @@ test('security regression 1: owner token stays strictly scoped to pass-owner-org
     const startBlocked = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
     assert.deepEqual([startBlocked.status, await startBlocked.json()], [403, { error: 'owner_unavailable' }]);
 
-    // Disabling pass-owner-org must never fall over to second-org.
-    pass.sqlite.prepare("UPDATE dinkuskit_organization SET status = 'suspended' WHERE organization_id = 'pass-owner-org'").run();
-    pass.sqlite.prepare("UPDATE dinkuskit_account SET disabled = 1 WHERE user_id = 'pass-owner'").run();
+    // Disabling the issuer's dedicated org must never fall over to second-org.
+    const primaryOrg = pass.sqlite.prepare("SELECT organization_id, owner_user_id FROM dinkuskit_organization WHERE organization_id <> 'second-org'").get();
+    assert.ok(primaryOrg && primaryOrg.organization_id.startsWith('pass-owner-org-'));
+    pass.sqlite.prepare("UPDATE dinkuskit_organization SET status = 'suspended' WHERE organization_id = ?").run(primaryOrg.organization_id);
+    pass.sqlite.prepare('UPDATE dinkuskit_account SET disabled = 1 WHERE user_id = ?').run(primaryOrg.owner_user_id);
     const takeoverSettings = await pass.call('/api/commerce-settings', {
       method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
       body: JSON.stringify({ site_id: 'second-site', shipping_mode: 'flat', shipping_amount: '9.00', payments_mode: 'live' }),
@@ -590,10 +592,10 @@ test('security regression 1: owner token stays strictly scoped to pass-owner-org
     assert.deepEqual([takeoverSettings.status, await takeoverSettings.json()], [403, { error: 'owner_unavailable' }]);
     assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_commerce_settings WHERE site_id = ?').get('second-site').count, 0);
 
-    // A single-org DB whose only org is not pass-owner-org also fails closed (no fallover, no org creation).
-    pass.sqlite.prepare("DELETE FROM dinkuskit_user_selection WHERE user_id = 'pass-owner'").run();
-    pass.sqlite.prepare("DELETE FROM dinkuskit_membership WHERE organization_id = 'pass-owner-org'").run();
-    pass.sqlite.prepare("DELETE FROM dinkuskit_organization WHERE organization_id = 'pass-owner-org'").run();
+    // A single-org DB whose only org is not this issuer's dedicated org also fails closed (no fallover, no org creation).
+    pass.sqlite.prepare('DELETE FROM dinkuskit_user_selection WHERE user_id = ?').run(primaryOrg.owner_user_id);
+    pass.sqlite.prepare('DELETE FROM dinkuskit_membership WHERE organization_id = ?').run(primaryOrg.organization_id);
+    pass.sqlite.prepare('DELETE FROM dinkuskit_organization WHERE organization_id = ?').run(primaryOrg.organization_id);
     const foreignOrg = await pass.call('/api/commerce-settings', {
       method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
       body: JSON.stringify({ site_id: 'second-site', shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
@@ -616,22 +618,8 @@ test('security regression 2 & 7: preflight JWKS publishes active key with no-sto
     assert.equal(preflightJwks.keys[0].kid, initialPrivate.kid);
     assert.equal(preflightJwks.keys[0].d, undefined, 'JWKS must never expose private d parameter');
 
-    // R1-1: pre-existing hosted key in dinkuskit_jwks is never deleted by cold/404/JWKS calls AND never published or trusted by self-hosted pass-service.
-    const foreignKeys = await createLocalTestKeys();
-    pass.sqlite.prepare('INSERT INTO dinkuskit_jwks (kid, public_jwk, created_at) VALUES (?, ?, ?)')
-      .run(foreignKeys.kid, JSON.stringify(foreignKeys.publicJwk), Math.floor(Date.now() / 1000));
-    assert.equal((await pass.call('/nonexistent-cold-route')).status, 404);
-    const jwksWithForeignRow = await pass.call('/.well-known/jwks.json');
-    assert.equal(jwksWithForeignRow.status, 200);
-    assert.equal(jwksWithForeignRow.headers.get('cache-control'), 'no-store');
-    assert.deepEqual((await jwksWithForeignRow.json()).keys.map(key => key.kid), [initialPrivate.kid]);
-    assert.deepEqual(
-      pass.sqlite.prepare('SELECT kid FROM dinkuskit_jwks').all().map(row => row.kid),
-      [foreignKeys.kid],
-      'self-hosted pass-service must never wipe existing dinkuskit_jwks rows or write new ones on JWKS/404',
-    );
-
-    // Connect Commerce + Payments, save settings, and mint passes with key 1.
+    // R1-1 & R2-4: cold JWKS/404 never runs migrations or touches D1; pre-existing hosted keys in dinkuskit_jwks are never deleted, published, or trusted.
+    // First bootstrap schema via a normal Connect, then verify foreign key row survives cold 404/JWKS.
     const connect = async install => {
       const body = connectBody(install);
       const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(body.request) })).json();
@@ -645,6 +633,19 @@ test('security regression 2 & 7: preflight JWKS publishes active key with no-sto
     };
     const commerce = await connect(COMMERCE);
     await connect(PAYMENTS);
+    const foreignKeys = await createLocalTestKeys();
+    pass.sqlite.prepare('INSERT INTO dinkuskit_jwks (kid, public_jwk, created_at) VALUES (?, ?, ?)')
+      .run(foreignKeys.kid, JSON.stringify(foreignKeys.publicJwk), Math.floor(Date.now() / 1000));
+    assert.equal((await pass.call('/nonexistent-cold-route')).status, 404);
+    const jwksWithForeignRow = await pass.call('/.well-known/jwks.json');
+    assert.equal(jwksWithForeignRow.status, 200);
+    assert.equal(jwksWithForeignRow.headers.get('cache-control'), 'no-store');
+    assert.deepEqual((await jwksWithForeignRow.json()).keys.map(key => key.kid), [initialPrivate.kid]);
+    assert.deepEqual(
+      pass.sqlite.prepare('SELECT kid FROM dinkuskit_jwks').all().map(row => row.kid),
+      [foreignKeys.kid],
+      'self-hosted pass-service must never wipe existing dinkuskit_jwks rows or write new ones on JWKS/404',
+    );
     assert.equal((await pass.call('/api/commerce-settings', {
       method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
       body: JSON.stringify({ site_id: commerce.site_id, shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
@@ -688,9 +689,10 @@ test('security regression 2 & 7: preflight JWKS publishes active key with no-sto
     assert.deepEqual(rotatedJwks.keys.map(key => key.kid), [nextKeys.kid]);
 
     // A fresh pass forged with the compromised old private key (or the foreign D1 key) is also rejected.
+    const ownerSubject = pass.sqlite.prepare('SELECT authority_subject FROM dinkuskit_organization').get().authority_subject;
     for (const staleKey of [initialPrivate, foreignKeys.privateJwk]) {
       const forged = await signServicePass({
-        subject: 'pass-owner-business', siteId: commerce.site_id, audience: 'dinkuskit', scope: 'commerce:settings',
+        subject: ownerSubject, siteId: commerce.site_id, audience: 'dinkuskit', scope: 'commerce:settings',
         privateJwkJson: JSON.stringify(staleKey),
         pass: { issuer: ISSUER, paymentsOrigin: pass.env.PAYMENTS_ORIGIN, couponsOrigin: pass.env.COUPONS_ORIGIN, shipOrigin: pass.env.SHIP_ORIGIN },
       });
@@ -868,12 +870,16 @@ test('security regression 6: empty {}, malformed, or mismatched-component signin
       proofPath: '/_emdash/api/plugins/r_selfhostedcomm01/store-proof', audience: 'dinkuskit', scope: 'store:key',
       plugin: 'commerce', grants: false, registersStore: true, turnsOn: false,
     }];
+    const selfHostedPass = {
+      issuer: ISSUER, paymentsOrigin: pass.env.PAYMENTS_ORIGIN, couponsOrigin: pass.env.COUPONS_ORIGIN, shipOrigin: pass.env.SHIP_ORIGIN,
+    };
     for (const badExchangeJwk of ['{}', mismatchedPrivateJwk]) {
       const badExchange = await exchangeStoreConnectionToken({
         db: pass.env.MERCHANT_DB,
         body: { client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier },
         jwtPrivateJwk: badExchangeJwk,
         proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
+        pass: selfHostedPass,
         extraRegistered,
       });
       assert.deepEqual([badExchange.status, await badExchange.json()], [503, { error: 'invalid_signing_key' }]);
@@ -883,6 +889,7 @@ test('security regression 6: empty {}, malformed, or mismatched-component signin
       body: { client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier },
       jwtPrivateJwk: undefined,
       proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
+      pass: selfHostedPass,
       extraRegistered,
     });
     assert.deepEqual([missingExchange.status, await missingExchange.json()], [503, { error: 'signing_key_unavailable' }]);
@@ -892,6 +899,19 @@ test('security regression 6: empty {}, malformed, or mismatched-component signin
       'approved',
     );
     assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_plugin_key').get().count, 0);
+
+    // R2-6: Hosted key-only (grants: false, pass omitted) exchange with no optional jwtPrivateJwk still succeeds without signing a JWT.
+    const hostedKeyOnly = await exchangeStoreConnectionToken({
+      db: pass.env.MERCHANT_DB,
+      body: { client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier },
+      jwtPrivateJwk: undefined,
+      proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
+      extraRegistered,
+    });
+    assert.equal(hostedKeyOnly.status, 200);
+    const hostedIssued = await hostedKeyOnly.json();
+    assert.match(hostedIssued.store_key, /^dk_store_[A-Za-z0-9_-]{43}$/);
+    assert.equal(hostedIssued.access_token, undefined);
   } finally { pass.close(); }
 });
 
@@ -982,4 +1002,143 @@ test('security regression 9: self-hosted Ship always uses configured SHIP_ORIGIN
       SHIP_SANDBOX_ORIGIN,
     );
   } finally { pass.close(); }
+});
+
+test('security regression R2-1..R2-5: issuer-scoped org isolation, atomic bootstrap, /token body-before-ownership + org scoping, zero cold JWKS/404 migration, and HTTPS-only ingress', async () => {
+  const prod = await boot();
+  const stagingKeys = await createLocalTestKeys();
+  try {
+    // R2-5: Plaintext http:// requests never serve owner-token forms or accept API calls.
+    const httpConnectGet = await handlePassService(new Request('http://passes.example.test/account/connect?connection_id=abc'), prod.env);
+    assert.equal(httpConnectGet.status, 403);
+    assert.equal(httpConnectGet.headers.get('x-frame-options'), 'DENY');
+    assert.doesNotMatch(await httpConnectGet.text(), /<form/i);
+    const httpSettingsGet = await handlePassService(new Request('http://passes.example.test/account/settings'), prod.env);
+    assert.equal(httpSettingsGet.status, 403);
+    assert.doesNotMatch(await httpSettingsGet.text(), /<form/i);
+    const httpConsent = await handlePassService(new Request('http://passes.example.test/api/store-connections/consent', {
+      method: 'POST', headers: prod.owner, body: JSON.stringify({ connection_id: 'abc', action: 'approve' }),
+    }), prod.env);
+    assert.deepEqual([httpConsent.status, await httpConsent.json()], [403, { error: 'https_required' }]);
+
+    // R2-4: Cold JWKS and 404 neither migrate nor touch D1 (even if D1 throws on every query).
+    const brokenDb = {
+      prepare() { throw new Error('db_must_not_be_touched_for_jwks_or_404'); },
+      async batch() { throw new Error('db_must_not_be_touched_for_jwks_or_404'); },
+    };
+    const coldEnv = { ...prod.env, MERCHANT_DB: brokenDb };
+    const coldJwks = await handlePassService(new Request(`${ISSUER}/.well-known/jwks.json`), coldEnv);
+    assert.equal(coldJwks.status, 200);
+    assert.equal(coldJwks.headers.get('cache-control'), 'no-store');
+    assert.equal((await coldJwks.json()).keys.length, 1);
+    const cold404 = await handlePassService(new Request(`${ISSUER}/not-a-route`), coldEnv);
+    assert.deepEqual([cold404.status, await cold404.json()], [404, { error: 'not_found' }]);
+
+    // Bootstrap production self-hosted store and save initial checkout settings.
+    const commerce = connectBody(COMMERCE);
+    const started = await (await prod.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
+    prod.remember(started, commerce.request);
+    assert.equal((await prod.call('/api/store-connections/consent', {
+      method: 'POST', headers: prod.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+    })).status, 200);
+    const exchanged = await (await prod.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier }),
+    })).json();
+    assert.equal((await prod.call('/api/commerce-settings', {
+      method: 'POST', headers: { ...prod.owner, 'content-type': 'application/json' },
+      body: JSON.stringify({ site_id: exchanged.site_id, shipping_mode: 'flat', shipping_amount: '5.00', payments_mode: 'test' }),
+    })).status, 200);
+
+    // R2-1: A staging Worker with a different PASS_ISSUER mistakenly bound to production's D1 cannot mutate production settings.
+    const stagingEnv = {
+      ...prod.env,
+      MERCHANT_DB: wrapDb(prod.sqlite),
+      MERCHANT_JWT_PRIVATE_JWK: JSON.stringify(stagingKeys.privateJwk),
+      PASS_ISSUER: 'https://staging-passes.example.test',
+      PASS_BASE_URL: 'https://staging-passes.example.test',
+      PASS_OWNER_TOKEN: 'staging-owner-token-0123456789abcd',
+    };
+    const stagingTakeover = await handlePassService(new Request('https://staging-passes.example.test/api/commerce-settings', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${stagingEnv.PASS_OWNER_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ site_id: exchanged.site_id, shipping_mode: 'free', shipping_amount: '', payments_mode: 'live' }),
+    }), stagingEnv);
+    assert.deepEqual([stagingTakeover.status, await stagingTakeover.json()], [403, { error: 'owner_unavailable' }]);
+    assert.deepEqual(
+      prod.sqlite.prepare('SELECT shipping_mode, shipping_minor, live FROM dinkuskit_commerce_settings WHERE site_id = ?').get(exchanged.site_id),
+      { shipping_mode: 'flat', shipping_minor: 500, live: 0 },
+    );
+
+    // R2-3: /token reads body before DB ownership check and rejects redemption if a second org appears mid-stream.
+    const payments = connectBody(PAYMENTS);
+    const payStart = await (await prod.call('/api/store-connections', { method: 'POST', body: JSON.stringify(payments.request) })).json();
+    prod.remember(payStart, payments.request);
+    assert.equal((await prod.call('/api/store-connections/consent', {
+      method: 'POST', headers: prod.owner, body: JSON.stringify({ connection_id: payStart.connection_id, action: 'approve' }),
+    })).status, 200);
+    const tokenPayloadBytes = new TextEncoder().encode(JSON.stringify({
+      client_id: PAYMENTS.client_id, connection_id: payStart.connection_id, code_verifier: payments.verifier,
+    }));
+    const racingStream = new ReadableStream({
+      start(controller) {
+        // Simulate a 2nd organization committing while /token is still receiving the request body.
+        const now = Math.floor(Date.now() / 1000);
+        prod.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('race-user', 'Race', 'race@example.test', now, now);
+        prod.sqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('race-user', 'race-person', now, now);
+        prod.sqlite.prepare(`INSERT INTO dinkuskit_organization
+          (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+          VALUES (?, ?, 'active', ?, ?, 'admitted', ?, ?, ?)`).run('race-org', 'Race Org', 'race-user', 'race-business', 'race-user', now, now);
+        controller.enqueue(tokenPayloadBytes);
+        controller.close();
+      },
+    });
+    const racingTokenRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/token`, { method: 'POST', body: racingStream, duplex: 'half' }),
+      prod.env,
+    );
+    assert.deepEqual([racingTokenRes.status, await racingTokenRes.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(
+      prod.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get(payStart.connection_id).status,
+      'approved',
+    );
+    assert.equal(
+      prod.sqlite.prepare("SELECT COUNT(*) AS count FROM dinkuskit_plugin_key WHERE plugin = 'payments'").get().count,
+      0,
+    );
+  } finally { prod.close(); }
+
+  // R2-2: Atomic SQL-guarded owner bootstrap commits zero rows if a competing org commits after the count check.
+  const atomic = await boot();
+  try {
+    const commerce = connectBody(COMMERCE);
+    const started = await (await atomic.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
+    atomic.remember(started, commerce.request);
+    let injected = false;
+    const baseDb = atomic.env.MERCHANT_DB;
+    const racingDb = {
+      prepare(sql) { return baseDb.prepare(sql); },
+      async batch(queries) {
+        if (!injected && queries.length === 5) {
+          injected = true;
+          const now = Math.floor(Date.now() / 1000);
+          atomic.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('competing-user', 'Competing', 'competing@example.test', now, now);
+          atomic.sqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('competing-user', 'competing-person', now, now);
+          atomic.sqlite.prepare(`INSERT INTO dinkuskit_organization
+            (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+            VALUES (?, ?, 'active', ?, ?, 'admitted', ?, ?, ?)`).run('competing-org', 'Competing Business', 'competing-user', 'competing-business', 'competing-user', now, now);
+        }
+        return baseDb.batch(queries);
+      },
+    };
+    const raceConsent = await handlePassService(new Request(`${ISSUER}/api/store-connections/consent`, {
+      method: 'POST', headers: atomic.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+    }), { ...atomic.env, MERCHANT_DB: racingDb });
+    assert.deepEqual([raceConsent.status, await raceConsent.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(injected, true);
+    assert.deepEqual(
+      atomic.sqlite.prepare('SELECT organization_id FROM dinkuskit_organization').all().map(row => row.organization_id),
+      ['competing-org'],
+      'atomic bootstrap must commit zero rows when a competing organization already exists',
+    );
+  } finally { atomic.close(); }
 });

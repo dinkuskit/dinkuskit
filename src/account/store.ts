@@ -161,12 +161,15 @@ export async function commerceConnected(db: D1Database, siteId: string): Promise
 export async function approveConnectionAndBind(db: D1Database, input: {
   connectionId: string; subject: string; organizationId: string; actorUserId: string; siteId: string; siteOrigin: string; service: string;
   grant?: boolean; registersStore?: boolean; turnsOn?: boolean; ownerPresent?: boolean;
+  /** When true (self-hosted pass service), atomically requires dinkuskit_organization to hold only this single organization. */
+  singleOrganization?: boolean;
 }): Promise<{ ok: true } | { ok: false; reason: string }> {
   const grant = input.grant ?? true, registersStore = input.registersStore ?? true;
   // Finish setup (store-connect-approve-once-125) approves for the owner, who is not on the
   // page, so it cannot need the business to be the one they have open. It never registers a store.
   const ownerPresent = input.ownerPresent ?? true;
   const selected = ownerPresent ? 'JOIN dinkuskit_user_selection s ON s.user_id = m.user_id AND s.organization_id = m.organization_id' : '';
+  const singleOrgGuard = input.singleOrganization ? ' AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1' : '';
   // Ship turns on when it connects (store-connect-ship-on-at-setup-126): the same grant row its switch used.
   const writesGrant = grant || Boolean(input.turnsOn);
   // Finish setup approves without the owner, so the owner's latest word must win inside the same
@@ -198,7 +201,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
           SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_membership m ON m.organization_id = o.organization_id
           JOIN dinkuskit_account a ON a.user_id = m.user_id ${selected}
           WHERE o.organization_id = ? AND o.authority_subject = ? AND o.owner_user_id = ? AND m.user_id = o.owner_user_id
-            AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status <> 'pending_operator' AND a.disabled = 0
+            AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status <> 'pending_operator' AND a.disabled = 0${singleOrgGuard}
         ) AND EXISTS (
           SELECT 1 FROM dinkuskit_store_connection c
           WHERE c.connection_id = ? AND c.status = 'pending' AND c.protocol_version = 2 AND c.expires_at > ?
@@ -215,7 +218,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
           AND EXISTS (SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_membership m ON m.organization_id = o.organization_id
             JOIN dinkuskit_account a ON a.user_id = m.user_id ${selected}
             WHERE o.organization_id = ? AND o.authority_subject = ? AND o.owner_user_id = ? AND m.user_id = o.owner_user_id
-              AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status <> 'pending_operator' AND a.disabled = 0)${ownerWordStands}`)
+              AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status <> 'pending_operator' AND a.disabled = 0${singleOrgGuard})${ownerWordStands}`)
         .bind(input.subject, input.organizationId, now, input.connectionId, expiresAt, input.subject, input.siteId, input.siteOrigin, input.service,
           input.siteId, input.siteOrigin, input.subject, input.siteId, input.service, input.organizationId, input.subject, input.actorUserId,
           ...(ownerPresent ? [] : [input.siteId, input.service, input.siteId, input.service])),
@@ -250,20 +253,31 @@ export async function approveConnectionAndBind(db: D1Database, input: {
 export async function redeemStoreConnection(db: D1Database, input: {
   connectionId: string; subject: string; siteId: string; siteOrigin: string; service: string;
   grant?: boolean; key?: { plugin: string; hash: string; createdByUserId: string };
+  /** When set (self-hosted pass service), atomically scopes redemption to this sole organization in D1. */
+  expectedOrganizationId?: string;
 }): Promise<'ok' | 'already_redeemed' | 'not_approved'> {
   const grant = input.grant ?? true;
   const store = grant
     ? `EXISTS (SELECT 1 FROM dinkuskit_store_identity i JOIN dinkuskit_service_grant g ON g.site_id = i.site_id
         WHERE i.site_id = ? AND i.site_origin = ? AND i.account_subject = ? AND g.service = ? AND g.revoked = 0)`
     : `EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.site_origin = ? AND i.account_subject = ?)`;
+  const orgScope = input.expectedOrganizationId
+    ? ' AND organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1'
+    : '';
+  const orgMatch = input.expectedOrganizationId ? ' AND o.organization_id = ?' : '';
   const redeem = db.prepare(`UPDATE dinkuskit_store_connection SET status = 'redeemed', redeemed_at = ?
-    WHERE connection_id = ? AND status = 'approved' AND protocol_version = 2 AND account_subject = ? AND service = ? AND site_id = ? AND site_origin = ? AND expires_at > ?
+    WHERE connection_id = ? AND status = 'approved' AND protocol_version = 2 AND account_subject = ? AND service = ? AND site_id = ? AND site_origin = ? AND expires_at > ?${orgScope}
       AND EXISTS (SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
         JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
-        WHERE o.authority_subject = ? AND o.status = 'active' AND o.admission_status <> 'pending_operator' AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active')
+        WHERE o.authority_subject = ?${orgMatch} AND o.status = 'active' AND o.admission_status <> 'pending_operator' AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active')
       AND ${store}`)
-    .bind(nowSeconds(), input.connectionId, input.subject, input.service, input.siteId, input.siteOrigin, Date.now(), input.subject,
-      input.siteId, input.siteOrigin, input.subject, ...(grant ? [input.service] : []));
+    .bind(
+      nowSeconds(), input.connectionId, input.subject, input.service, input.siteId, input.siteOrigin, Date.now(),
+      ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []),
+      input.subject,
+      ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []),
+      input.siteId, input.siteOrigin, input.subject, ...(grant ? [input.service] : []),
+    );
   const key = input.key && db.prepare(`INSERT INTO dinkuskit_plugin_key
       (site_id, plugin, key_hash, created_by_user_id, created_at, last_used_at, window_start, window_count)
     SELECT ?, ?, ?, ?, ?, NULL, 0, 0 WHERE changes() > 0

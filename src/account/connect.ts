@@ -90,6 +90,8 @@ export async function startStoreConnection(
 export async function exchangeStoreConnectionToken(input: {
   db: D1Database; body: unknown; jwtPrivateJwk?: string; proofFetch?: ProofFetchFn; pass?: PassServiceConfig;
   extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[];
+  /** When set (self-hosted pass service), scopes redemption strictly to this sole organization in D1. */
+  expectedOrganizationId?: string;
 }): Promise<Response> {
   if (!input.proofFetch) return json(503, { error: 'integration_unavailable' });
   if (!input.body || typeof input.body !== 'object') return json(400, { error: 'invalid_request' });
@@ -106,6 +108,7 @@ export async function exchangeStoreConnectionToken(input: {
   if (connection.status === 'denied') return json(400, { error: 'access_denied' });
   if (connection.status === 'redeemed') return json(400, { error: 'already_redeemed' });
   if (connection.status !== 'approved' || !connection.accountSubject) return json(400, { error: 'invalid_grant' });
+  if (input.expectedOrganizationId && connection.organizationId !== input.expectedOrganizationId) return json(403, { error: 'owner_unavailable' });
   const account = await loadMerchantAccountBySubject(input.db, connection.accountSubject);
   if (!account || account.disabled) return json(400, { error: 'account_disabled' });
   if (connection.organizationId) {
@@ -121,7 +124,9 @@ export async function exchangeStoreConnectionToken(input: {
     ? await prepareServiceAccess({ subject: connection.accountSubject, siteId: connection.siteId, service: registered.service, privateJwkJson: input.jwtPrivateJwk, ttlSeconds: TOKEN_TTL_SECONDS, pass: input.pass })
     : null;
   if (prepared && !prepared.ok) return json(503, { error: prepared.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
-  if (!registered.grants) {
+  // Self-hosted key-only exchanges (and any caller supplying a signing key) validate the signer before replacing a store key.
+  // Hosted key-only calls with no signing key keep returning only the store key.
+  if (!registered.grants && (input.pass !== undefined || input.jwtPrivateJwk !== undefined)) {
     const validated = await validateSigningKey(input.jwtPrivateJwk);
     if (!validated.ok) return json(503, { error: validated.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
   }
@@ -129,11 +134,11 @@ export async function exchangeStoreConnectionToken(input: {
   const storeKey = registered.plugin ? newStoreKey() : null;
   const redeemed = await redeemStoreConnection(input.db, {
     connectionId: connection.connectionId, subject: connection.accountSubject, siteId: connection.siteId, siteOrigin: connection.siteOrigin,
-    service: connection.service, grant: registered.grants,
+    service: connection.service, grant: registered.grants, expectedOrganizationId: input.expectedOrganizationId,
     ...(storeKey && registered.plugin ? { key: { plugin: registered.plugin, hash: await hashKey(storeKey), createdByUserId: account.userId } } : {}),
   });
   if (redeemed === 'already_redeemed') return json(400, { error: 'already_redeemed' });
-  if (redeemed !== 'ok') return json(400, { error: 'invalid_grant' });
+  if (redeemed !== 'ok') return json(input.expectedOrganizationId ? 403 : 400, { error: input.expectedOrganizationId ? 'owner_unavailable' : 'invalid_grant' });
   const key = storeKey ? { store_key: storeKey } : {};
   if (!prepared) return json(200, { ...key, site_id: connection.siteId });
   if (!input.pass) await persistPublicJwk(input.db, prepared.kid, prepared.publicJwk);
@@ -143,7 +148,7 @@ export async function exchangeStoreConnectionToken(input: {
 export async function consentStoreConnection(input: {
   db: D1Database; merchant: ResolvedMerchant; organizationId: string; connectionId: string;
   action: 'approve' | 'deny'; proofFetch?: ProofFetchFn; extraRegistered?: readonly RegisteredStoreService[];
-  disableHostedServices?: readonly StoreService[];
+  disableHostedServices?: readonly StoreService[]; singleOrganization?: boolean;
 }): Promise<{ ok: true; redirect: string } | { ok: false; reason: string; status: number }> {
   const membership = await authorizeOrganization(input.db, input.merchant.userId, input.organizationId);
   if (!membership || membership.role !== 'owner' || membership.admissionStatus === 'pending_operator') return { ok: false, reason: 'organization_forbidden', status: 403 };
@@ -179,6 +184,7 @@ export async function consentStoreConnection(input: {
     connectionId: connection.connectionId, subject: membership.authoritySubject, organizationId: input.organizationId,
     actorUserId: input.merchant.userId, siteId: connection.siteId, siteOrigin: connection.siteOrigin, service: connection.service,
     grant: registered.grants, registersStore: registered.registersStore, turnsOn: registered.turnsOn,
+    singleOrganization: input.singleOrganization,
   });
   if (!approved.ok) return { ok: false, reason: approved.reason, status: 409 };
   return { ok: true, redirect: connection.callbackUri };
@@ -292,12 +298,15 @@ export async function finishStoreSetup(input: {
   });
   if (mismatch) return json(403, { error: mismatch });
   if (proof.receipt.expires_at > Date.now() + CONNECTION_MAX_LIFETIME_MS) return json(403, { error: 'proof_expires_too_far' });
-  const validatedKey = await validateSigningKey(input.jwtPrivateJwk);
-  if (!validatedKey.ok) return json(503, { error: validatedKey.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
+  if (registered.grants || input.pass !== undefined || input.jwtPrivateJwk !== undefined) {
+    const validatedKey = await validateSigningKey(input.jwtPrivateJwk);
+    if (!validatedKey.ok) return json(503, { error: validatedKey.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
+  }
   const approved = await approveConnectionAndBind(input.db, {
     connectionId: connection.connectionId, subject: store.subject, organizationId: store.organizationId, actorUserId: store.ownerUserId,
     siteId: connection.siteId, siteOrigin: connection.siteOrigin, service: connection.service,
     grant: registered.grants, registersStore: registered.registersStore, turnsOn: registered.turnsOn, ownerPresent: false,
+    singleOrganization: Boolean(input.expectedOrganizationId),
   });
   if (!approved.ok) {
     // The owner's Disconnect or Revoke won inside the approval write: a connection still waiting
@@ -308,6 +317,7 @@ export async function finishStoreSetup(input: {
   const answer = await exchangeStoreConnectionToken({
     db: input.db, body, jwtPrivateJwk: input.jwtPrivateJwk, proofFetch: input.proofFetch, pass: input.pass,
     extraRegistered: input.extraRegistered, disableHostedServices: input.disableHostedServices,
+    expectedOrganizationId: input.expectedOrganizationId,
   });
   if (answer.ok && store.ownerEmail && input.noticeEmail) {
     const name = PLUGIN_NAMES[registered.plugin!] ?? registered.plugin!;

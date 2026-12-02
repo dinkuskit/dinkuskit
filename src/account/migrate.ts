@@ -1,6 +1,7 @@
 import { CURRENT_MERCHANT_SCHEMA_VERSION } from './config.ts';
 import { SQL_0001 as sql0001, SQL_0002 as sql0002, SQL_0003 as sql0003, SQL_0004 as sql0004, SQL_0005 as sql0005, SQL_0006 as sql0006, SQL_0007 as sql0007, SQL_0008 as sql0008, SQL_0009 as sql0009, SQL_0010 as sql0010, SQL_0011 as sql0011, SQL_0012 as sql0012, SQL_0013 as sql0013, SQL_0014 as sql0014, SQL_0015 as sql0015, SQL_0016 as sql0016 } from './migration-sql.ts';
-import { hasForeignPendingConnections, NO_FOREIGN_PENDING_SQL } from './store.ts';
+import { hasForeignPendingConnections, matchesPassServiceOwner, NO_FOREIGN_PENDING_SQL } from './store.ts';
+export { matchesPassServiceOwner };
 
 type Migration = { version: number; name: string; sql: string };
 
@@ -38,7 +39,7 @@ async function inspectMerchantTables(db: D1Database): Promise<Map<string, string
     .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
     .all<{ name: string; sql: string | null }>();
   const tables = new Map<string, string>();
-  for (const row of rows.results ?? []) tables.set(row.name, row.sql ?? '');
+  for (const row of rows.results ?? []) tables.set(row.name.toLowerCase(), row.sql ?? '');
   return tables;
 }
 
@@ -127,7 +128,19 @@ export async function verifyPassServiceOwnerState(db: D1Database, organizationId
     } else {
       try {
         const anyRow = await db.prepare('SELECT 1 AS any_row FROM dinkuskit_store_connection LIMIT 1').first<{ any_row: number }>();
-        if (anyRow) return false;
+        if (anyRow) {
+          // A concurrent same-issuer initializer may have just upgraded to v4+ and inserted its valid
+          // pending connection between inspectMerchantTables and this read; re-read sqlite_master once.
+          const refreshed = await inspectMerchantTables(db);
+          if (!hasColumnInSql(refreshed.get('dinkuskit_store_connection'), 'organization_id')) return false;
+          if (await hasForeignPendingConnections(db, organizationId)) return false;
+          if (refreshed.has('dinkuskit_organization')) {
+            const existing = await db.prepare('SELECT organization_id FROM dinkuskit_organization LIMIT 2')
+              .all<{ organization_id: string }>();
+            const rows = existing.results ?? [];
+            if (rows.length > 1 || (rows.length === 1 && rows[0]!.organization_id !== organizationId)) return false;
+          }
+        }
       } catch {
         return false;
       }
@@ -151,7 +164,7 @@ function buildPassServiceMigrationGuard(
   const hasConnTable = tables.has('dinkuskit_store_connection');
   const hasConnOrgCol = hasColumnInSql(tables.get('dinkuskit_store_connection'), 'organization_id');
   const conditions: string[] = [
-    "EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_pass_service_owner')",
+    "EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND LOWER(name) = 'dinkuskit_pass_service_owner')",
     'EXISTS (SELECT 1 FROM dinkuskit_pass_service_owner WHERE singleton = 1 AND organization_id = ?)',
     '(SELECT COUNT(*) FROM dinkuskit_pass_service_owner) = 1',
   ];
@@ -163,7 +176,7 @@ function buildPassServiceMigrationGuard(
     );
     args.push(organizationId);
   } else {
-    conditions.push("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_organization')");
+    conditions.push("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND LOWER(name) = 'dinkuskit_organization')");
   }
   if (hasConnOrgCol) {
     conditions.push(NO_FOREIGN_PENDING_SQL);
@@ -171,7 +184,7 @@ function buildPassServiceMigrationGuard(
   } else if (hasConnTable) {
     conditions.push('NOT EXISTS (SELECT 1 FROM dinkuskit_store_connection)');
   } else {
-    conditions.push("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_store_connection')");
+    conditions.push("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND LOWER(name) = 'dinkuskit_store_connection')");
   }
   return db.prepare(`SELECT CASE WHEN (${conditions.join(' AND ')}) THEN 1 ELSE abs(-9223372036854775808) END`).bind(...args);
 }
@@ -209,20 +222,6 @@ async function settledMerchantSchemaVersion(db: D1Database): Promise<number | nu
   return Number(recorded?.n) === CURRENT_MERCHANT_SCHEMA_VERSION && latest.length === 1 ? Number(recorded?.v) : null;
 }
 
-export async function matchesPassServiceOwner(db: D1Database, organizationId: string): Promise<boolean> {
-  try {
-    const owners = await db
-      .prepare(`SELECT singleton, organization_id FROM dinkuskit_pass_service_owner
-        WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_pass_service_owner')
-        LIMIT 2`)
-      .all<{ singleton: number; organization_id: string }>();
-    const rows = owners.results ?? [];
-    return rows.length === 1 && rows[0]!.singleton === 1 && rows[0]!.organization_id === organizationId;
-  } catch {
-    return false;
-  }
-}
-
 export type PassServiceClaimResult = 'claimed' | 'existing_same_owner' | 'failed';
 
 /**
@@ -248,9 +247,9 @@ export async function claimPassServiceDatabase(db: D1Database, organizationId: s
             WHEN (
               SELECT COUNT(*) FROM sqlite_master
               WHERE type IN ('table', 'view', 'trigger')
-                AND substr(name, 1, 7) <> 'sqlite_'
-                AND substr(name, 1, 4) <> '_cf_'
-                AND name <> 'dinkuskit_pass_service_owner'
+                AND LOWER(substr(name, 1, 7)) <> 'sqlite_'
+                AND LOWER(substr(name, 1, 4)) <> '_cf_'
+                AND LOWER(name) <> 'dinkuskit_pass_service_owner'
             ) = 0 THEN ?
             ELSE NULL
           END
@@ -348,6 +347,10 @@ export async function applyPendingMerchantMigrations(
       }
       return { from: initialFrom, to: CURRENT_MERCHANT_SCHEMA_VERSION };
     } catch (error) {
+      // Foreign-key violations after migration 6 are terminal and must never be bypassed by retry.
+      if (error instanceof Error && error.message === 'merchant_migration_foreign_key_check_failed') {
+        throw error;
+      }
       if (ownerOrgId) {
         if (!await verifyPassServiceOwnerState(db, ownerOrgId)) {
           throw new PassServiceOwnerGuardError();
@@ -364,6 +367,9 @@ export async function applyPendingMerchantMigrations(
       throw error;
     }
   }
-  const finalVersion = await currentMerchantSchemaVersion(db);
-  return { from: initialFrom ?? finalVersion, to: finalVersion };
+  const finalSettled = await settledMerchantSchemaVersion(db);
+  if (finalSettled === CURRENT_MERCHANT_SCHEMA_VERSION) {
+    return { from: initialFrom ?? finalSettled, to: finalSettled };
+  }
+  throw new Error('merchant_migration_incomplete');
 }

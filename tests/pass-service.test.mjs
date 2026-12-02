@@ -3360,7 +3360,7 @@ test('security regression R13-1..R13-8: atomic settings+grant snapshot, interrup
     const spliceDb = {
       prepare(sql) {
         const q = baseDb.prepare(sql);
-        if (sql.includes('AS payments_on') && sql.includes('LEFT JOIN dinkuskit_commerce_settings')) {
+        if (sql.includes('AS payments_granted_at') && sql.includes('LEFT JOIN dinkuskit_commerce_settings')) {
           return {
             bind(...v) { q.bind(...v); return this; },
             async first() {
@@ -3601,5 +3601,280 @@ test('security regression R13-1..R13-8: atomic settings+grant snapshot, interrup
       assert.deepEqual([hostedStartRes.status, await hostedStartRes.json()], [403, { error: 'owner_unavailable' }]);
       assert.equal(hostedViewSqlite.prepare('SELECT COUNT(*) AS c FROM dinkuskit_store_connection').get().c, 0);
     } finally { hostedViewSqlite.close(); }
+  } finally { pass.close(); }
+});
+
+test('security regression R14-1..R14-7: Live+bindingA->Test+bindingB fetchStatus bracket, terminal FK check failure, v3/bootstrap race recovery, incomplete migration non-caching, post-preflight marker change SQL guards, mixed-case marker view hosted refusal, and last_used_at >= created_at', async () => {
+  const { applyPendingMerchantMigrations, MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
+  const { startStoreConnection } = await import('../src/account/connect.ts');
+
+  const pass = await boot();
+  try {
+    const connectPlugin = async (install) => {
+      const body = connectBody(install);
+      const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(body.request) })).json();
+      pass.remember(started, body.request);
+      assert.equal((await pass.call('/api/store-connections/consent', {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+      })).status, 200);
+      const tokRes = await pass.call('/api/store-connections/token', {
+        method: 'POST', body: JSON.stringify({ client_id: install.client_id, connection_id: started.connection_id, code_verifier: body.verifier }),
+      });
+      return { started, body, exchanged: tokRes, token: await tokRes.json() };
+    };
+    const commerce = await connectPlugin(COMMERCE);
+    const payments = await connectPlugin(PAYMENTS);
+    assert.equal(commerce.exchanged.status, 200);
+    assert.equal(payments.exchanged.status, 200);
+    const siteId = commerce.started.site_id;
+    const ownerRow = pass.sqlite.prepare('SELECT organization_id, owner_user_id, authority_subject FROM dinkuskit_organization').get();
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // R14-7: Immediate trade after same-second reconnect (created_at = T+6) keeps last_used_at >= created_at.
+    const futureConsent = nowSec + 5;
+    pass.sqlite.prepare("UPDATE dinkuskit_store_connection SET consented_at = ? WHERE service = 'commerce' AND status = 'redeemed'").run(futureConsent);
+    const rapidCommerce = await connectPlugin(COMMERCE);
+    assert.equal(rapidCommerce.exchanged.status, 200);
+    const tradeRes = await pass.call('/api/store-passes', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${rapidCommerce.token.store_key}` },
+      body: JSON.stringify({ audience: 'dinkuskit', scope: 'commerce:settings', site_id: siteId }),
+    });
+    assert.equal(tradeRes.status, 200);
+    const { access_token: commercePass } = await tradeRes.json();
+    const keyAudit = pass.sqlite.prepare("SELECT created_at, last_used_at FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = 'commerce'").get(siteId);
+    assert.equal(keyAudit.created_at, futureConsent + 1);
+    assert.ok(keyAudit.last_used_at >= keyAudit.created_at, `expected last_used_at (${keyAudit.last_used_at}) >= created_at (${keyAudit.created_at})`);
+
+    // R14-1: Payments starts ENABLED (binding A) with settings = Live. During /v1/status, owner saves Test
+    // and reconnects binding B before /v1/status returns binding B -> response NEVER pairs Live with binding B!
+    assert.equal((await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: pass.owner,
+      body: JSON.stringify({ site_id: siteId, shipping_mode: 'free', payments_mode: 'live' }),
+    })).status, 200);
+    let fetchAttempt = 0;
+    const switchedRes = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, { headers: { authorization: `Bearer ${commercePass}` } }),
+      pass.env,
+      {
+        fetchStatus: async () => {
+          fetchAttempt += 1;
+          if (fetchAttempt === 1) {
+            // Owner switches Live -> Test and rotates Payments key/binding to B while /v1/status is in flight!
+            pass.sqlite.prepare('UPDATE dinkuskit_commerce_settings SET live = 0, updated_at = updated_at + 1 WHERE site_id = ?').run(siteId);
+            pass.sqlite.prepare("UPDATE dinkuskit_plugin_key SET key_hash = 'binding-b-key-hash' WHERE site_id = ? AND plugin = 'payments'").run(siteId);
+            pass.sqlite.prepare("UPDATE dinkuskit_service_grant SET granted_at = granted_at + 1 WHERE site_id = ? AND service = 'payments'").run(siteId);
+          }
+          return { status: 200, body: { state: 'ready', bindingRef: 'bind_B', connectionEvidence: { provider: 'stripe', accountRef: 'acct_BindingB' } } };
+        },
+      },
+    );
+    assert.equal(fetchAttempt, 2, 'serveCommerceSettings must detect mid-flight Live->Test + binding switch and re-read cleanly');
+    assert.equal(switchedRes.status, 200);
+    const switchedDoc = await switchedRes.json();
+    assert.equal(switchedDoc.mode, 'test', 'must NEVER pair stale Live with newly connected binding B');
+    assert.equal(switchedDoc.bindingRef, 'bind_B');
+
+    // Continuous concurrent mutation across both attempts fails closed with 409 checkout_settings_changed.
+    let mutCount = 0;
+    const thrashRes = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, { headers: { authorization: `Bearer ${commercePass}` } }),
+      pass.env,
+      {
+        fetchStatus: async () => {
+          mutCount += 1;
+          pass.sqlite.prepare('UPDATE dinkuskit_commerce_settings SET live = ?, updated_at = updated_at + 1 WHERE site_id = ?').run(mutCount % 2, siteId);
+          return { status: 200, body: { state: 'ready', bindingRef: `bind_${mutCount}`, connectionEvidence: { provider: 'stripe', accountRef: `acct_Thrash${mutCount}` } } };
+        },
+      },
+    );
+    assert.deepEqual([thrashRes.status, await thrashRes.json()], [409, { error: 'checkout_settings_changed' }]);
+
+    // R14-2: PRAGMA foreign_key_check violations after migration 6 are terminal (never swallowed by retry loop).
+    const fkSqlite = new Database(':memory:');
+    try {
+      for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 5)) fkSqlite.exec(migration.sql);
+      fkSqlite.pragma('foreign_keys = OFF');
+      fkSqlite.prepare(`INSERT INTO dinkuskit_membership
+        (organization_id, user_id, role, status, permissions, created_at, updated_at)
+        VALUES ('ghost-org', 'ghost-user', 'owner', 'active', '[]', 1, 1)`).run();
+      fkSqlite.pragma('foreign_keys = ON');
+      await assert.rejects(
+        () => applyPendingMerchantMigrations(wrapDb(fkSqlite)),
+        /merchant_migration_foreign_key_check_failed/,
+        'FK violation after v6 must fail terminally and never retry to v16',
+      );
+      assert.equal(
+        fkSqlite.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get().c,
+        0,
+        'v16 must never be applied after a v6 foreign_key_check failure',
+      );
+    } finally { fkSqlite.close(); }
+
+    // R14-3a: v3 preflight sees concurrent same-issuer upgrade + valid pending row -> re-reads sqlite_master and returns 200.
+    const v3RaceSqlite = new Database(':memory:');
+    v3RaceSqlite.exec(`CREATE TABLE dinkuskit_pass_service_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), organization_id TEXT NOT NULL)`);
+    v3RaceSqlite.prepare('INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id) VALUES (1, ?)').run(ownerRow.organization_id);
+    for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 3)) v3RaceSqlite.exec(migration.sql);
+    const v3RacePass = await boot(v3RaceSqlite);
+    try {
+      const v3Base = v3RacePass.env.MERCHANT_DB;
+      let upgradedDuringV3Preflight = false;
+      const v3RaceDb = {
+        prepare(sql) {
+          if (!upgradedDuringV3Preflight && sql.includes('SELECT 1 AS any_row FROM dinkuskit_store_connection')) {
+            upgradedDuringV3Preflight = true;
+            for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version >= 4)) v3RaceSqlite.exec(migration.sql);
+            v3RaceSqlite.prepare(`INSERT INTO dinkuskit_store_connection
+              (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+               expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+              VALUES ('same-issuer-winner', ?, 'commerce', 'site-win', ?, ?, 'cc', 'ch', 2, ?, 5, 'pending', NULL, NULL, NULL, ?, ?)`)
+              .run(COMMERCE.client_id, STORE, SELF_HOSTED_COMMERCE_CALLBACK, Date.now() + 60_000, nowSec, ownerRow.organization_id);
+          }
+          return v3Base.prepare(sql);
+        },
+        batch: queries => v3Base.batch(queries),
+      };
+      const v3WinnerRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        { ...v3RacePass.env, MERCHANT_DB: v3RaceDb },
+      );
+      assert.equal(upgradedDuringV3Preflight, true);
+      assert.equal(v3WinnerRes.status, 200, 'concurrent same-issuer v3->v16 upgrade with valid pending row must not cause false 403');
+    } finally { v3RacePass.close(); }
+
+    // R14-3b: First-owner bootstrap commits between selectOwner and organizationCount -> allowSelfHostedDb re-reads selectOwner (200).
+    const bootRacePass = await boot();
+    try {
+      const s1 = connectBody(COMMERCE);
+      const p1 = await (await bootRacePass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(s1.request) })).json();
+      bootRacePass.remember(p1, s1.request);
+      const bootBase = bootRacePass.env.MERCHANT_DB;
+      let bootstrappedBetweenChecks = false;
+      const bootRaceDb = {
+        prepare(sql) {
+          if (!bootstrappedBetweenChecks && sql.includes('SELECT COUNT(*) AS count FROM dinkuskit_organization')) {
+            bootstrappedBetweenChecks = true;
+            // Concurrent first-owner approval commits our sole owner before organizationCount reads 1!
+            bootRacePass.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run(ownerRow.owner_user_id, 'Owner', 'owner@example.test', nowSec, nowSec);
+            bootRacePass.sqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run(ownerRow.owner_user_id, 'person-boot-race', nowSec, nowSec);
+            bootRacePass.sqlite.prepare(`INSERT INTO dinkuskit_organization
+              (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+              VALUES (?, 'Owner', 'active', ?, ?, 'admitted', ?, ?, ?)`).run(ownerRow.organization_id, ownerRow.owner_user_id, ownerRow.authority_subject, ownerRow.owner_user_id, nowSec, nowSec);
+            bootRacePass.sqlite.prepare(`INSERT INTO dinkuskit_membership
+              (organization_id, user_id, role, status, permissions, created_at, updated_at)
+              VALUES (?, ?, 'owner', 'active', '[]', ?, ?)`).run(ownerRow.organization_id, ownerRow.owner_user_id, nowSec, nowSec);
+            bootRacePass.sqlite.prepare('INSERT INTO dinkuskit_user_selection (user_id, organization_id, updated_at) VALUES (?, ?, ?)').run(ownerRow.owner_user_id, ownerRow.organization_id, nowSec);
+          }
+          return bootBase.prepare(sql);
+        },
+        batch: queries => bootBase.batch(queries),
+      };
+      const raceRes = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        { ...bootRacePass.env, MERCHANT_DB: bootRaceDb },
+      );
+      assert.equal(bootstrappedBetweenChecks, true);
+      assert.equal(raceRes.status, 200, 'concurrent first-owner bootstrap between selectOwner and organizationCount must not cause false 403');
+    } finally { bootRacePass.close(); }
+
+    // R14-4: Partial concurrent progress across both retry attempts throws merchant_migration_incomplete (never returns < 16).
+    const incSqlite = new Database(':memory:');
+    try {
+      const incBase = wrapDb(incSqlite);
+      let step = 0;
+      const incDb = {
+        prepare: sql => incBase.prepare(sql),
+        async batch(queries) {
+          if (queries.length > 5) {
+            step += 1;
+            // Advance only 1 migration and simulate a concurrent conflict each time so neither attempt finishes v16.
+            incSqlite.exec(MERCHANT_MIGRATIONS[step - 1].sql);
+            throw new Error('simulated concurrent migration conflict');
+          }
+          return incBase.batch(queries);
+        },
+      };
+      await assert.rejects(
+        () => applyPendingMerchantMigrations(incDb),
+        /merchant_migration_incomplete/,
+        'migrator must never return a schema version below 16 as success',
+      );
+    } finally { incSqlite.close(); }
+
+    // R14-5: Ownership marker change AFTER preflight (while active org stays) blocks saveCommerceSettings,
+    // readPaymentsBinding, and redeemStoreConnection atomically inside SQL.
+    const baseDb = pass.env.MERCHANT_DB;
+    const swapMarker = (orgId) => pass.sqlite.prepare('UPDATE dinkuskit_pass_service_owner SET organization_id = ? WHERE singleton = 1').run(orgId);
+
+    // 5a) saveCommerceSettings
+    let markerSwappedSave = false;
+    const saveMarkerDb = {
+      prepare(sql) {
+        if (!markerSwappedSave && sql.includes('INSERT INTO dinkuskit_commerce_settings')) {
+          markerSwappedSave = true;
+          swapMarker('pass-owner-org-other-issuer');
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const prevRev = pass.sqlite.prepare('SELECT shipping_revision FROM dinkuskit_commerce_settings WHERE site_id = ?').get(siteId).shipping_revision;
+    const saveMarkerRes = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, {
+        method: 'POST', headers: pass.owner,
+        body: JSON.stringify({ site_id: siteId, shipping_mode: 'flat', shipping_amount: '7.00', payments_mode: 'live' }),
+      }),
+      { ...pass.env, MERCHANT_DB: saveMarkerDb },
+    );
+    assert.equal(markerSwappedSave, true);
+    assert.deepEqual([saveMarkerRes.status, await saveMarkerRes.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(pass.sqlite.prepare('SELECT shipping_revision FROM dinkuskit_commerce_settings WHERE site_id = ?').get(siteId).shipping_revision, prevRev);
+    swapMarker(ownerRow.organization_id);
+
+    // 5b) redeemStoreConnection
+    const r14Body = connectBody(COMMERCE);
+    const r14Start = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(r14Body.request) })).json();
+    pass.remember(r14Start, r14Body.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: r14Start.connection_id, action: 'approve' }),
+    })).status, 200);
+    const keyHashBefore = pass.sqlite.prepare("SELECT key_hash FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = 'commerce'").get(siteId).key_hash;
+    let markerSwappedRedeem = false;
+    const redeemMarkerDb = {
+      prepare(sql) {
+        if (!markerSwappedRedeem && sql.includes("SET status = 'redeemed'")) {
+          markerSwappedRedeem = true;
+          swapMarker('pass-owner-org-other-issuer');
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const redeemMarkerRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/token`, {
+        method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: r14Start.connection_id, code_verifier: r14Body.verifier }),
+      }),
+      { ...pass.env, MERCHANT_DB: redeemMarkerDb },
+    );
+    assert.equal(markerSwappedRedeem, true);
+    assert.deepEqual([redeemMarkerRes.status, await redeemMarkerRes.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(pass.sqlite.prepare("SELECT key_hash FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = 'commerce'").get(siteId).key_hash, keyHashBefore);
+    swapMarker(ownerRow.organization_id);
+
+    // R14-6: Mixed-case DinkusKit_Pass_Service_Owner view still blocks hosted startStoreConnection on ownerless DB.
+    const mixedCaseSqlite = new Database(':memory:');
+    for (const migration of MERCHANT_MIGRATIONS) mixedCaseSqlite.exec(migration.sql);
+    mixedCaseSqlite.exec(`CREATE VIEW DinkusKit_Pass_Service_Owner AS SELECT 1 AS singleton, '${ownerRow.organization_id}' AS organization_id`);
+    try {
+      const hostedCommerce = { client_id: 'dinkus-commerce-emdash', service: 'commerce', callback: '/_emdash/admin/plugins/r_gshdrqaldna3r7sn/settings' };
+      const hostedMixedRes = await startStoreConnection(
+        wrapDb(mixedCaseSqlite),
+        connectBody(hostedCommerce).request,
+        'https://dinkuskit.com',
+      );
+      assert.deepEqual([hostedMixedRes.status, await hostedMixedRes.json()], [403, { error: 'owner_unavailable' }]);
+      assert.equal(mixedCaseSqlite.prepare('SELECT COUNT(*) AS c FROM dinkuskit_store_connection').get().c, 0);
+    } finally { mixedCaseSqlite.close(); }
   } finally { pass.close(); }
 });

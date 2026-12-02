@@ -32,10 +32,26 @@ export const NO_FOREIGN_PENDING_SQL = `NOT EXISTS (
   WHERE f.status = 'pending' AND f.expires_at > ${SQLITE_NOW_MS}
     AND (f.organization_id IS NULL OR f.organization_id <> ?)
 )`;
-const PASS_SERVICE_OWNER_TABLE_GUARD = `EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_pass_service_owner')
-  AND EXISTS (SELECT 1 FROM dinkuskit_pass_service_owner WHERE singleton = 1 AND organization_id = ?)
-  AND (SELECT COUNT(*) FROM dinkuskit_pass_service_owner) = 1`;
+export const PASS_SERVICE_OWNER_TABLE_GUARD = `EXISTS (
+  SELECT 1 FROM sqlite_master WHERE type = 'table' AND LOWER(name) = 'dinkuskit_pass_service_owner'
+) AND EXISTS (
+  SELECT 1 FROM dinkuskit_pass_service_owner WHERE singleton = 1 AND organization_id = ?
+) AND (SELECT COUNT(*) FROM dinkuskit_pass_service_owner) = 1`;
 const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+export async function matchesPassServiceOwner(db: D1Database, organizationId: string): Promise<boolean> {
+  try {
+    const owners = await db
+      .prepare(`SELECT singleton, organization_id FROM dinkuskit_pass_service_owner
+        WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND LOWER(name) = 'dinkuskit_pass_service_owner')
+        LIMIT 2`)
+      .all<{ singleton: number; organization_id: string }>();
+    const rows = owners.results ?? [];
+    return rows.length === 1 && rows[0]!.singleton === 1 && rows[0]!.organization_id === organizationId;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Checks via the (status, expires_at) index whether any live pending connection belongs to
@@ -144,7 +160,8 @@ export async function insertStoreConnection(
       (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
        expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-      WHERE (
+      WHERE ${PASS_SERVICE_OWNER_TABLE_GUARD}
+      AND (
         EXISTS (
           SELECT 1 FROM dinkuskit_organization o
           JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
@@ -154,16 +171,9 @@ export async function insertStoreConnection(
             AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
             AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
         )
-        OR (
-          NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-          AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
-        )
+        OR NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
       )
-      AND NOT EXISTS (
-        SELECT 1 FROM dinkuskit_store_connection
-        WHERE status = 'pending' AND expires_at > ${SQLITE_NOW_MS}
-          AND (organization_id IS NULL OR organization_id <> ?)
-      )`)
+      AND ${NO_FOREIGN_PENDING_SQL}`)
       .bind(row.connectionId, row.clientId, row.service, row.siteId, row.siteOrigin, row.callbackUri, row.codeChallenge,
         row.challenge, row.protocolVersion, row.expiresAt, row.intervalSeconds, row.status, row.accountSubject,
         row.consentedAt, row.redeemedAt, row.createdAt, orgId, orgId, orgId, orgId)
@@ -175,7 +185,7 @@ export async function insertStoreConnection(
      expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
     WHERE NOT EXISTS (
-      SELECT 1 FROM sqlite_master WHERE name = 'dinkuskit_pass_service_owner'
+      SELECT 1 FROM sqlite_master WHERE LOWER(name) = 'dinkuskit_pass_service_owner'
     )
     AND NOT EXISTS (
       SELECT 1 FROM dinkuskit_organization WHERE organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%'
@@ -246,8 +256,7 @@ export async function denyOwnedStoreConnection(
   )`;
   if (options.mode === 'self-hosted') {
     const orgClause = options.allowOwnerless
-      ? `AND NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-        AND ${PASS_SERVICE_OWNER_TABLE_GUARD}`
+      ? `AND NOT EXISTS (SELECT 1 FROM dinkuskit_organization)`
       : `AND EXISTS (
           SELECT 1 FROM dinkuskit_organization o
           JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
@@ -261,18 +270,16 @@ export async function denyOwnedStoreConnection(
     const result = await db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied', account_subject = COALESCE(account_subject, ?)
       WHERE connection_id = ? AND status = 'pending' AND protocol_version = 2 AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}
         AND (account_subject IS NULL OR account_subject = ?) AND organization_id = ?
+        AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
         ${siteOwnershipGuard}
         ${orgClause}
-        AND NOT EXISTS (
-          SELECT 1 FROM dinkuskit_store_connection f
-          WHERE f.status = 'pending' AND f.expires_at > ${SQLITE_NOW_MS}
-            AND (f.organization_id IS NULL OR f.organization_id <> ?)
-        )`)
+        AND ${NO_FOREIGN_PENDING_SQL}`)
       .bind(
         subject, connectionId, Date.now(), subject, options.organizationId,
+        options.organizationId,
         subject,
         ...(options.allowOwnerless
-          ? [options.organizationId]
+          ? []
           : [options.organizationId, subject, options.actorUserId, options.actorUserId]),
         options.organizationId,
       )
@@ -405,11 +412,8 @@ export async function approveConnectionAndBind(db: D1Database, input: {
             SELECT 1 FROM dinkuskit_store_identity
             WHERE (site_id = ? OR site_origin = ?) AND (site_id <> ? OR site_origin <> ? OR account_subject <> ?)
           )
-          AND NOT EXISTS (
-            SELECT 1 FROM dinkuskit_store_connection f
-            WHERE f.status = 'pending' AND f.expires_at > ${SQLITE_NOW_MS}
-              AND (f.organization_id IS NULL OR f.organization_id <> ?)
-          )
+          AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
+          AND ${NO_FOREIGN_PENDING_SQL}
           AND (
             EXISTS (
               SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_membership m ON m.organization_id = o.organization_id
@@ -420,7 +424,6 @@ export async function approveConnectionAndBind(db: D1Database, input: {
             )
             OR (
               NOT EXISTS (SELECT 1 FROM dinkuskit_organization)
-              AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
               AND NOT EXISTS (SELECT 1 FROM "user" WHERE email = ? AND id <> ?)
               AND NOT EXISTS (SELECT 1 FROM dinkuskit_account WHERE user_id = ? AND disabled = 1)
             )
@@ -431,9 +434,9 @@ export async function approveConnectionAndBind(db: D1Database, input: {
           input.organizationId, input.siteId, input.siteOrigin, input.service,
           input.siteId, input.service,
           input.siteId, input.siteOrigin, input.siteId, input.siteOrigin, input.subject,
-          input.organizationId,
+          input.organizationId, input.organizationId,
           input.organizationId, input.subject, input.actorUserId,
-          input.organizationId, boot.email, boot.userId, boot.userId,
+          boot.email, boot.userId, boot.userId,
         )
     : db.prepare(`UPDATE dinkuskit_store_connection SET status = ?, account_subject = ?, organization_id = ?, consented_at = ${monotonicConsent}
         WHERE connection_id = ? AND status = 'pending' AND protocol_version = 2 AND expires_at > ? AND expires_at > ${SQLITE_NOW_MS}
@@ -447,7 +450,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
             WHERE o.organization_id = ? AND o.authority_subject = ? AND o.owner_user_id = ? AND m.user_id = o.owner_user_id
               AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND a.disabled = 0${singleOrgGuard}${hostedOrgGuard})
           ${input.singleOrganization
-            ? `AND NOT EXISTS (SELECT 1 FROM dinkuskit_store_connection f WHERE f.status = 'pending' AND f.expires_at > ${SQLITE_NOW_MS} AND (f.organization_id IS NULL OR f.organization_id <> ?))`
+            ? `AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`
             : ''}${ownerWordStands}`)
         .bind(
           attemptStatus, input.subject, input.organizationId, now, input.siteId, input.service,
@@ -457,7 +460,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
             ? [input.siteId, input.siteOrigin, input.siteId, input.siteOrigin, input.subject]
             : [input.siteId, input.siteOrigin, input.subject]),
           input.siteId, input.service, input.organizationId, input.subject, input.actorUserId,
-          ...(input.singleOrganization ? [input.organizationId] : []),
+          ...(input.singleOrganization ? [input.organizationId, input.organizationId] : []),
           ...(ownerPresent ? [] : [input.siteId, input.service, input.siteId, input.service]),
         );
   const bootstrapStatements = boot ? [
@@ -539,7 +542,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
           .bind(input.organizationId).first<{ yes: number }>();
         if (!ownOrg) return { ok: false, reason: 'owner_unavailable' };
       }
-      if (await hasForeignPendingConnections(db, input.organizationId)) {
+      if (!await matchesPassServiceOwner(db, input.organizationId) || await hasForeignPendingConnections(db, input.organizationId)) {
         return { ok: false, reason: 'owner_unavailable' };
       }
     }
@@ -576,7 +579,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
         WHERE i.site_id = ? AND i.site_origin = ? AND i.account_subject = ? AND g.service = ? AND g.revoked = 0)`
     : `EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.site_origin = ? AND i.account_subject = ?)`;
   const orgScope = input.expectedOrganizationId
-    ? ` AND organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${NO_FOREIGN_PENDING_SQL}`
+    ? ` AND organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`
     : ` AND (organization_id IS NULL OR organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%') AND account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%'`;
   const orgMatch = input.expectedOrganizationId
     ? ' AND o.organization_id = ?'
@@ -603,7 +606,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
       AND ${store}`)
     .bind(
       nowSeconds(), input.connectionId, input.subject, input.service, input.siteId, input.siteOrigin, Date.now(),
-      ...(input.expectedOrganizationId ? [input.expectedOrganizationId, input.expectedOrganizationId] : []),
+      ...(input.expectedOrganizationId ? [input.expectedOrganizationId, input.expectedOrganizationId, input.expectedOrganizationId] : []),
       input.subject,
       ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []),
       input.siteId, input.siteOrigin, input.subject, ...(grant ? [input.service] : []),
@@ -629,6 +632,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
     if (
       Number(countRow?.count ?? 0) !== 1
       || row?.organizationId !== input.expectedOrganizationId
+      || !await matchesPassServiceOwner(db, input.expectedOrganizationId)
       || await hasForeignPendingConnections(db, input.expectedOrganizationId)
     ) {
       return 'owner_unavailable';

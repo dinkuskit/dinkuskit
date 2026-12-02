@@ -1,7 +1,9 @@
 import {
   consentStoreConnection, exchangeStoreConnectionToken, finishStoreSetup, lookupStoreConnection, startStoreConnection,
 } from './connect.ts';
-import { resolveRegisteredInstallation, STORE_CONNECTION_PROTOCOL_VERSION } from './config.ts';
+import {
+  CURRENT_MERCHANT_SCHEMA_VERSION, resolveRegisteredInstallation, STORE_CONNECTION_PROTOCOL_VERSION,
+} from './config.ts';
 import { dollarsToMinor, loadCommerceSettings, saveCommerceSettings, serveCommerceSettings, type CommerceChoices } from './commerce-settings.ts';
 import { DEFAULT_ORGANIZATION_NAME } from './organizations.ts';
 import { canonicalAccountId } from './identity.ts';
@@ -145,8 +147,8 @@ async function selectOwner(db: D1Database, ids: PassOwnerIds): Promise<PassOwner
 
 async function runGuardedMigrations(db: D1Database, organizationId: string): Promise<boolean> {
   try {
-    await applyPendingMerchantMigrations(db, { passServiceOrganizationId: organizationId });
-    return true;
+    const result = await applyPendingMerchantMigrations(db, { passServiceOrganizationId: organizationId });
+    return result.to === CURRENT_MERCHANT_SCHEMA_VERSION;
   } catch (error) {
     if (error instanceof PassServiceOwnerGuardError) return false;
     throw error;
@@ -161,8 +163,11 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
     .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')")
     .all<{ type: string; name: string }>();
   const userObjects = (objects.results ?? [])
-    .filter(row => !row.name.startsWith('sqlite_') && !row.name.startsWith('_cf_'));
-  const tableNames = userObjects.filter(row => row.type === 'table').map(row => row.name);
+    .filter(row => {
+      const lower = row.name.toLowerCase();
+      return !lower.startsWith('sqlite_') && !lower.startsWith('_cf_');
+    });
+  const tableNames = userObjects.filter(row => row.type === 'table').map(row => row.name.toLowerCase());
   if (userObjects.length === 0) {
     // Atomically claim the empty database with a singleton ownership marker before applying migrations.
     // If any foreign table/view/trigger raced in, SQLite rolls back the claim with zero tables left behind.
@@ -305,6 +310,7 @@ async function saveOwnedSettings(
   if (!saved) {
     if (
       await organizationCount(runtime.db) !== 1
+      || !await matchesPassServiceOwner(runtime.db, owner.organizationId)
       || await hasForeignPendingConnections(runtime.db, owner.organizationId)
     ) {
       return { ok: false, status: 403, error: 'owner_unavailable' };
@@ -433,24 +439,28 @@ async function postConsent(
   });
   if (!registered) return fromForm ? html(400, 'The connection was not changed.') : json(400, { error: 'invalid_client' });
 
-  const owner = await selectOwner(runtime.db, ownerIds);
+  let owner = await selectOwner(runtime.db, ownerIds);
   if (action === 'deny' && !owner) {
     // Never bootstrap an owner on Deny: deny the pending connection directly on an ownerless D1.
-    if (await organizationCount(runtime.db) !== 0 || await hasForeignPendingConnections(runtime.db, ownerIds.organizationId)) {
-      return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
+    const orgs = await organizationCount(runtime.db);
+    if (orgs === 1) owner = await selectOwner(runtime.db, ownerIds);
+    if (!owner) {
+      if (orgs !== 0 || await hasForeignPendingConnections(runtime.db, ownerIds.organizationId)) {
+        return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
+      }
+      if (!await denyOwnedStoreConnection(runtime.db, pending.connectionId, ownerIds.businessSubject, {
+        mode: 'self-hosted',
+        organizationId: ownerIds.organizationId,
+        actorUserId: ownerIds.userId,
+        allowOwnerless: true,
+      })) {
+        return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: 'not_owner' });
+      }
+      if (fromForm) {
+        return html(200, `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Connection</title></head><body><p>Denied. Return to the store and start Connect again if this was a mistake.</p><p><a href="${escapeText(pending.callbackUri)}">Back to the store</a></p></body></html>`);
+      }
+      return json(200, { approved: false });
     }
-    if (!await denyOwnedStoreConnection(runtime.db, pending.connectionId, ownerIds.businessSubject, {
-      mode: 'self-hosted',
-      organizationId: ownerIds.organizationId,
-      actorUserId: ownerIds.userId,
-      allowOwnerless: true,
-    })) {
-      return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: 'not_owner' });
-    }
-    if (fromForm) {
-      return html(200, `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Connection</title></head><body><p>Denied. Return to the store and start Connect again if this was a mistake.</p><p><a href="${escapeText(pending.callbackUri)}">Back to the store</a></p></body></html>`);
-    }
-    return json(200, { approved: false });
   }
 
   const effectiveOwner: PassOwner = owner ?? {
@@ -501,7 +511,10 @@ async function verifyDedicatedDb(db: D1Database, ids: PassOwnerIds): Promise<boo
 async function allowSelfHostedDb(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
   if (!await verifyDedicatedDb(db, ids)) return false;
   if (await selectOwner(db, ids)) return true;
-  return await organizationCount(db) === 0;
+  const count = await organizationCount(db);
+  if (count === 0) return true;
+  // A concurrent first-owner approval may have committed our sole owner between selectOwner and organizationCount.
+  return count === 1 && Boolean(await selectOwner(db, ids));
 }
 
 export async function handlePassService(request: Request, env: PassServiceEnv, deps: PassServiceDeps = {}): Promise<Response> {

@@ -3,8 +3,11 @@ import { createLocalJWKSet, jwtVerify } from 'jose';
 import { COMMERCE_SETTINGS_PASS, STORE_PASS_SERVICES } from './config.ts';
 import { HOSTED_PASS_CONFIG, type PassServiceConfig } from './pass-config.ts';
 import { prepareServiceAccess } from './jwt.ts';
-import { listPublicJwks, persistPublicJwk, SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX } from './store.ts';
-import { listStoreSetup, STORE_ACTIVE } from './store-passes.ts';
+import {
+  hasForeignPendingConnections, listPublicJwks, NO_FOREIGN_PENDING_SQL, persistPublicJwk,
+  SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX,
+} from './store.ts';
+import { STORE_ACTIVE } from './store-passes.ts';
 
 /**
  * The checkout settings Set up Commerce gives the owner to paste into Commerce's
@@ -56,7 +59,9 @@ export async function saveCommerceSettings(db: D1Database, input: {
       shipping_mode = excluded.shipping_mode, shipping_minor = excluded.shipping_minor,
       shipping_free_over_minor = excluded.shipping_free_over_minor,`;
   const paymentsUpdate = input.section === 'shipping' ? '' : 'live = excluded.live,';
-  const singleOrgGuard = input.singleOrganization ? ' AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1' : '';
+  const singleOrgGuard = input.singleOrganization
+    ? ` AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${NO_FOREIGN_PENDING_SQL}`
+    : '';
   const result = await db.prepare(`INSERT INTO dinkuskit_commerce_settings
       (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at)
     SELECT ?, ?, ?, ?, 1, ?, ?, ? WHERE EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?)
@@ -70,7 +75,8 @@ export async function saveCommerceSettings(db: D1Database, input: {
       ${paymentsUpdate}
       updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at`)
     .bind(input.siteId, shippingMode, shippingMinor, freeOverMinor, live ? 1 : 0, input.actorUserId, now(),
-      input.siteId, input.subject, input.organizationId, input.actorUserId, input.subject).run() as { meta?: { changes?: number } };
+      input.siteId, input.subject, input.organizationId, input.actorUserId, input.subject,
+      ...(input.singleOrganization ? [input.organizationId] : [])).run() as { meta?: { changes?: number } };
   if ((result.meta?.changes ?? 0) === 0) return null;
   return loadCommerceSettings(db, input.siteId);
 }
@@ -116,10 +122,11 @@ export async function readPaymentsBinding(input: {
             AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
             AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'
             AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+            AND ${NO_FOREIGN_PENDING_SQL}
         ) AS org_valid
       FROM dinkuskit_service_grant g JOIN dinkuskit_store_identity i ON i.site_id = g.site_id
       WHERE g.site_id = ? AND g.service = 'payments' AND i.account_subject = ?`)
-      .bind(input.expectedOrganizationId, input.siteId, input.subject)
+      .bind(input.expectedOrganizationId, input.expectedOrganizationId, input.siteId, input.subject)
       .first<{ revoked: number; org_valid: number }>();
     if (!grant) return { ok: false, reason: 'payments_not_connected' };
     if (Number(grant.org_valid) !== 1) return { ok: false, reason: 'owner_unavailable' };
@@ -239,26 +246,47 @@ export async function serveCommerceSettings(input: {
     return refuse(401, 'invalid_pass');
   }
   if (input.expectedSubject && subject !== input.expectedSubject) return refuse(403, 'owner_unavailable');
-  // The pass may be up to five minutes old: check the store's business still stands before
-  // anything here signs a Payments pass on its behalf.
+  // Atomically read store active state, commerce settings, and all service grants in one SQLite
+  // snapshot query so a concurrent save (Live -> Test) + Payments reconnect can never be spliced together.
   const orgFence = input.expectedOrganizationId
-    ? ' AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ? AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)'
+    ? ` AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ? AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1) AND ${NO_FOREIGN_PENDING_SQL}`
     : ` AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' AND NOT EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.authority_subject = i.account_subject AND o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%')`;
-  const active = await input.db.prepare(`SELECT ${STORE_ACTIVE} AS active FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
-    .bind(siteId, subject, ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []))
-    .first<{ active: number }>();
-  if (!active) {
+  const snapshot = await input.db.prepare(`SELECT i.site_origin, ${STORE_ACTIVE} AS active,
+      s.shipping_mode, s.shipping_minor, s.shipping_free_over_minor, s.shipping_revision, s.live,
+      EXISTS (SELECT 1 FROM dinkuskit_service_grant g WHERE g.site_id = i.site_id AND g.service = 'payments' AND g.revoked = 0) AS payments_on,
+      EXISTS (SELECT 1 FROM dinkuskit_service_grant g WHERE g.site_id = i.site_id AND g.service = 'coupons' AND g.revoked = 0) AS coupons_on,
+      EXISTS (SELECT 1 FROM dinkuskit_service_grant g WHERE g.site_id = i.site_id AND g.service = 'ship' AND g.revoked = 0) AS ship_on
+    FROM dinkuskit_store_identity i
+    LEFT JOIN dinkuskit_commerce_settings s ON s.site_id = i.site_id
+    WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
+    .bind(siteId, subject, ...(input.expectedOrganizationId ? [input.expectedOrganizationId, input.expectedOrganizationId] : []))
+    .first<{
+      site_origin: string; active: number;
+      shipping_mode: 'free' | 'flat' | null; shipping_minor: number | null;
+      shipping_free_over_minor: number | null; shipping_revision: number | null; live: number | null;
+      payments_on: number; coupons_on: number; ship_on: number;
+    }>();
+  if (!snapshot) {
     if (input.expectedOrganizationId) {
       const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
-      if (Number(countRow?.count ?? 0) !== 1) return refuse(403, 'owner_unavailable');
+      if (Number(countRow?.count ?? 0) !== 1 || await hasForeignPendingConnections(input.db, input.expectedOrganizationId)) {
+        return refuse(403, 'owner_unavailable');
+      }
     }
     return refuse(401, 'invalid_pass');
   }
-  if (Number(active.active) !== 1) return refuse(403, 'store_suspended');
-  const store = (await listStoreSetup(input.db, subject)).find(row => row.siteId === siteId);
-  if (!store) return refuse(401, 'invalid_pass');
-  const settings = await loadCommerceSettings(input.db, siteId);
-  if (!settings) return refuse(409, 'commerce_not_set_up');
+  if (Number(snapshot.active) !== 1) return refuse(403, 'store_suspended');
+  if (snapshot.shipping_mode === null || snapshot.shipping_minor === null || snapshot.shipping_revision === null || snapshot.live === null) {
+    return refuse(409, 'commerce_not_set_up');
+  }
+  const settings: CommerceSettings = {
+    shippingMode: snapshot.shipping_mode,
+    shippingMinor: Number(snapshot.shipping_minor),
+    freeOverMinor: snapshot.shipping_free_over_minor === null ? null : Number(snapshot.shipping_free_over_minor),
+    shippingRevision: Number(snapshot.shipping_revision),
+    live: Number(snapshot.live) === 1,
+  };
+  if (Number(snapshot.payments_on) !== 1) return refuse(409, 'payments_not_connected');
   const payments = await readPaymentsBinding({
     db: input.db, subject, siteId, privateJwkJson: input.privateJwkJson, fetchStatus: input.fetchStatus, pass: input.pass,
     expectedOrganizationId: input.expectedOrganizationId,
@@ -269,8 +297,8 @@ export async function serveCommerceSettings(input: {
   }
   try {
     return answer(200, checkoutSettingsJson({
-      registration: input.registration, siteId, siteOrigin: store.siteOrigin, binding: payments.binding, settings,
-      coupons: store.services.coupons === 'on', ship: store.services.ship === 'on', freeOver: input.freeOver, pass: input.pass,
+      registration: input.registration, siteId, siteOrigin: snapshot.site_origin, binding: payments.binding, settings,
+      coupons: Number(snapshot.coupons_on) === 1, ship: Number(snapshot.ship_on) === 1, freeOver: input.freeOver, pass: input.pass,
     }));
   } catch {
     return refuse(409, 'ship_test_required');

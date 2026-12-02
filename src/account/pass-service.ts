@@ -9,7 +9,7 @@ import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassSer
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
 import {
   applyPendingMerchantMigrations, backfillPassServiceOwner, claimPassServiceDatabase,
-  matchesPassServiceOwner, PassServiceOwnerGuardError,
+  matchesPassServiceOwner, PassServiceOwnerGuardError, verifyPassServiceOwnerState,
 } from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
 import {
@@ -143,30 +143,6 @@ async function selectOwner(db: D1Database, ids: PassOwnerIds): Promise<PassOwner
   return row ? { userId: row.owner_user_id, email: row.email, subject: row.authority_subject, organizationId: row.organization_id } : null;
 }
 
-async function verifyExistingOwnerMarkerState(db: D1Database, organizationId: string): Promise<boolean> {
-  if (!await matchesPassServiceOwner(db, organizationId)) return false;
-  const tables = await db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('dinkuskit_organization', 'dinkuskit_store_connection')")
-    .all<{ name: string }>();
-  const names = new Set((tables.results ?? []).map(row => row.name));
-  if (names.has('dinkuskit_organization')) {
-    const existing = await db.prepare('SELECT organization_id FROM dinkuskit_organization LIMIT 2')
-      .all<{ organization_id: string }>();
-    const rows = existing.results ?? [];
-    if (rows.length > 1 || (rows.length === 1 && rows[0]!.organization_id !== organizationId)) {
-      return false;
-    }
-  }
-  if (names.has('dinkuskit_store_connection')) {
-    try {
-      if (await hasForeignPendingConnections(db, organizationId)) return false;
-    } catch {
-      return false;
-    }
-  }
-  return true;
-}
-
 async function runGuardedMigrations(db: D1Database, organizationId: string): Promise<boolean> {
   try {
     await applyPendingMerchantMigrations(db, { passServiceOrganizationId: organizationId });
@@ -194,7 +170,7 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
     if (claimed === 'failed') return false;
     // If a concurrent same-issuer request won the claim first, verify no foreign org or pending row
     // committed before running any pending migrations.
-    if (claimed === 'existing_same_owner' && !await verifyExistingOwnerMarkerState(db, ids.organizationId)) {
+    if (claimed === 'existing_same_owner' && !await verifyPassServiceOwnerState(db, ids.organizationId)) {
       return false;
     }
     if (!await runGuardedMigrations(db, ids.organizationId)) return false;
@@ -202,7 +178,7 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
     return true;
   }
   if (tableNames.includes('dinkuskit_pass_service_owner')) {
-    if (!await verifyExistingOwnerMarkerState(db, ids.organizationId)) return false;
+    if (!await verifyPassServiceOwnerState(db, ids.organizationId)) return false;
     // Owned by this exact issuer (including recovery from an interrupted initial migration).
     if (!await runGuardedMigrations(db, ids.organizationId)) return false;
     migrated.set(db, ids.organizationId);
@@ -225,7 +201,7 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
   }
   const backfilled = await backfillPassServiceOwner(db, ids.organizationId);
   if (backfilled === 'failed') return false;
-  if (backfilled === 'existing_same_owner' && !await verifyExistingOwnerMarkerState(db, ids.organizationId)) {
+  if (backfilled === 'existing_same_owner' && !await verifyPassServiceOwnerState(db, ids.organizationId)) {
     return false;
   }
   if (!await runGuardedMigrations(db, ids.organizationId)) return false;
@@ -326,7 +302,15 @@ async function saveOwnedSettings(
     subject: owner.subject, siteId: body.site_id, organizationId: owner.organizationId, actorUserId: owner.userId, choices: parsed.choices,
     section, singleOrganization: true,
   });
-  if (!saved) return { ok: false, status: 403, error: 'forbidden' };
+  if (!saved) {
+    if (
+      await organizationCount(runtime.db) !== 1
+      || await hasForeignPendingConnections(runtime.db, owner.organizationId)
+    ) {
+      return { ok: false, status: 403, error: 'owner_unavailable' };
+    }
+    return { ok: false, status: 403, error: 'forbidden' };
+  }
   return { ok: true, revision: saved.shippingRevision, live: saved.live };
 }
 

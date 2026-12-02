@@ -27,6 +27,11 @@ export const SELF_HOSTED_ORG_PREFIX = 'pass-owner-org-';
 export const SELF_HOSTED_BUSINESS_PREFIX = 'pass-owner-business-';
 /** Exact integer Unix milliseconds from SQLite's live clock (avoids Julian-day float rounding). */
 export const SQLITE_NOW_MS = "CAST(round(unixepoch('subsec') * 1000) AS INTEGER)";
+export const NO_FOREIGN_PENDING_SQL = `NOT EXISTS (
+  SELECT 1 FROM dinkuskit_store_connection f
+  WHERE f.status = 'pending' AND f.expires_at > ${SQLITE_NOW_MS}
+    AND (f.organization_id IS NULL OR f.organization_id <> ?)
+)`;
 const PASS_SERVICE_OWNER_TABLE_GUARD = `EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_pass_service_owner')
   AND EXISTS (SELECT 1 FROM dinkuskit_pass_service_owner WHERE singleton = 1 AND organization_id = ?)
   AND (SELECT COUNT(*) FROM dinkuskit_pass_service_owner) = 1`;
@@ -170,7 +175,7 @@ export async function insertStoreConnection(
      expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
     WHERE NOT EXISTS (
-      SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_pass_service_owner'
+      SELECT 1 FROM sqlite_master WHERE name = 'dinkuskit_pass_service_owner'
     )
     AND NOT EXISTS (
       SELECT 1 FROM dinkuskit_organization WHERE organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%'
@@ -571,7 +576,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
         WHERE i.site_id = ? AND i.site_origin = ? AND i.account_subject = ? AND g.service = ? AND g.revoked = 0)`
     : `EXISTS (SELECT 1 FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.site_origin = ? AND i.account_subject = ?)`;
   const orgScope = input.expectedOrganizationId
-    ? ' AND organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1'
+    ? ` AND organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${NO_FOREIGN_PENDING_SQL}`
     : ` AND (organization_id IS NULL OR organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%') AND account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%'`;
   const orgMatch = input.expectedOrganizationId
     ? ' AND o.organization_id = ?'
@@ -598,17 +603,17 @@ export async function redeemStoreConnection(db: D1Database, input: {
       AND ${store}`)
     .bind(
       nowSeconds(), input.connectionId, input.subject, input.service, input.siteId, input.siteOrigin, Date.now(),
-      ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []),
+      ...(input.expectedOrganizationId ? [input.expectedOrganizationId, input.expectedOrganizationId] : []),
       input.subject,
       ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []),
       input.siteId, input.siteOrigin, input.subject, ...(grant ? [input.service] : []),
     );
   const key = input.key && db.prepare(`INSERT INTO dinkuskit_plugin_key
       (site_id, plugin, key_hash, created_by_user_id, created_at, last_used_at, window_start, window_count)
-    SELECT ?, ?, ?, ?, ?, NULL, 0, 0 WHERE changes() > 0
+    SELECT ?, ?, ?, ?, MAX(?, COALESCE((SELECT redeemed_at FROM dinkuskit_store_connection WHERE connection_id = ?), 0)), NULL, 0, 0 WHERE changes() > 0
     ON CONFLICT(site_id, plugin) DO UPDATE SET key_hash = excluded.key_hash, created_by_user_id = excluded.created_by_user_id,
       created_at = excluded.created_at, last_used_at = NULL, window_start = 0, window_count = 0`)
-    .bind(input.siteId, input.key.plugin, input.key.hash, input.key.createdByUserId, nowSeconds());
+    .bind(input.siteId, input.key.plugin, input.key.hash, input.key.createdByUserId, nowSeconds(), input.connectionId);
   const supersedeOlder = db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied'
     WHERE changes() > 0 AND site_id = ? AND service = ? AND status = 'approved' AND connection_id <> ?
       AND COALESCE(consented_at, 0) < COALESCE((SELECT consented_at FROM dinkuskit_store_connection WHERE connection_id = ?), -1)`)
@@ -621,7 +626,11 @@ export async function redeemStoreConnection(db: D1Database, input: {
   if (row?.status === 'redeemed') return 'already_redeemed';
   if (input.expectedOrganizationId) {
     const countRow = await db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
-    if (Number(countRow?.count ?? 0) !== 1 || row?.organizationId !== input.expectedOrganizationId) {
+    if (
+      Number(countRow?.count ?? 0) !== 1
+      || row?.organizationId !== input.expectedOrganizationId
+      || await hasForeignPendingConnections(db, input.expectedOrganizationId)
+    ) {
       return 'owner_unavailable';
     }
   }

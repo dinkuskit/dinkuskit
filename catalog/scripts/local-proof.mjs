@@ -143,6 +143,24 @@ try {
   const photo = await tool('search_catalog', { query: 'wool hat', like: [{ image: { content_type: 'image/jpeg', data: 'AAAA' } }] });
   check('a photo with words, when looks cannot be matched, still matches the words only', { titles: photo.products.map(entry => entry.title), said: photo.messages.map(entry => entry.code) }, { titles: ['Northpeak Wool Hat'], said: ['similarity_search_unavailable'] });
 
+  console.log('\n== 1b. A shop list past the database parameter limit still searches ==');
+  const ghostShops = count => Array.from({ length: count }, (_, index) => `site-ghost-${index}`);
+  const searched = async catalog => {
+    const response = await post({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_catalog', arguments: { catalog } } });
+    return { status: response.status, answer: (await response.json()).result.structuredContent };
+  };
+  const brief = ({ status, answer }) => ({ status, titles: answer.products.map(entry => entry.title).sort(), total: answer.pagination.total_count });
+  check('101 shop ids, none of them selling the tee', brief(await searched({ query: 'tee', filters: { shops: [...ghostShops(100), 'site-beta'] } })), { status: 200, titles: [], total: 0 });
+  check('1,000 shop ids, the matching seller last', brief(await searched({ query: 'tee', filters: { shops: [...ghostShops(999), 'site-alpha'] } })), { status: 200, titles: ['Trail Tee'], total: 1 });
+  check('1,000 shop ids, none of them a seller', brief(await searched({ query: 'hat', filters: { shops: ghostShops(1000) } })), { status: 200, titles: [], total: 0 });
+  const bothShops = [...ghostShops(998), 'site-alpha', 'site-beta'];
+  check('1,000 shop ids and no words: every buyable product', brief(await searched({ filters: { shops: bothShops } })), { status: 200, titles: ['Northpeak Wool Hat', 'Trail Tee'], total: 2 });
+  check('the long shop list beside a price bound', brief(await searched({ filters: { shops: bothShops, price: { max: 1900 } } })), { status: 200, titles: ['Trail Tee'], total: 1 });
+  const pageOne = (await searched({ filters: { shops: bothShops }, pagination: { limit: 1 } })).answer;
+  const pageTwo = (await searched({ filters: { shops: bothShops }, pagination: { limit: 1, cursor: pageOne.pagination.cursor } })).answer;
+  check('paging through the long shop list', { first: [pageOne.products.length, pageOne.pagination.has_next_page, pageOne.pagination.total_count], second: [pageTwo.products.length, pageTwo.pagination.has_next_page, pageTwo.pagination.total_count], different: pageOne.products[0].id !== pageTwo.products[0].id },
+    { first: [1, true, 2], second: [1, false, 2], different: true });
+
   console.log('\n== Exact variant lookup with an availability filter ==');
   const unavailableTee = teeProduct.variants.find(variant => variant.title === 'Blue / M').id;
   const availableTee = teeProduct.variants.find(variant => variant.title === 'Blue / S').id;

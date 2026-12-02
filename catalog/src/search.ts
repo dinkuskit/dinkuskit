@@ -42,7 +42,7 @@ async function rowsForUpids(db: D1Database, upids: string[]): Promise<Map<string
   const grouped = new Map<string, OfferRow[]>();
   if (!upids.length) return grouped;
   const rows = await db.prepare(`SELECT ${OFFER_COLUMNS} FROM ${OFFER_SOURCE}
-    WHERE o.upid IN (${upids.map(() => '?').join(',')}) ORDER BY o.price_min, o.offer_id`).bind(...upids).all<OfferRow>();
+    WHERE o.upid IN (SELECT value FROM json_each(?)) ORDER BY o.price_min, o.offer_id`).bind(JSON.stringify(upids)).all<OfferRow>();
   for (const row of rows.results ?? []) grouped.set(row.upid, [...(grouped.get(row.upid) ?? []), row]);
   return grouped;
 }
@@ -66,11 +66,14 @@ export async function searchCatalog(db: D1Database, input: SearchInput, nearest?
     if (input.priceMax !== undefined) { member.push("json_extract(v.value, '$.priceMinor') <= ?"); values.push(input.priceMax); }
     where.push(`EXISTS (SELECT 1 FROM json_each(o.variants) v WHERE ${member.join(' AND ')})`);
   }
-  if (input.shops?.length) { where.push(`o.site_id IN (${input.shops.map(() => '?').join(',')})`); values.push(...input.shops); }
-  if (input.exclude?.length) { where.push(`o.upid NOT IN (${input.exclude.map(() => '?').join(',')})`); values.push(...input.exclude); }
+  // Each list travels as one JSON value read with json_each, so however long a supported
+  // list is, a statement never nears D1's limit of 100 bound values.
+  if (input.shops?.length) { where.push('o.site_id IN (SELECT value FROM json_each(?))'); values.push(JSON.stringify(input.shops)); }
+  if (input.exclude?.length) { where.push('o.upid NOT IN (SELECT value FROM json_each(?))'); values.push(JSON.stringify(input.exclude)); }
   if (input.categories?.length) {
-    where.push(`(${input.categories.map(() => `(${CATEGORY} = ? OR ${CATEGORY} LIKE ? ESCAPE '\\')`).join(' OR ')})`);
-    for (const category of input.categories) values.push(category, `${category.replace(/[\\%_]/g, '\\$&')}-%`);
+    where.push(`EXISTS (SELECT 1 FROM json_each(?) AS c WHERE ${CATEGORY} = c.value
+      OR ${CATEGORY} LIKE replace(replace(replace(c.value, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '-%' ESCAPE '\\')`);
+    values.push(JSON.stringify(input.categories));
   }
   const filter = where.length ? `AND ${where.join(' AND ')}` : '';
   const source = 'catalog_offer o LEFT JOIN catalog_vector cv ON cv.offer_id = o.offer_id';
@@ -87,8 +90,8 @@ export async function searchCatalog(db: D1Database, input: SearchInput, nearest?
       ? ((await db.prepare(`${byWords} LIMIT ?`).bind(match, ...values, CANDIDATE_LIMIT).all<{ upid: string }>()).results ?? []).map(row => row.upid)
       : [];
     const kept = nearest.length
-      ? new Set(((await db.prepare(`SELECT DISTINCT o.upid AS upid FROM ${source} WHERE o.upid IN (${nearest.map(() => '?').join(',')}) ${filter}`)
-          .bind(...nearest, ...values).all<{ upid: string }>()).results ?? []).map(row => row.upid))
+      ? new Set(((await db.prepare(`SELECT DISTINCT o.upid AS upid FROM ${source} WHERE o.upid IN (SELECT value FROM json_each(?)) ${filter}`)
+          .bind(JSON.stringify(nearest), ...values).all<{ upid: string }>()).results ?? []).map(row => row.upid))
       : new Set<string>();
     const ranked = fuseRanks([words, nearest.filter(upid => kept.has(upid))]);
     totalCount = ranked.length;

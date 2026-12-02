@@ -25,6 +25,7 @@ export const MERCHANT_MIGRATIONS: readonly Migration[] = [
 ];
 
 const LEDGER_DDL = 'CREATE TABLE IF NOT EXISTS dinkuskit_schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)';
+const REQUIRED_MIGRATION_VERSIONS_SQL = MERCHANT_MIGRATIONS.map(m => m.version).join(', ');
 const SELF_HOSTED_PENDING_INDEX_NAME = 'dinkuskit_store_connection_status_org_idx';
 const SELF_HOSTED_PENDING_INDEX_DDL =
   `CREATE INDEX IF NOT EXISTS ${SELF_HOSTED_PENDING_INDEX_NAME} ON dinkuskit_store_connection (status, expires_at, organization_id)`;
@@ -267,12 +268,11 @@ function buildLedgerStatements(
  */
 export async function settledMerchantSchemaVersion(db: D1Database, requirePendingOrgIndex = false): Promise<number | null> {
   const results = await db.batch([
-    db.prepare('SELECT MAX(version) AS v, COUNT(*) FILTER (WHERE version BETWEEN 1 AND ?) AS n FROM dinkuskit_schema_migrations')
-      .bind(CURRENT_MERCHANT_SCHEMA_VERSION),
+    db.prepare(`SELECT COUNT(DISTINCT version) AS n FROM dinkuskit_schema_migrations WHERE version IN (${REQUIRED_MIGRATION_VERSIONS_SQL})`),
     // Require physical presence of every migration milestone 1..16 (and the self-hosted pending index when requested) in one batched read.
     db.prepare("SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')"),
   ]).catch(() => null) as [
-    { results?: { v?: number | null; n?: number }[] },
+    { results?: { n?: number }[] },
     { results?: { type: string; name: string; sql: string | null }[] },
   ] | null;
   // No ledger yet; the full check creates it.
@@ -288,7 +288,7 @@ export async function settledMerchantSchemaVersion(db: D1Database, requirePendin
   }
   if (requirePendingOrgIndex && !hasPendingOrgIndex) return null;
   return detectedAppliedMerchantSchemaVersionFromTables(tables) === CURRENT_MERCHANT_SCHEMA_VERSION
-    ? Number(recorded?.v)
+    ? CURRENT_MERCHANT_SCHEMA_VERSION
     : null;
 }
 
@@ -416,17 +416,18 @@ export async function applyPendingMerchantMigrations(
     };
     try {
       const hasV6Tables = milestones[5];
-      // If v6 tables exist physically but version 6 was never recorded (even if a higher premature ledger
-      // row like v16 exists), verify foreign keys before advancing or recording version 6+.
-      if (hasV6Tables && !recordedVersions.has(6)) {
+      const missingRecordedAppliedVersion = MERCHANT_MIGRATIONS.some(
+        m => milestones[m.version - 1] && !recordedVersions.has(m.version),
+      );
+      // If any physically present migration milestone is missing from the ledger (e.g. v6 never recorded,
+      // or v7 missing on physical v1..v15 while v16 is pending), verify foreign keys before advancing or
+      // backfilling the missing ledger rows.
+      if ((hasV6Tables && !recordedVersions.has(6)) || missingRecordedAppliedVersion) {
         await verifyForeignKeys(db);
       }
       const pending = MERCHANT_MIGRATIONS.filter(m => !milestones[m.version - 1]);
       const isGapRepair = pending.some(m => milestones.slice(m.version).some(Boolean));
       if (pending.length === 0) {
-        if (milestones.some(Boolean) && MERCHANT_MIGRATIONS.some(m => !recordedVersions.has(m.version))) {
-          await verifyForeignKeys(db);
-        }
         await runBatch([], CURRENT_MERCHANT_SCHEMA_VERSION, tables);
       } else if (!hasV6Tables && milestones.some(Boolean)) {
         const upTo6 = pending.filter(m => m.version <= 6);

@@ -66,7 +66,18 @@ export async function saveOwnedCommerceSettings(db: D1Database, input: {
       shipping_free_over_minor = excluded.shipping_free_over_minor,`;
   const paymentsUpdate = input.section === 'shipping' ? '' : 'live = excluded.live,';
   const singleOrgGuard = ` AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`;
-  let results: [{ meta?: { changes?: number } }, { results?: { reason?: 'owner_unavailable' | 'forbidden' }[] }];
+  type SettingsRow = {
+    shipping_mode: 'free' | 'flat';
+    shipping_minor: number;
+    shipping_free_over_minor: number | null;
+    shipping_revision: number;
+    live: number;
+  };
+  let results: [
+    { meta?: { changes?: number } },
+    { results?: { reason?: 'owner_unavailable' | 'forbidden' }[] },
+    { results?: SettingsRow[] },
+  ];
   try {
     const upsertStmt = db.prepare(`INSERT INTO dinkuskit_commerce_settings
         (site_id, shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live, updated_by_user_id, updated_at)
@@ -96,9 +107,13 @@ export async function saveOwnedCommerceSettings(db: D1Database, input: {
       ELSE 'forbidden'
     END AS reason`)
       .bind(input.organizationId, input.organizationId, input.organizationId, input.actorUserId);
-    results = await db.batch([upsertStmt, diagStmt]) as [
+    const readBackStmt = db.prepare(
+      'SELECT shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live FROM dinkuskit_commerce_settings WHERE site_id = ?',
+    ).bind(input.siteId);
+    results = await db.batch([upsertStmt, diagStmt, readBackStmt]) as [
       { meta?: { changes?: number } },
       { results?: { reason?: 'owner_unavailable' | 'forbidden' }[] },
+      { results?: SettingsRow[] },
     ];
   } catch (error) {
     if (isMissingPassServiceOwnerTableError(error)) return { ok: false, reason: 'owner_unavailable' };
@@ -107,8 +122,18 @@ export async function saveOwnedCommerceSettings(db: D1Database, input: {
   if ((results[0]?.meta?.changes ?? 0) === 0) {
     return { ok: false, reason: results[1]?.results?.[0]?.reason === 'owner_unavailable' ? 'owner_unavailable' : 'forbidden' };
   }
-  const saved = await loadCommerceSettings(db, input.siteId);
-  return saved ? { ok: true, settings: saved } : { ok: false, reason: 'forbidden' };
+  const row = results[2]?.results?.[0];
+  if (!row) return { ok: false, reason: 'forbidden' };
+  return {
+    ok: true,
+    settings: {
+      shippingMode: row.shipping_mode,
+      shippingMinor: Number(row.shipping_minor),
+      freeOverMinor: row.shipping_free_over_minor === null ? null : Number(row.shipping_free_over_minor),
+      shippingRevision: Number(row.shipping_revision),
+      live: Number(row.live) === 1,
+    },
+  };
 }
 
 /**

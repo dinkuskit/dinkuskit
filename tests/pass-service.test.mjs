@@ -4521,12 +4521,13 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       'pending',
     );
 
-    // R18-3: Owned Deny when a pending connection expires right after Deny reads it AND another
+    // R18-3 / R19-8: Owned Deny when a pending connection expires right after Deny reads it AND another
     // Connect prunes the expired row before the Deny batch runs returns 400 expired_token (not 400 not_pending).
     const prunedDenyStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) })).json();
-    // Set expires_at 15ms in the future so preflight reads it as unexpired, then expire + prune via real Connect before Deny batch runs!
+    // Generous 250ms window so preflight never expires early under scheduler pauses; hook deterministically waits past it.
+    const pruneTargetExpiresAt = Date.now() + 250;
     pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = ?')
-      .run(Date.now() + 15, prunedDenyStart.connection_id);
+      .run(pruneTargetExpiresAt, prunedDenyStart.connection_id);
     let prunedBeforeDeny = false;
     const prunedDenyDb = {
       prepare(sql) {
@@ -4535,7 +4536,9 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       async batch(queries) {
         if (!prunedBeforeDeny && queries.some(q => typeof q._sql === 'string' && q._sql.includes("SET status = 'denied'"))) {
           prunedBeforeDeny = true;
-          await new Promise(resolve => setTimeout(resolve, 25));
+          while (Date.now() <= pruneTargetExpiresAt + 5) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
           // Another Connect prunes the now-expired pending row before Deny's batch runs!
           const otherRes = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
           assert.equal(otherRes.status, 200);
@@ -4557,6 +4560,55 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
     );
     assert.equal(prunedBeforeDeny, true);
     assert.deepEqual([prunedDenyRes.status, await prunedDenyRes.json()], [400, { error: 'expired_token' }]);
+
+    // R19-7: Owned Deny when the connection expires and is pruned BETWEEN pass-service.ts's initial
+    // loadStoreConnection and consentStoreConnection still returns 400 expired_token (NOT 404 unknown_connection)!
+    const preBatchPruneStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) })).json();
+    const preBatchExpiresAt = Date.now() + 250;
+    pass.sqlite.prepare('UPDATE dinkuskit_store_connection SET expires_at = ? WHERE connection_id = ?')
+      .run(preBatchExpiresAt, preBatchPruneStart.connection_id);
+    let prunedBeforeConsent = false;
+    const preBatchPruneDb = {
+      prepare(sql) {
+        const inner = baseDb.prepare(sql);
+        if (!prunedBeforeConsent && sql.includes('FROM dinkuskit_organization o JOIN dinkuskit_membership m')) {
+          return {
+            bind(...args) {
+              const bound = inner.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  if (!prunedBeforeConsent) {
+                    prunedBeforeConsent = true;
+                    while (Date.now() <= preBatchExpiresAt + 5) {
+                      await new Promise(resolve => setTimeout(resolve, 10));
+                    }
+                    const otherRes = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+                    assert.equal(otherRes.status, 200);
+                    assert.equal(
+                      pass.sqlite.prepare('SELECT 1 FROM dinkuskit_store_connection WHERE connection_id = ?').get(preBatchPruneStart.connection_id),
+                      undefined,
+                    );
+                  }
+                  return bound.first();
+                },
+              };
+            },
+          };
+        }
+        return inner;
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const preBatchPruneRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/consent`, {
+        method: 'POST', headers: pass.owner,
+        body: JSON.stringify({ connection_id: preBatchPruneStart.connection_id, action: 'deny' }),
+      }),
+      { ...pass.env, MERCHANT_DB: preBatchPruneDb },
+    );
+    assert.equal(prunedBeforeConsent, true);
+    assert.deepEqual([preBatchPruneRes.status, await preBatchPruneRes.json()], [400, { error: 'expired_token' }]);
 
     // R17-5b: Owned Deny when connection expires while Deny update is queued returns 400 expired_token (not 403 not_owner).
     let expiredForDeny = false;
@@ -4696,7 +4748,8 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
     assert.equal(snapBackfilled, true);
     assert.deepEqual([snapBackfillRes.status, await snapBackfillRes.json()], [403, { error: 'owner_unavailable' }]);
 
-    // R18-6a: Post-preflight same-org owner transfer right before joinableStore on /lookup returns finish_setup: false.
+    // R18-6a / R19-1: Post-preflight same-org owner transfer right before joinableStore on BOTH
+    // /lookup AND /finish returns 403 owner_unavailable (not 200 finish_setup:false or 409 owner_approval_required).
     let xferLookup = false;
     const lookupRaceDb = {
       prepare(sql) {
@@ -4719,7 +4772,33 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       { ...pass.env, MERCHANT_DB: lookupRaceDb },
     );
     assert.equal(xferLookup, true);
-    assert.deepEqual([lookupRaceRes.status, await lookupRaceRes.json()], [200, { finish_setup: false }]);
+    assert.deepEqual([lookupRaceRes.status, await lookupRaceRes.json()], [403, { error: 'owner_unavailable' }]);
+    restoreOwner();
+
+    const finishXferBody = connectBody(SHIP);
+    const finishXferStart = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(finishXferBody.request) })).json();
+    let xferFinish = false;
+    const finishRaceDb = {
+      prepare(sql) {
+        if (!xferFinish && sql.includes('FROM dinkuskit_store_identity i') && sql.includes('dinkuskit_plugin_key')) {
+          xferFinish = true;
+          transferOwner();
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    const finishRaceRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections/finish`, {
+        method: 'POST',
+        body: JSON.stringify({
+          client_id: SHIP.client_id, connection_id: finishXferStart.connection_id, code_verifier: finishXferBody.verifier,
+        }),
+      }),
+      { ...pass.env, MERCHANT_DB: finishRaceDb },
+    );
+    assert.equal(xferFinish, true);
+    assert.deepEqual([finishRaceRes.status, await finishRaceRes.json()], [403, { error: 'owner_unavailable' }]);
     restoreOwner();
 
     // R18-6b: Post-preflight same-org owner transfer right before approveConnectionAndBind returns 403 owner_unavailable (not 409 approval_failed).
@@ -4820,5 +4899,128 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
       'expired same-org pending rows must be pruned atomically on the next Connect start',
     );
     assert.ok(commerce.token.store_key);
+
+    // R19-6: Atomic read-back of shipping_revision inside saveOwnedCommerceSettings batch —
+    // a concurrent save right after the batch commits cannot alter the first response's acknowledged revision!
+    const beforeRev = pass.sqlite.prepare('SELECT shipping_revision FROM dinkuskit_commerce_settings WHERE site_id = ?').get(siteId).shipping_revision;
+    let postBatchConcurrentRan = false;
+    let postBatchSettingsReads = 0;
+    const atomicRevDb = {
+      prepare(sql) {
+        if (postBatchConcurrentRan && sql.includes('FROM dinkuskit_commerce_settings')) postBatchSettingsReads += 1;
+        return Object.assign(baseDb.prepare(sql), { _sql: sql });
+      },
+      async batch(queries) {
+        const res = await baseDb.batch(queries);
+        if (!postBatchConcurrentRan && queries.some(q => typeof q._sql === 'string' && q._sql.includes('INSERT INTO dinkuskit_commerce_settings'))) {
+          postBatchConcurrentRan = true;
+          // Simulate another save committing immediately after this batch's transaction finishes.
+          pass.sqlite.prepare('UPDATE dinkuskit_commerce_settings SET shipping_minor = 999, shipping_revision = shipping_revision + 1 WHERE site_id = ?').run(siteId);
+        }
+        return res;
+      },
+    };
+    const atomicRevRes = await handlePassService(
+      new Request(`${ISSUER}/api/commerce-settings`, {
+        method: 'POST', headers: pass.owner,
+        body: JSON.stringify({ site_id: siteId, shipping_mode: 'flat', shipping_amount: '7.50', payments_mode: 'test' }),
+      }),
+      { ...pass.env, MERCHANT_DB: atomicRevDb },
+    );
+    assert.equal(postBatchConcurrentRan, true);
+    assert.equal(postBatchSettingsReads, 0, 'saveOwnedCommerceSettings must read back shipping_revision inside the write batch');
+    assert.deepEqual([atomicRevRes.status, await atomicRevRes.json()], [200, { saved: true, shipping_revision: beforeRev + 1 }]);
+
+    // R19-5: Warm vs cold marker backfill parity — dropping only dinkuskit_pass_service_owner on a warm
+    // eligible sole-org binding automatically backfills the marker and returns 200 (not stuck 403).
+    pass.sqlite.exec('DROP TABLE dinkuskit_pass_service_owner');
+    const warmBackfillLookup = await pass.call('/api/store-connections/lookup', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol_version: 2, client_id: SHIP.client_id, service: 'ship',
+        site_origin: STORE, callback_uri: STORE + SHIP.callback,
+      }),
+    });
+    assert.deepEqual([warmBackfillLookup.status, await warmBackfillLookup.json()], [200, { finish_setup: true }]);
+    assert.deepEqual(
+      pass.sqlite.prepare('SELECT singleton, organization_id FROM dinkuskit_pass_service_owner').all(),
+      [{ singleton: 1, organization_id: ownerRow.organization_id }],
+    );
+
+    // R19-4: Extra version 17 ledger row does NOT break readiness on subsequent probes after repair!
+    pass.sqlite.prepare(`INSERT OR REPLACE INTO dinkuskit_schema_migrations (version, name, applied_at) VALUES (17, '0017_extra.sql', ?)`).run(nowSec);
+    const warmV17Res = await pass.call('/api/store-connections/lookup', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol_version: 2, client_id: SHIP.client_id, service: 'ship',
+        site_origin: STORE, callback_uri: STORE + SHIP.callback,
+      }),
+    });
+    assert.deepEqual([warmV17Res.status, await warmV17Res.json()], [200, { finish_setup: true }]);
+    const coldV17 = await boot(pass.sqlite);
+    const coldV17Res = await coldV17.call('/api/store-connections/lookup', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol_version: 2, client_id: SHIP.client_id, service: 'ship',
+        site_origin: STORE, callback_uri: STORE + SHIP.callback,
+      }),
+    });
+    assert.deepEqual([coldV17Res.status, await coldV17Res.json()], [200, { finish_setup: true }]);
   } finally { pass.close(); }
+
+  // R19-2: Before first approval (dinkuskit_store_identity empty), explicitly configured Commerce origin
+  // is exempt from the 16-row unregistered quota so unrelated floods cannot block initial Commerce setup!
+  const freshUnregPass = await boot();
+  try {
+    const INVENTORY = { client_id: 'dinkus-inventory-emdash', service: 'inventory', callback: '/_emdash/admin/plugins/dinkus-inventory/inventory' };
+    const connectBodyFor = (install, origin) => {
+      const b = connectBody(install);
+      return { ...b, request: { ...b.request, site_origin: origin, callback_uri: origin + install.callback } };
+    };
+    for (let origIdx = 0; origIdx < MAX_SELF_HOSTED_PENDING_UNREGISTERED / MAX_SELF_HOSTED_PENDING_PER_INSTALLATION; origIdx += 1) {
+      for (let i = 0; i < MAX_SELF_HOSTED_PENDING_PER_INSTALLATION; i += 1) {
+        const res = await freshUnregPass.call('/api/store-connections', {
+          method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, `https://flood-${origIdx}.example.test`).request),
+        });
+        assert.equal(res.status, 200);
+      }
+    }
+    assert.equal(
+      (await freshUnregPass.call('/api/store-connections', {
+        method: 'POST', body: JSON.stringify(connectBodyFor(INVENTORY, 'https://flood-extra.example.test').request),
+      })).status,
+      429,
+    );
+    // Explicitly configured Commerce origin still succeeds with 200 even with 0 rows in dinkuskit_store_identity!
+    assert.equal(freshUnregPass.sqlite.prepare('SELECT COUNT(*) AS c FROM dinkuskit_store_identity').get().c, 0);
+    const configuredInitRes = await freshUnregPass.call('/api/store-connections', {
+      method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request),
+    });
+    assert.equal(configuredInitRes.status, 200);
+  } finally { freshUnregPass.close(); }
+
+  // R19-3: Physical v1..v15 with v6 recorded, v7 missing from ledger, and orphaned dinkuskit_service_grant
+  // must run verifyForeignKeys BEFORE running v16 or backfilling v7!
+  const v15GapLedgerSqlite = new Database(':memory:');
+  try {
+    for (const m of MERCHANT_MIGRATIONS.filter(m => m.version <= 15)) v15GapLedgerSqlite.exec(m.sql);
+    v15GapLedgerSqlite.exec('PRAGMA foreign_keys = OFF');
+    v15GapLedgerSqlite.prepare('DELETE FROM dinkuskit_schema_migrations WHERE version = 7').run();
+    v15GapLedgerSqlite.prepare(`INSERT INTO dinkuskit_service_grant (site_id, service, revoked, granted_at) VALUES ('missing-site-r19', 'payments', 0, ?)`).run(nowSec);
+    v15GapLedgerSqlite.exec('PRAGMA foreign_keys = ON');
+    await assert.rejects(
+      () => applyPendingMerchantMigrations(wrapDb(v15GapLedgerSqlite)),
+      /merchant_migration_foreign_key_check_failed/,
+    );
+    assert.equal(
+      v15GapLedgerSqlite.prepare('SELECT version FROM dinkuskit_schema_migrations WHERE version = 7').get(),
+      undefined,
+      'missing v7 ledger row must not be backfilled when orphaned foreign keys exist',
+    );
+    assert.equal(
+      v15GapLedgerSqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dinkuskit_plugin_disconnect'").get(),
+      undefined,
+      'v16 must not run while a missing prior ledger version has orphaned foreign keys',
+    );
+  } finally { v15GapLedgerSqlite.close(); }
 });

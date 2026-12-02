@@ -165,11 +165,12 @@ export type InsertStoreConnectionResult = 'ok' | 'owner_unavailable' | 'too_many
 export async function insertStoreConnection(
   db: D1Database,
   row: StoreConnection,
-  options?: { singleOrganizationId?: string; expectedOwnerUserId?: string },
+  options?: { singleOrganizationId?: string; expectedOwnerUserId?: string; configuredStoreOrigin?: string },
 ): Promise<InsertStoreConnectionResult> {
   if (options?.singleOrganizationId) {
     const orgId = options.singleOrganizationId;
     const ownerUserId = options.expectedOwnerUserId;
+    const configuredOrigin = options.configuredStoreOrigin ?? null;
     const ownerUserClause = ownerUserId ? ' AND o.owner_user_id = ? AND m.user_id = ?' : '';
     const ownerUserArgs = ownerUserId ? [ownerUserId, ownerUserId] : [];
     const orgStateGuard = `(
@@ -200,8 +201,13 @@ export async function insertStoreConnection(
             SELECT COUNT(*) < ?
               AND COALESCE(SUM(CASE WHEN p.client_id = ? AND p.site_origin = ? THEN 1 ELSE 0 END), 0) < ?
               AND (
-                EXISTS (SELECT 1 FROM dinkuskit_store_identity si WHERE si.site_origin = ?)
-                OR COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM dinkuskit_store_identity si2 WHERE si2.site_origin = p.site_origin) THEN 1 ELSE 0 END), 0) < ?
+                (? IS NOT NULL AND ? = ?)
+                OR EXISTS (SELECT 1 FROM dinkuskit_store_identity si WHERE si.site_origin = ?)
+                OR COALESCE(SUM(CASE
+                  WHEN (? IS NULL OR p.site_origin <> ?)
+                    AND NOT EXISTS (SELECT 1 FROM dinkuskit_store_identity si2 WHERE si2.site_origin = p.site_origin)
+                  THEN 1 ELSE 0
+                END), 0) < ?
               )
             FROM dinkuskit_store_connection p
             WHERE p.status = 'pending' AND p.expires_at > ${SQLITE_NOW_MS} AND p.organization_id = ?
@@ -213,7 +219,10 @@ export async function insertStoreConnection(
           ...ownerGuardArgs,
           MAX_SELF_HOSTED_PENDING_CONNECTIONS,
           row.clientId, row.siteOrigin, MAX_SELF_HOSTED_PENDING_PER_INSTALLATION,
-          row.siteOrigin, MAX_SELF_HOSTED_PENDING_UNREGISTERED,
+          configuredOrigin, row.siteOrigin, configuredOrigin,
+          row.siteOrigin,
+          configuredOrigin, configuredOrigin,
+          MAX_SELF_HOSTED_PENDING_UNREGISTERED,
           orgId,
         );
       const diagnose = db.prepare(`SELECT CASE
@@ -428,6 +437,8 @@ export async function approveConnectionAndBind(db: D1Database, input: {
   singleOrganization?: boolean;
   /** When set (self-hosted first approval on an ownerless D1), bootstraps the owner atomically inside the approval batch. */
   bootstrapOwner?: BootstrapOwnerInput;
+  /** Already-loaded connection row, avoiding a redundant lookup if another Connect pruned it after expiry. */
+  preloadedConnection?: StoreConnection;
 }): Promise<{ ok: true } | { ok: false; reason: string }> {
   const grant = input.grant ?? true, registersStore = input.registersStore ?? true;
   // Finish setup (store-connect-approve-once-125) approves for the owner, who is not on the
@@ -453,7 +464,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
   )) {
     return { ok: false, reason: 'owner_unavailable' };
   }
-  const connection = await loadStoreConnection(db, input.connectionId);
+  const connection = input.preloadedConnection ?? await loadStoreConnection(db, input.connectionId);
   if (!connection || connection.protocolVersion !== 2 || connection.siteId !== input.siteId || connection.siteOrigin !== input.siteOrigin || connection.service !== input.service) {
     return { ok: false, reason: 'unsupported_protocol' };
   }

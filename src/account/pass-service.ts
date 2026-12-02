@@ -488,6 +488,7 @@ async function postConsent(
     connectionId, action, proofFetch: deps.proofFetch ?? fetchStoreProofReceipt,
     extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
     singleOrganization: true,
+    preloadedConnection: pending,
     bootstrapOwner: owner ? undefined : {
       userId: ownerIds.userId,
       email: runtime.ownerEmail,
@@ -514,7 +515,14 @@ async function postJson(request: Request): Promise<{ ok: true; value: unknown } 
 
 async function verifyDedicatedDb(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
   if (!await ensureDedicatedSchema(db, ids)) return false;
-  if (!await matchesPassServiceOwner(db, ids.organizationId)) return false;
+  if (!await matchesPassServiceOwner(db, ids.organizationId)) {
+    // If a restore lost only dinkuskit_pass_service_owner while this binding was warm-cached,
+    // evict the cache and re-run ensureDedicatedSchema once so an eligible sole-org DB backfills
+    // identically to a cold Worker (while foreign/ambiguous/spoofed DBs still fail closed).
+    migrated.delete(db);
+    if (!await ensureDedicatedSchema(db, ids)) return false;
+    if (!await matchesPassServiceOwner(db, ids.organizationId)) return false;
+  }
   try {
     return !await hasForeignPendingConnections(db, ids.organizationId);
   } catch {

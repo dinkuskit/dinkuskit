@@ -473,7 +473,7 @@ test('a pre-upgrade database keeps its connections, keys and settings byte-ident
     for (const name of migrationFiles) preSqlite.exec(readFileSync(new URL(name, migrationsDir), 'utf8'));
     preSqlite.pragma('foreign_keys = OFF');
     const tableNames = source.sqlite
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'dinkuskit_schema_migrations' ORDER BY name")
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('dinkuskit_schema_migrations', 'dinkuskit_pass_service_owner') ORDER BY name")
       .all().map(row => row.name);
     for (const table of tableNames) {
       const rows = source.sqlite.prepare(`SELECT * FROM "${table}"`).all();
@@ -2007,7 +2007,7 @@ test('security regression R7-1..R7-7: hosted claim/approve/start isolation, zero
     const racingEmptyDb = {
       prepare(sql) {
         const q = baseDb.prepare(sql);
-        if (!hostedInitRaced && sql.includes('CREATE TABLE dinkuskit_schema_migrations')) {
+        if (!hostedInitRaced && sql.includes('CREATE TABLE dinkuskit_pass_service_owner')) {
           hostedInitRaced = true;
           for (const migration of MERCHANT_MIGRATIONS.filter(m => m.version <= 15)) {
             raceSqlite.exec(migration.sql);
@@ -2211,6 +2211,7 @@ test('security regression R7-1..R7-7: hosted claim/approve/start isolation, zero
 
       // R7-4: Former owner cannot Deny after ownership transferred to new-owner.
       const formerOwnerDeny = await denyOwnedStoreConnection(hostedDb, 'hosted-pending-deny', 'hosted-biz-1', {
+        mode: 'hosted',
         organizationId: 'hosted-org-1',
         actorUserId: 'old-owner',
       });
@@ -2269,4 +2270,214 @@ test('security regression R7-1..R7-7: hosted claim/approve/start isolation, zero
       );
     } finally { hostedSqlite.close(); }
   } finally { pass.close(); }
+});
+
+test('security regression R8-1..R8-6: shipping_mode form preservation, interrupted-migration recovery, unrelated-table claim rollback, ownerless self-hosted/hosted separation, and cross-org reconnect deny/claim isolation', async () => {
+  const { MERCHANT_MIGRATIONS } = await import('../src/account/migrate.ts');
+  const { claimPendingConnection, denyOwnedStoreConnection } = await import('../src/account/store.ts');
+  const { startStoreConnection, consentStoreConnection } = await import('../src/account/connect.ts');
+
+  // R8-3: Unrelated table (posts / acf_orders) racing into an empty D1 rolls back claimPassServiceDatabase with ZERO tables left behind.
+  for (const foreignTable of ['posts', 'acf_orders']) {
+    const foreignRaceSqlite = new Database(':memory:');
+    const foreignRacePass = await boot(foreignRaceSqlite);
+    try {
+      const baseDb = foreignRacePass.env.MERCHANT_DB;
+      let raced = false;
+      const racingDb = {
+        prepare(sql) {
+          const q = baseDb.prepare(sql);
+          if (!raced && sql.includes('CREATE TABLE dinkuskit_pass_service_owner')) {
+            raced = true;
+            foreignRaceSqlite.exec(`CREATE TABLE ${foreignTable} (id TEXT PRIMARY KEY)`);
+          }
+          return q;
+        },
+        batch: queries => baseDb.batch(queries),
+      };
+      const res = await handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        { ...foreignRacePass.env, MERCHANT_DB: racingDb },
+      );
+      assert.equal(raced, true);
+      assert.deepEqual([res.status, await res.json()], [403, { error: 'owner_unavailable' }]);
+      const remaining = foreignRaceSqlite
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .all().map(row => row.name);
+      assert.deepEqual(remaining, [foreignTable], `failed claim must leave only ${foreignTable} with zero pass-service or merchant tables`);
+    } finally { foreignRacePass.close(); }
+  }
+
+  // R8-2: Interrupted initial migration (after claimPassServiceDatabase + v1) recovers cleanly on retry without wedging at 403.
+  const interruptedSqlite = new Database(':memory:');
+  const interruptedPass = await boot(interruptedSqlite);
+  try {
+    const baseDb = interruptedPass.env.MERCHANT_DB;
+    let failedOnce = false;
+    const crashingDb = {
+      prepare(sql) {
+        if (!failedOnce && sql.includes('CREATE TABLE IF NOT EXISTS dinkuskit_account')) {
+          failedOnce = true;
+          throw new Error('simulated_mid_migration_crash');
+        }
+        return baseDb.prepare(sql);
+      },
+      batch: queries => baseDb.batch(queries),
+    };
+    await assert.rejects(
+      () => handlePassService(
+        new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+        { ...interruptedPass.env, MERCHANT_DB: crashingDb },
+      ),
+      /simulated_mid_migration_crash/,
+    );
+    assert.equal(failedOnce, true);
+    // Retry on the partially migrated DB using a fresh wrapper (cold isolate): succeeds and completes migrations!
+    const retryRes = await handlePassService(
+      new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) }),
+      { ...interruptedPass.env, MERCHANT_DB: wrapDb(interruptedSqlite) },
+    );
+    assert.equal(retryRes.status, 200, 'retry after interrupted migration must resume and succeed');
+  } finally { interruptedPass.close(); }
+
+  // R8-5: Fully migrated schema-16 hosted DB with 0 orgs and 0 pending rows is NEVER adopted by a misbound self-hosted Worker.
+  const hostedEmptySqlite = new Database(':memory:');
+  for (const migration of MERCHANT_MIGRATIONS) hostedEmptySqlite.exec(migration.sql);
+  const misboundPass = await boot(hostedEmptySqlite);
+  try {
+    const misboundRes = await misboundPass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(connectBody(COMMERCE).request) });
+    assert.deepEqual([misboundRes.status, await misboundRes.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(hostedEmptySqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 0);
+    assert.equal(hostedEmptySqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_store_connection').get().count, 0);
+    // Hosted Start on that same hosted DB still works cleanly!
+    const hostedOk = await startStoreConnection(
+      wrapDb(hostedEmptySqlite),
+      connectBody(COMMERCE).request,
+      'https://dinkuskit.com',
+      {
+        extraRegistered: [{
+          clientId: COMMERCE.client_id, service: 'commerce', exactOrigin: STORE, callbackPath: COMMERCE.callback,
+          proofPath: '/_emdash/api/plugins/r_selfhostedcomm01/store-proof', audience: 'dinkuskit', scope: 'store:key',
+          plugin: 'commerce', grants: false, registersStore: true, turnsOn: false,
+        }],
+      },
+    );
+    assert.equal(hostedOk.status, 200);
+  } finally { misboundPass.close(); }
+
+  // R8-4 & R8-1: Ownerless self-hosted DB after Deny still blocks hosted Start; settings form preserves flat shipping + free-over when toggling live/test.
+  const pass = await boot();
+  try {
+    const c1 = connectBody(COMMERCE);
+    const p1 = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(c1.request) })).json();
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: p1.connection_id, action: 'deny' }),
+    })).status, 200);
+    // 0 orgs and 0 live pending rows, yet hosted Start is STILL blocked by dinkuskit_pass_service_owner!
+    const hostedIntoOwnerless = await startStoreConnection(
+      pass.env.MERCHANT_DB,
+      connectBody(COMMERCE).request,
+      'https://dinkuskit.com',
+      {
+        extraRegistered: [{
+          clientId: COMMERCE.client_id, service: 'commerce', exactOrigin: STORE, callbackPath: COMMERCE.callback,
+          proofPath: '/_emdash/api/plugins/r_selfhostedcomm01/store-proof', audience: 'dinkuskit', scope: 'store:key',
+          plugin: 'commerce', grants: false, registersStore: true, turnsOn: false,
+        }],
+      },
+    );
+    assert.deepEqual([hostedIntoOwnerless.status, await hostedIntoOwnerless.json()], [403, { error: 'owner_unavailable' }]);
+
+    // Connect a store cleanly for R8-1 settings form tests.
+    const c2 = connectBody(COMMERCE);
+    const p2 = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(c2.request) })).json();
+    pass.remember(p2, c2.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: p2.connection_id, action: 'approve' }),
+    })).status, 200);
+
+    const formHtml = await (await pass.call('/account/settings')).text();
+    assert.equal((formHtml.match(/<option value="" selected>/g) ?? []).length, 2, 'both shipping_mode and payments_mode must default to Keep current');
+    const postForm = params => pass.call('/account/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ owner_token: pass.env.PASS_OWNER_TOKEN, site_id: p2.site_id, ...params }).toString(),
+    });
+    // Both blank -> 400; blank shipping on first save -> 400.
+    assert.equal((await postForm({ shipping_mode: '', shipping_amount: '', shipping_free_over: '', payments_mode: '' })).status, 400);
+    assert.equal((await postForm({ shipping_mode: '', shipping_amount: '', shipping_free_over: '', payments_mode: 'test' })).status, 400);
+    // First explicit save: flat $7.50, free over $50.00, test mode.
+    assert.equal((await postForm({ shipping_mode: 'flat', shipping_amount: '7.50', shipping_free_over: '50.00', payments_mode: 'test' })).status, 200);
+    // Reject non-empty shipping amount when shipping_mode is left blank.
+    assert.equal((await postForm({ shipping_mode: '', shipping_amount: '9.00', shipping_free_over: '', payments_mode: 'live' })).status, 400);
+    // Change ONLY payments_mode to live with default blank shipping_mode -> preserves flat $7.50 + $50.00 free-over and shipping_revision=1!
+    assert.equal((await postForm({ shipping_mode: '', shipping_amount: '', shipping_free_over: '', payments_mode: 'live' })).status, 200);
+    assert.deepEqual(
+      pass.sqlite.prepare('SELECT shipping_mode, shipping_minor, shipping_free_over_minor, shipping_revision, live FROM dinkuskit_commerce_settings WHERE site_id = ?').get(p2.site_id),
+      { shipping_mode: 'flat', shipping_minor: 750, shipping_free_over_minor: 5000, shipping_revision: 1, live: 1 },
+    );
+  } finally { pass.close(); }
+
+  // R8-6: Owner of Org B holding an unclaimed reconnect link for Org A's registered store cannot claim or deny it.
+  const crossOrgSqlite = new Database(':memory:');
+  crossOrgSqlite.pragma('foreign_keys = ON');
+  for (const migration of MERCHANT_MIGRATIONS) crossOrgSqlite.exec(migration.sql);
+  const crossDb = wrapDb(crossOrgSqlite);
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const [uid, email, psub, oid, bsub] of [
+      ['owner-a', 'a@example.test', 'pa', 'org-a', 'biz-a'],
+      ['owner-b', 'b@example.test', 'pb', 'org-b', 'biz-b'],
+    ]) {
+      crossOrgSqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run(uid, uid, email, nowSec, nowSec);
+      crossOrgSqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run(uid, psub, nowSec, nowSec);
+      crossOrgSqlite.prepare(`INSERT INTO dinkuskit_organization
+        (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+        VALUES (?, ?, 'active', ?, ?, 'admitted', ?, ?, ?)`).run(oid, oid, uid, bsub, uid, nowSec, nowSec);
+      crossOrgSqlite.prepare(`INSERT INTO dinkuskit_membership
+        (organization_id, user_id, role, status, permissions, created_at, updated_at)
+        VALUES (?, ?, 'owner', 'active', '[]', ?, ?)`).run(oid, uid, nowSec, nowSec);
+      crossOrgSqlite.prepare('INSERT INTO dinkuskit_user_selection (user_id, organization_id, updated_at) VALUES (?, ?, ?)').run(uid, oid, nowSec);
+    }
+    crossOrgSqlite.prepare('INSERT INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at) VALUES (?, ?, ?, ?)')
+      .run('site-a', 'https://store-a.example.test', 'biz-a', nowSec);
+    crossOrgSqlite.prepare(`INSERT INTO dinkuskit_store_connection
+      (connection_id, client_id, service, site_id, site_origin, callback_uri, code_challenge, challenge, protocol_version,
+       expires_at, interval_seconds, status, account_subject, consented_at, redeemed_at, created_at, organization_id)
+      VALUES ('reconnect-a', 'dinkus-commerce', 'commerce', 'site-a', 'https://store-a.example.test',
+        'https://store-a.example.test/_emdash/admin/plugins/r_comm00000000001/settings', ?, 'chal-a', 2,
+        ?, 5, 'pending', NULL, NULL, NULL, ?, NULL)`)
+      .run(createHash('sha256').update('a'.repeat(43)).digest('base64url'), Date.now() + 60_000, nowSec);
+
+    assert.equal(await claimPendingConnection(crossDb, 'reconnect-a', 'biz-b'), null);
+    assert.equal(
+      await denyOwnedStoreConnection(crossDb, 'reconnect-a', 'biz-b', { mode: 'hosted', organizationId: 'org-b', actorUserId: 'owner-b' }),
+      false,
+    );
+    const orgBDeny = await consentStoreConnection({
+      db: crossDb,
+      merchant: { userId: 'owner-b', email: 'b@example.test', subject: 'biz-b', accountId: 'acct-b', organizationId: 'org-b' },
+      organizationId: 'org-b',
+      connectionId: 'reconnect-a',
+      action: 'deny',
+    });
+    assert.deepEqual(orgBDeny, { ok: false, reason: 'not_owner', status: 403 });
+    assert.equal(
+      crossOrgSqlite.prepare("SELECT status FROM dinkuskit_store_connection WHERE connection_id = 'reconnect-a'").get().status,
+      'pending',
+    );
+    // Org A's rightful owner can still deny its own store's reconnect cleanly.
+    const orgADeny = await consentStoreConnection({
+      db: crossDb,
+      merchant: { userId: 'owner-a', email: 'a@example.test', subject: 'biz-a', accountId: 'acct-a', organizationId: 'org-a' },
+      organizationId: 'org-a',
+      connectionId: 'reconnect-a',
+      action: 'deny',
+    });
+    assert.equal(orgADeny.ok, true);
+    assert.equal(
+      crossOrgSqlite.prepare("SELECT status FROM dinkuskit_store_connection WHERE connection_id = 'reconnect-a'").get().status,
+      'denied',
+    );
+  } finally { crossOrgSqlite.close(); }
 });

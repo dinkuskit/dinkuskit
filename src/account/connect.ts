@@ -211,8 +211,8 @@ export async function consentStoreConnection(input: {
       connection.connectionId,
       authoritySubject,
       input.singleOrganization
-        ? { expectedOrganizationId: input.organizationId, actorUserId: input.merchant.userId }
-        : { organizationId: input.organizationId, actorUserId: input.merchant.userId },
+        ? { mode: 'self-hosted', organizationId: input.organizationId, actorUserId: input.merchant.userId }
+        : { mode: 'hosted', organizationId: input.organizationId, actorUserId: input.merchant.userId },
     )) {
       return { ok: false, reason: 'not_owner', status: 403 };
     }

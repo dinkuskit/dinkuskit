@@ -116,30 +116,34 @@ async function settledMerchantSchemaVersion(db: D1Database): Promise<number | nu
   return Number(recorded?.n) === CURRENT_MERCHANT_SCHEMA_VERSION && latest.length === 1 ? Number(recorded?.v) : null;
 }
 
-/** True when the database already has every current merchant migration recorded and present (no DDL needed). */
-export async function isMerchantSchemaSettled(db: D1Database): Promise<boolean> {
-  return (await settledMerchantSchemaVersion(db)) === CURRENT_MERCHANT_SCHEMA_VERSION;
-}
-
 /**
- * Atomically claims a brand-new empty D1 database before applying remaining merchant migrations.
- * Creates both dinkuskit_schema_migrations and 0001_better_auth tables WITHOUT IF NOT EXISTS in one
- * transaction, so if a hosted initializer raced in and created any table (v1..v15), SQLite rolls back
- * atomically with zero schema changes applied to the foreign database.
+ * Atomically claims a brand-new empty D1 database for one self-hosted pass-service issuer.
+ * Creates dinkuskit_pass_service_owner WITHOUT IF NOT EXISTS and inserts (1, organizationId)
+ * only when zero other non-internal tables exist in sqlite_master. If ANY table (merchant or
+ * unrelated, e.g. posts or acf_orders) raced in concurrently, NULL violates NOT NULL and SQLite
+ * rolls back the entire batch atomically with zero tables left behind on the foreign database.
  */
-export async function claimEmptyMerchantDatabase(db: D1Database): Promise<boolean> {
-  const now = Math.floor(Date.now() / 1000);
-  const v1 = MERCHANT_MIGRATIONS[0]!;
+export async function claimPassServiceDatabase(db: D1Database, organizationId: string): Promise<boolean> {
   try {
     await db.batch([
-      db.prepare(`CREATE TABLE dinkuskit_schema_migrations (
-        version INTEGER PRIMARY KEY,
-        name TEXT NOT NULL,
-        applied_at INTEGER NOT NULL
+      db.prepare(`CREATE TABLE dinkuskit_pass_service_owner (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        organization_id TEXT NOT NULL
       )`),
-      ...statements(v1.sql).map(part => db.prepare(part)),
-      db.prepare('INSERT INTO dinkuskit_schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
-        .bind(v1.version, v1.name, now),
+      db.prepare(`INSERT INTO dinkuskit_pass_service_owner (singleton, organization_id)
+        VALUES (
+          1,
+          CASE
+            WHEN (
+              SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'table'
+                AND substr(name, 1, 7) <> 'sqlite_'
+                AND substr(name, 1, 4) <> '_cf_'
+                AND name <> 'dinkuskit_pass_service_owner'
+            ) = 0 THEN ?
+            ELSE NULL
+          END
+        )`).bind(organizationId),
     ]);
     return true;
   } catch {

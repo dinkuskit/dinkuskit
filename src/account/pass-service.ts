@@ -7,7 +7,7 @@ import { DEFAULT_ORGANIZATION_NAME } from './organizations.ts';
 import { canonicalAccountId } from './identity.ts';
 import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassServiceRuntime } from './pass-config.ts';
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
-import { applyPendingMerchantMigrations, claimEmptyMerchantDatabase, isMerchantSchemaSettled } from './migrate.ts';
+import { applyPendingMerchantMigrations, claimPassServiceDatabase } from './migrate.ts';
 import type { ResolvedMerchant } from './session.ts';
 import {
   denyOwnedStoreConnection, hasForeignPendingConnections, loadStoreConnection,
@@ -40,7 +40,7 @@ async function ownerIdsForIssuer(issuer: string): Promise<PassOwnerIds> {
   };
 }
 
-const migrated = new WeakSet<D1Database>();
+const migrated = new WeakMap<D1Database, string>();
 const json = (status: number, body: unknown, extra: Record<string, string> = {}) => new Response(JSON.stringify(body), {
   status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...extra },
 });
@@ -141,7 +141,7 @@ async function selectOwner(db: D1Database, ids: PassOwnerIds): Promise<PassOwner
 }
 
 async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise<boolean> {
-  if (migrated.has(db)) return true;
+  if (migrated.get(db) === ids.organizationId) return true;
   // Never run migrations against a mistakenly bound foreign (merchant or non-merchant) or multi-organization D1 database.
   // Filter SQLite/Cloudflare internal table prefixes in JS so LIKE '_' wildcards never hide foreign tables like acf_orders.
   const tables = await db
@@ -151,35 +151,55 @@ async function ensureDedicatedSchema(db: D1Database, ids: PassOwnerIds): Promise
     .map(row => row.name)
     .filter(name => !name.startsWith('sqlite_') && !name.startsWith('_cf_'));
   if (tableNames.length === 0) {
-    // Atomically claim the empty database before running remaining migrations so a concurrent hosted
-    // initializer creating schema v1..v15 fails our claim cleanly with zero DDL applied to that DB.
-    if (!await claimEmptyMerchantDatabase(db)) return false;
+    // Atomically claim the empty database with a singleton ownership marker before applying migrations.
+    // If any table (merchant or unrelated) raced in, SQLite rolls back the claim with zero tables left behind.
+    if (!await claimPassServiceDatabase(db, ids.organizationId)) return false;
     await applyPendingMerchantMigrations(db);
-    migrated.add(db);
+    migrated.set(db, ids.organizationId);
     return true;
   }
+  if (tableNames.includes('dinkuskit_pass_service_owner')) {
+    const owners = await db.prepare('SELECT singleton, organization_id FROM dinkuskit_pass_service_owner LIMIT 2')
+      .all<{ singleton: number; organization_id: string }>();
+    const ownerRows = owners.results ?? [];
+    if (ownerRows.length !== 1 || ownerRows[0]!.singleton !== 1 || ownerRows[0]!.organization_id !== ids.organizationId) {
+      return false;
+    }
+    if (tableNames.includes('dinkuskit_organization')) {
+      const existing = await db.prepare('SELECT organization_id FROM dinkuskit_organization LIMIT 2')
+        .all<{ organization_id: string }>();
+      const rows = existing.results ?? [];
+      if (rows.length > 1 || (rows.length === 1 && rows[0]!.organization_id !== ids.organizationId)) {
+        return false;
+      }
+    }
+    // Owned by this exact issuer (including recovery from an interrupted initial migration).
+    await applyPendingMerchantMigrations(db);
+    migrated.set(db, ids.organizationId);
+    return true;
+  }
+  // Pre-existing database without a pass-service ownership marker: ONLY accept an already-established
+  // pre-upgrade self-hosted DB whose sole organization row matches this exact issuer.
+  // Never adopt a 0-org hosted database or any foreign/non-merchant database.
   if (!tableNames.includes('dinkuskit_organization')) return false;
   const existing = await db.prepare('SELECT organization_id FROM dinkuskit_organization LIMIT 2')
     .all<{ organization_id: string }>();
   const rows = existing.results ?? [];
-  if (rows.length > 1 || (rows.length === 1 && rows[0]!.organization_id !== ids.organizationId)) {
+  if (rows.length !== 1 || rows[0]!.organization_id !== ids.organizationId) {
     return false;
   }
-  if (rows.length === 0) {
-    // Never auto-migrate a pre-existing 0-org merchant database (eliminates DDL TOCTOU against foreign pre-16 DBs):
-    // a fresh dedicated self-hosted D1 starts with 0 tables above, and an already-initialized D1 either owns
-    // this issuer's sole org row or is already settled at CURRENT_MERCHANT_SCHEMA_VERSION with zero DDL needed.
-    if (!await isMerchantSchemaSettled(db)) return false;
-    try {
-      if (await hasForeignPendingConnections(db, ids.organizationId)) return false;
-    } catch {
-      return false;
-    }
-    migrated.add(db);
-    return true;
-  }
   await applyPendingMerchantMigrations(db);
-  migrated.add(db);
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS dinkuskit_pass_service_owner (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      organization_id TEXT NOT NULL
+    )`),
+    db.prepare(`INSERT OR IGNORE INTO dinkuskit_pass_service_owner (singleton, organization_id)
+      SELECT 1, ? WHERE EXISTS (SELECT 1 FROM dinkuskit_organization WHERE organization_id = ?)
+        AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1`)
+      .bind(ids.organizationId, ids.organizationId),
+  ]);
+  migrated.set(db, ids.organizationId);
   return true;
 }
 
@@ -225,8 +245,8 @@ function settingsFormPage(message: string): string {
 <form method="post" action="/account/settings">
 <label>Owner token <input type="password" name="owner_token" autocomplete="current-password" required></label>
 <label>Store ID <input name="site_id" required></label>
-<label>Shipping <select name="shipping_mode"><option value="free">Free</option><option value="flat">Flat amount</option></select></label>
-<label>Flat amount in dollars <input name="shipping_amount" value="0.00"></label>
+<label>Shipping <select name="shipping_mode"><option value="" selected>Keep current (choose Free or Flat amount on first save)</option><option value="free">Free</option><option value="flat">Flat amount</option></select></label>
+<label>Flat amount in dollars <input name="shipping_amount" value=""></label>
 <label>Free shipping over (dollars, optional) <input name="shipping_free_over"></label>
 <label>Payments <select name="payments_mode"><option value="" selected>Keep current (choose Test or Live on first save)</option><option value="test">Test</option><option value="live">Live</option></select></label>
 <button type="submit">Save checkout settings</button>
@@ -318,13 +338,36 @@ async function postSettingsForm(request: Request, runtime: PassServiceRuntime, o
     shipping_free_over: params.get('shipping_free_over') ?? '',
   }, true);
   if (!body) return html(400, settingsFormPage('Enter the store ID, shipping and payments mode.'));
-  if (body.payments_mode === '') {
+  if (body.shipping_mode === '' && body.payments_mode === '') {
+    return html(400, settingsFormPage('Choose shipping or payments settings to save.'));
+  }
+  if (body.shipping_mode === '' || body.payments_mode === '') {
     if (!/^[A-Za-z0-9_-]{1,200}$/.test(body.site_id)) return html(400, settingsFormPage('Those settings were not accepted.'));
+    if (body.shipping_mode === '' && (body.shipping_amount.trim() !== '' || body.shipping_free_over.trim() !== '')) {
+      return html(400, settingsFormPage('Choose Flat amount shipping to change shipping amounts.'));
+    }
     const existing = await loadCommerceSettings(runtime.db, body.site_id);
-    if (!existing) return html(400, settingsFormPage('Choose Test or Live payments for the first save.'));
-    const saved = await saveOwnedSettings(runtime, owner, { ...body, payments_mode: existing.live ? 'live' : 'test' }, 'shipping');
+    if (!existing) {
+      return html(400, settingsFormPage(
+        body.shipping_mode === '' ? 'Choose Free or Flat amount shipping for the first save.' : 'Choose Test or Live payments for the first save.',
+      ));
+    }
+    const section = body.payments_mode === '' ? 'shipping' : 'payments';
+    const merged: SettingsBody = section === 'shipping'
+      ? { ...body, payments_mode: existing.live ? 'live' : 'test' }
+      : {
+        ...body,
+        shipping_mode: existing.shippingMode,
+        shipping_amount: existing.shippingMode === 'flat' ? (existing.shippingMinor / 100).toFixed(2) : '',
+        shipping_free_over: existing.freeOverMinor ? (existing.freeOverMinor / 100).toFixed(2) : '',
+      };
+    const saved = await saveOwnedSettings(runtime, owner, merged, section);
     if (!saved.ok) return html(saved.status, settingsFormPage(saved.error === 'forbidden' ? 'That store is not connected here.' : 'Those settings were not accepted.'));
-    return html(200, settingsFormPage(`Saved. Shipping revision ${saved.revision}. Payments mode stayed ${saved.live ? 'Live' : 'Test'}.`));
+    return html(200, settingsFormPage(
+      section === 'shipping'
+        ? `Saved. Shipping revision ${saved.revision}. Payments mode stayed ${saved.live ? 'Live' : 'Test'}.`
+        : `Saved. Payments mode is now ${saved.live ? 'Live' : 'Test'}. Shipping stayed unchanged.`,
+    ));
   }
   const saved = await saveOwnedSettings(runtime, owner, body);
   if (!saved.ok) return html(saved.status, settingsFormPage(saved.error === 'forbidden' ? 'That store is not connected here.' : 'Those settings were not accepted.'));
@@ -383,7 +426,9 @@ async function postConsent(
       return fromForm ? html(403, 'This pass service owner is unavailable.') : json(403, { error: 'owner_unavailable' });
     }
     if (!await denyOwnedStoreConnection(runtime.db, pending.connectionId, ownerIds.businessSubject, {
-      expectedOrganizationId: ownerIds.organizationId,
+      mode: 'self-hosted',
+      organizationId: ownerIds.organizationId,
+      actorUserId: ownerIds.userId,
       allowOwnerless: true,
     })) {
       return fromForm ? html(403, 'The connection was not changed.') : json(403, { error: 'not_owner' });

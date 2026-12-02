@@ -124,9 +124,10 @@ export async function exchangeStoreConnectionToken(input: {
     ? await prepareServiceAccess({ subject: connection.accountSubject, siteId: connection.siteId, service: registered.service, privateJwkJson: input.jwtPrivateJwk, ttlSeconds: TOKEN_TTL_SECONDS, pass: input.pass })
     : null;
   if (prepared && !prepared.ok) return json(503, { error: prepared.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
-  // Self-hosted key-only exchanges (and any caller supplying a signing key) validate the signer before replacing a store key.
-  // Hosted key-only calls with no signing key keep returning only the store key.
-  if (!registered.grants && (input.pass !== undefined || input.jwtPrivateJwk !== undefined)) {
+  // Self-hosted key-only exchanges (and any caller supplying a non-blank signing key) validate the signer before replacing a store key.
+  // Hosted key-only calls with an omitted or blank signing key keep returning only the store key.
+  const hasSigningKey = Boolean(input.jwtPrivateJwk?.trim());
+  if (!registered.grants && (input.pass !== undefined || hasSigningKey)) {
     const validated = await validateSigningKey(input.jwtPrivateJwk);
     if (!validated.ok) return json(503, { error: validated.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
   }
@@ -138,7 +139,9 @@ export async function exchangeStoreConnectionToken(input: {
     ...(storeKey && registered.plugin ? { key: { plugin: registered.plugin, hash: await hashKey(storeKey), createdByUserId: account.userId } } : {}),
   });
   if (redeemed === 'already_redeemed') return json(400, { error: 'already_redeemed' });
-  if (redeemed !== 'ok') return json(input.expectedOrganizationId ? 403 : 400, { error: input.expectedOrganizationId ? 'owner_unavailable' : 'invalid_grant' });
+  if (redeemed === 'owner_unavailable') return json(403, { error: 'owner_unavailable' });
+  if (redeemed === 'expired_token') return json(400, { error: 'expired_token' });
+  if (redeemed !== 'ok') return json(400, { error: 'invalid_grant' });
   const key = storeKey ? { store_key: storeKey } : {};
   if (!prepared) return json(200, { ...key, site_id: connection.siteId });
   if (!input.pass) await persistPublicJwk(input.db, prepared.kid, prepared.publicJwk);
@@ -298,7 +301,7 @@ export async function finishStoreSetup(input: {
   });
   if (mismatch) return json(403, { error: mismatch });
   if (proof.receipt.expires_at > Date.now() + CONNECTION_MAX_LIFETIME_MS) return json(403, { error: 'proof_expires_too_far' });
-  if (registered.grants || input.pass !== undefined || input.jwtPrivateJwk !== undefined) {
+  if (registered.grants || input.pass !== undefined || Boolean(input.jwtPrivateJwk?.trim())) {
     const validatedKey = await validateSigningKey(input.jwtPrivateJwk);
     if (!validatedKey.ok) return json(503, { error: validatedKey.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
   }

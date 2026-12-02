@@ -81,7 +81,12 @@ export async function disconnectPlugin(db: D1Database, input: OwnerInput & { plu
  * and any service grant stay, and nothing is remembered, so installing the plugin again
  * finishes setup as before. An approved Connect for that plugin not yet picked up dies too.
  */
-export async function cancelPluginKey(input: { db: D1Database; authorization: string | null; body: unknown }): Promise<Response> {
+export async function cancelPluginKey(input: {
+  db: D1Database; authorization: string | null; body: unknown;
+  /** When set (self-hosted pass service), atomically scopes key cancellation to this sole organization in D1. */
+  expectedSubject?: string;
+  expectedOrganizationId?: string;
+}): Promise<Response> {
   const key = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!key || !KEY_PATTERN.test(key)) return json(401, { error: 'invalid_store_key' });
   const fields = input.body as Record<string, unknown> | null;
@@ -92,16 +97,34 @@ export async function cancelPluginKey(input: { db: D1Database; authorization: st
   const row = await input.db.prepare('SELECT site_id, plugin FROM dinkuskit_plugin_key WHERE key_hash = ?').bind(hash)
     .first<{ site_id: string; plugin: KeyedPlugin }>();
   if (!row) return json(401, { error: 'invalid_store_key' });
+  const scoped = Boolean(input.expectedSubject && input.expectedOrganizationId);
+  if (scoped) {
+    const identity = await input.db.prepare('SELECT account_subject FROM dinkuskit_store_identity WHERE site_id = ?').bind(row.site_id)
+      .first<{ account_subject: string }>();
+    if (!identity || identity.account_subject !== input.expectedSubject) return json(403, { error: 'owner_unavailable' });
+  }
   if (row.site_id !== fields.site_id) return json(403, { error: 'site_mismatch' });
+  const scopeGuard = scoped
+    ? ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        WHERE i.site_id = ? AND i.account_subject = ? AND o.organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
+    : '';
+  const scopeArgs = scoped ? [row.site_id, input.expectedSubject!, input.expectedOrganizationId!] : [];
   // One transaction, and only while this exact key is still current: a key the owner already
   // disconnected (or replaced) cancels nothing, so it cannot deny a Connect approved since.
   const [, deleted] = await input.db.batch([
     input.db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied' WHERE site_id = ? AND service = ? AND status = 'approved'
-      AND EXISTS (SELECT 1 FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?)`)
-      .bind(row.site_id, row.plugin, hash, row.site_id, row.plugin),
-    input.db.prepare('DELETE FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?').bind(hash, row.site_id, row.plugin),
+      AND EXISTS (SELECT 1 FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?)${scopeGuard}`)
+      .bind(row.site_id, row.plugin, hash, row.site_id, row.plugin, ...scopeArgs),
+    input.db.prepare(`DELETE FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?${scopeGuard}`)
+      .bind(hash, row.site_id, row.plugin, ...scopeArgs),
   ]) as { meta?: { changes?: number } }[];
-  if ((deleted?.meta?.changes ?? 0) === 0) return json(401, { error: 'invalid_store_key' });
+  if ((deleted?.meta?.changes ?? 0) === 0) {
+    if (scoped) {
+      const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+      if (Number(countRow?.count ?? 0) !== 1) return json(403, { error: 'owner_unavailable' });
+    }
+    return json(401, { error: 'invalid_store_key' });
+  }
   return json(200, { cancelled: true });
 }
 
@@ -115,6 +138,9 @@ export async function serveStoreConnection(input: {
   db: D1Database; authorization: string | null; pass?: PassServiceConfig;
   /** When provided, verifies passes strictly against this active key set instead of all persisted JWKS rows. */
   jwks?: { keys: JsonWebKey[] };
+  /** When set (self-hosted pass service), enforces single-organization authority in SQL. */
+  expectedSubject?: string;
+  expectedOrganizationId?: string;
 }): Promise<Response> {
   const token = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!token) return json(401, { error: 'invalid_pass' });
@@ -133,10 +159,22 @@ export async function serveStoreConnection(input: {
   } catch {
     return json(401, { error: 'invalid_pass' });
   }
+  if (input.expectedSubject && subject !== input.expectedSubject) return json(403, { error: 'owner_unavailable' });
+  const orgFence = input.expectedOrganizationId
+    ? ' AND o.organization_id = ? AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1'
+    : '';
   const store = await input.db.prepare(`SELECT i.site_origin, o.name, ${STORE_ACTIVE} AS active FROM dinkuskit_store_identity i
     JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
-    WHERE i.site_id = ? AND i.account_subject = ?`).bind(siteId, subject).first<{ site_origin: string; name: string; active: number }>();
-  if (!store) return json(401, { error: 'invalid_pass' });
+    WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
+    .bind(siteId, subject, ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []))
+    .first<{ site_origin: string; name: string; active: number }>();
+  if (!store) {
+    if (input.expectedOrganizationId) {
+      const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+      if (Number(countRow?.count ?? 0) !== 1) return json(403, { error: 'owner_unavailable' });
+    }
+    return json(401, { error: 'invalid_pass' });
+  }
   if (Number(store.active) !== 1) return json(403, { error: 'store_suspended' });
   const keys = await input.db.prepare('SELECT plugin, key_hash FROM dinkuskit_plugin_key WHERE site_id = ?').bind(siteId).all<{ plugin: KeyedPlugin; key_hash: string }>();
   const connected = new Set((keys.results ?? []).map(row => row.plugin));
@@ -214,6 +252,9 @@ function json(status: number, body: unknown): Response {
 export async function issueStorePass(input: {
   db: D1Database; authorization: string | null; body: unknown; privateJwkJson?: string; registration?: ShipSandboxRegistration;
   pass?: PassServiceConfig;
+  /** When set (self-hosted pass service), atomically scopes pass issuance to this sole organization in D1. */
+  expectedSubject?: string;
+  expectedOrganizationId?: string;
 }): Promise<Response> {
   const key = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!key || !KEY_PATTERN.test(key)) return json(401, { error: 'invalid_store_key' });
@@ -237,25 +278,43 @@ export async function issueStorePass(input: {
   if (!service && !settingsPass) return json(400, { error: 'invalid_request' });
 
   const minute = Math.floor(Date.now() / 60_000), hash = await hashKey(key);
+  const scoped = Boolean(input.expectedSubject && input.expectedOrganizationId);
+  const keyScopeGuard = scoped
+    ? ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        WHERE i.site_id = dinkuskit_plugin_key.site_id AND i.account_subject = ? AND o.organization_id = ?
+          AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
+    : '';
   // Only a plugin's own key from Connect: a key pasted before Connect no longer works (store-connect-no-paste-082).
   const used = await input.db.prepare(`UPDATE dinkuskit_plugin_key SET
       window_count = CASE WHEN window_start = ? THEN window_count + 1 ELSE 1 END,
       window_start = ?, last_used_at = ?
-    WHERE key_hash = ? RETURNING site_id, plugin, window_count`)
-    .bind(minute, minute, now(), hash).first<{ site_id: string; plugin: KeyedPlugin; window_count: number }>();
-  if (!used) return json(401, { error: 'invalid_store_key' });
+    WHERE key_hash = ?${keyScopeGuard} RETURNING site_id, plugin, window_count`)
+    .bind(minute, minute, now(), hash, ...(scoped ? [input.expectedSubject!, input.expectedOrganizationId!] : []))
+    .first<{ site_id: string; plugin: KeyedPlugin; window_count: number }>();
+  if (!used) {
+    if (scoped) {
+      const foreignKey = await input.db.prepare('SELECT 1 AS yes FROM dinkuskit_plugin_key WHERE key_hash = ?').bind(hash).first<{ yes: number }>();
+      if (foreignKey) return json(403, { error: 'owner_unavailable' });
+    }
+    return json(401, { error: 'invalid_store_key' });
+  }
   if (used.window_count > STORE_PASS_LIMIT_PER_MINUTE) return json(429, { error: 'rate_limited' });
   if (used.site_id !== fields.site_id) return json(403, { error: 'site_mismatch' });
   // A plugin's key gets only its plugin's passes; only Commerce's reads checkout settings.
   if (!PLUGIN_KEY_SCOPES[used.plugin].includes(fields.scope as string)) return json(403, { error: 'scope_not_allowed' });
 
+  const storeScopeGuard = scoped
+    ? ` AND i.account_subject = ? AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ? AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)`
+    : '';
   const store = await input.db.prepare(`SELECT i.account_subject, i.site_origin, g.revoked, g.revoked_by,
       ${STORE_ACTIVE} AS store_active
     FROM dinkuskit_store_identity i
     LEFT JOIN dinkuskit_service_grant g ON g.site_id = i.site_id AND g.service = ?
-    WHERE i.site_id = ?`).bind(service?.service ?? '', used.site_id)
+    WHERE i.site_id = ?${storeScopeGuard}`)
+    .bind(service?.service ?? '', used.site_id, ...(scoped ? [input.expectedSubject!, input.expectedOrganizationId!] : []))
     .first<{ account_subject: string; site_origin: string; revoked: number | null; revoked_by: string | null; store_active: number }>();
-  if (!store || Number(store.store_active) !== 1) return json(403, { error: 'store_suspended' });
+  if (!store) return scoped ? json(403, { error: 'owner_unavailable' }) : json(403, { error: 'store_suspended' });
+  if (Number(store.store_active) !== 1) return json(403, { error: 'store_suspended' });
   if (service && store.revoked === 1 && store.revoked_by === 'operator') return json(403, { error: 'service_cut_off' });
   if (service && store.revoked !== 0) return json(403, { error: 'service_not_enabled' });
 

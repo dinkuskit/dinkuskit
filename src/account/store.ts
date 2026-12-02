@@ -255,7 +255,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
   grant?: boolean; key?: { plugin: string; hash: string; createdByUserId: string };
   /** When set (self-hosted pass service), atomically scopes redemption to this sole organization in D1. */
   expectedOrganizationId?: string;
-}): Promise<'ok' | 'already_redeemed' | 'not_approved'> {
+}): Promise<'ok' | 'already_redeemed' | 'expired_token' | 'owner_unavailable' | 'not_approved'> {
   const grant = input.grant ?? true;
   const store = grant
     ? `EXISTS (SELECT 1 FROM dinkuskit_store_identity i JOIN dinkuskit_service_grant g ON g.site_id = i.site_id
@@ -288,6 +288,13 @@ export async function redeemStoreConnection(db: D1Database, input: {
   if ((result?.meta?.changes ?? 0) > 0) return 'ok';
   const row = await loadStoreConnection(db, input.connectionId);
   if (row?.status === 'redeemed') return 'already_redeemed';
+  if (input.expectedOrganizationId) {
+    const countRow = await db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+    if (Number(countRow?.count ?? 0) !== 1 || row?.organizationId !== input.expectedOrganizationId) {
+      return 'owner_unavailable';
+    }
+  }
+  if (row && Date.now() > row.expiresAt) return 'expired_token';
   return 'not_approved';
 }
 export async function listPublicJwks(db: D1Database): Promise<{ keys: JsonWebKey[] }> {

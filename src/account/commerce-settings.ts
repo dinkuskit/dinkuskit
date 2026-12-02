@@ -194,6 +194,9 @@ export async function serveCommerceSettings(input: {
   pass?: PassServiceConfig;
   /** When provided, verifies passes strictly against this active key set instead of all persisted JWKS rows. */
   jwks?: { keys: JsonWebKey[] };
+  /** When set (self-hosted pass service), enforces single-organization authority in SQL. */
+  expectedSubject?: string;
+  expectedOrganizationId?: string;
 }): Promise<Response> {
   const refuse = (status: number, error: string) => answer(status, JSON.stringify({ error }));
   const token = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
@@ -210,11 +213,22 @@ export async function serveCommerceSettings(input: {
   } catch {
     return refuse(401, 'invalid_pass');
   }
+  if (input.expectedSubject && subject !== input.expectedSubject) return refuse(403, 'owner_unavailable');
   // The pass may be up to five minutes old: check the store's business still stands before
   // anything here signs a Payments pass on its behalf.
-  const active = await input.db.prepare(`SELECT ${STORE_ACTIVE} AS active FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?`)
-    .bind(siteId, subject).first<{ active: number }>();
-  if (!active) return refuse(401, 'invalid_pass');
+  const orgFence = input.expectedOrganizationId
+    ? ' AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ? AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1)'
+    : '';
+  const active = await input.db.prepare(`SELECT ${STORE_ACTIVE} AS active FROM dinkuskit_store_identity i WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
+    .bind(siteId, subject, ...(input.expectedOrganizationId ? [input.expectedOrganizationId] : []))
+    .first<{ active: number }>();
+  if (!active) {
+    if (input.expectedOrganizationId) {
+      const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+      if (Number(countRow?.count ?? 0) !== 1) return refuse(403, 'owner_unavailable');
+    }
+    return refuse(401, 'invalid_pass');
+  }
   if (Number(active.active) !== 1) return refuse(403, 'store_suspended');
   const store = (await listStoreSetup(input.db, subject)).find(row => row.siteId === siteId);
   if (!store) return refuse(401, 'invalid_pass');

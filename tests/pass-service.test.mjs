@@ -6,9 +6,11 @@ import Database from 'better-sqlite3';
 import { createLocalJWKSet, decodeJwt, jwtVerify } from 'jose';
 import { checkoutSettingsJson } from '../src/account/commerce-settings.ts';
 import { ACCOUNT_ISSUER, PAYMENTS_ORIGIN } from '../src/account/config.ts';
+import { exchangeStoreConnectionToken } from '../src/account/connect.ts';
 import { createLocalTestKeys, signServicePass } from '../src/account/jwt.ts';
 import { handlePassService } from '../src/account/pass-service.ts';
 import { proofUrlFor } from '../src/account/proof-fetch.ts';
+import { shipDestination, SHIP_SANDBOX_ORIGIN } from '../src/account/ship-recipient.ts';
 
 const STORE = 'https://store.example.test';
 const ISSUER = 'https://passes.example.test';
@@ -16,9 +18,11 @@ const COMMERCE = { client_id: 'dinkus-commerce-emdash', service: 'commerce', cal
 const SELF_HOSTED_COMMERCE_CALLBACK = STORE + COMMERCE.callback;
 const FOREIGN_COMMERCE_CALLBACK = 'https://store.example.test/_emdash/admin/plugins/r_unknown000000001/settings';
 const PAYMENTS = { client_id: 'dinkus-payments-emdash', service: 'payments', callback: '/_emdash/admin/plugins/r_3brsc2on3bu673rn/status' };
+const SHIP = { client_id: 'dinkus-ship-emdash', service: 'ship', callback: '/_emdash/admin/plugins/r_ehdlg5cxkb3ffqvr/shipping' };
 const ALLOWED_PROOF_PATHS = new Set([
   '/_emdash/api/plugins/r_selfhostedcomm01/store-proof',
   '/_emdash/api/plugins/r_3brsc2on3bu673rn/store-proof',
+  '/_emdash/api/plugins/r_ehdlg5cxkb3ffqvr/store-proof',
 ]);
 
 function wrapDb(sqlite) {
@@ -518,5 +522,400 @@ test('an issuer with a path publishes keys only at that path', async () => {
   try {
     assert.equal((await pass.call('/account/.well-known/jwks.json')).status, 200);
     assert.equal((await pass.call('/.well-known/jwks.json')).status, 404);
+  } finally { pass.close(); }
+});
+
+test('security regression 1: owner token stays strictly scoped to pass-owner-org and never takes over a second org in D1', async () => {
+  const pass = await boot();
+  try {
+    // Bootstrap the pass service DB with pass-owner-org via a normal Connect.
+    const commerce = connectBody(COMMERCE);
+    const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
+    pass.remember(started, commerce.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+    })).status, 200);
+
+    // Seed a second business + store in the same D1 database.
+    const now = Math.floor(Date.now() / 1000);
+    pass.sqlite.prepare('INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)').run('second-user', 'Second', 'second@example.test', now, now);
+    pass.sqlite.prepare('INSERT INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').run('second-user', 'second-person', now, now);
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_organization
+      (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
+      VALUES (?, ?, 'active', ?, ?, 'admitted', ?, ?, ?)`).run('second-org', 'Second Business', 'second-user', 'second-business', 'second-user', now, now);
+    pass.sqlite.prepare(`INSERT INTO dinkuskit_membership
+      (organization_id, user_id, role, status, permissions, created_at, updated_at)
+      VALUES (?, ?, 'owner', 'active', '[]', ?, ?)`).run('second-org', 'second-user', now, now);
+    pass.sqlite.prepare('INSERT INTO dinkuskit_user_selection (user_id, organization_id, updated_at) VALUES (?, ?, ?)').run('second-user', 'second-org', now);
+    pass.sqlite.prepare('INSERT INTO dinkuskit_store_identity (site_id, site_origin, account_subject, created_at) VALUES (?, ?, ?, ?)').run('second-site', 'https://second.example.test', 'second-business', now);
+
+    // Ambiguous multi-org DB fails closed even while pass-owner-org is still active.
+    const ambiguous = await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
+      body: JSON.stringify({ site_id: 'second-site', shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
+    });
+    assert.deepEqual([ambiguous.status, await ambiguous.json()], [403, { error: 'owner_unavailable' }]);
+
+    // Disabling pass-owner-org must never fall over to second-org.
+    pass.sqlite.prepare("UPDATE dinkuskit_organization SET status = 'suspended' WHERE organization_id = 'pass-owner-org'").run();
+    pass.sqlite.prepare("UPDATE dinkuskit_account SET disabled = 1 WHERE user_id = 'pass-owner'").run();
+    const takeoverSettings = await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
+      body: JSON.stringify({ site_id: 'second-site', shipping_mode: 'flat', shipping_amount: '9.00', payments_mode: 'live' }),
+    });
+    assert.deepEqual([takeoverSettings.status, await takeoverSettings.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_commerce_settings WHERE site_id = ?').get('second-site').count, 0);
+
+    // A single-org DB whose only org is not pass-owner-org also fails closed (no fallover, no org creation).
+    pass.sqlite.prepare("DELETE FROM dinkuskit_user_selection WHERE user_id = 'pass-owner'").run();
+    pass.sqlite.prepare("DELETE FROM dinkuskit_membership WHERE organization_id = 'pass-owner-org'").run();
+    pass.sqlite.prepare("DELETE FROM dinkuskit_organization WHERE organization_id = 'pass-owner-org'").run();
+    const foreignOrg = await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
+      body: JSON.stringify({ site_id: 'second-site', shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
+    });
+    assert.deepEqual([foreignOrg.status, await foreignOrg.json()], [403, { error: 'owner_unavailable' }]);
+    assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').get().count, 1);
+  } finally { pass.close(); }
+});
+
+test('security regression 2 & 7: preflight JWKS publishes active key immediately and signing-key rotation prunes retired keys from JWKS and trust', async () => {
+  const pass = await boot();
+  try {
+    // Regression 7: before any pass is signed, JWKS immediately includes the active public JWK (never empty + cacheable).
+    const preflightRes = await pass.call('/.well-known/jwks.json');
+    assert.equal(preflightRes.status, 200);
+    assert.equal(preflightRes.headers.get('cache-control'), 'public, max-age=60');
+    const preflightJwks = await preflightRes.json();
+    const initialPrivate = JSON.parse(pass.env.MERCHANT_JWT_PRIVATE_JWK);
+    assert.equal(preflightJwks.keys.length, 1);
+    assert.equal(preflightJwks.keys[0].kid, initialPrivate.kid);
+    assert.equal(preflightJwks.keys[0].d, undefined, 'JWKS must never expose private d parameter');
+
+    // Connect Commerce + Payments, save settings, and mint passes with key 1.
+    const connect = async install => {
+      const body = connectBody(install);
+      const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(body.request) })).json();
+      pass.remember(started, body.request);
+      assert.equal((await pass.call('/api/store-connections/consent', {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+      })).status, 200);
+      return (await pass.call('/api/store-connections/token', {
+        method: 'POST', body: JSON.stringify({ client_id: install.client_id, connection_id: started.connection_id, code_verifier: body.verifier }),
+      })).json();
+    };
+    const commerce = await connect(COMMERCE);
+    await connect(PAYMENTS);
+    assert.equal((await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
+      body: JSON.stringify({ site_id: commerce.site_id, shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
+    })).status, 200);
+
+    const oldSettingsPass = (await (await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${commerce.store_key}` },
+      body: JSON.stringify({ site_id: commerce.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
+    })).json()).access_token;
+    const oldConnPass = (await (await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${commerce.store_key}` },
+      body: JSON.stringify({ site_id: commerce.site_id, scope: 'store:connection', audience: 'dinkuskit' }),
+    })).json()).access_token;
+
+    // Pass signed with key 1 verifies against preflight JWKS and works on both endpoints.
+    await jwtVerify(oldSettingsPass, createLocalJWKSet(preflightJwks), { issuer: ISSUER, audience: 'dinkuskit' });
+    assert.equal((await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${oldSettingsPass}` } })).status, 200);
+    assert.equal((await pass.call('/api/store-connection', { headers: { authorization: `Bearer ${oldConnPass}` } })).status, 200);
+
+    // Regression 2: rotate MERCHANT_JWT_PRIVATE_JWK to a new kid.
+    const nextKeys = await createLocalTestKeys();
+    assert.notEqual(nextKeys.kid, initialPrivate.kid);
+    pass.env.MERCHANT_JWT_PRIVATE_JWK = JSON.stringify(nextKeys.privateJwk);
+
+    // Old-key passes stop verifying immediately on commerce-settings and store-connection.
+    const staleSettings = await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${oldSettingsPass}` } });
+    assert.deepEqual([staleSettings.status, await staleSettings.json()], [401, { error: 'invalid_pass' }]);
+    const staleConn = await pass.call('/api/store-connection', { headers: { authorization: `Bearer ${oldConnPass}` } });
+    assert.deepEqual([staleConn.status, await staleConn.json()], [401, { error: 'invalid_pass' }]);
+
+    // JWKS publishes ONLY the new active key, and retired key rows are pruned from D1.
+    const rotatedJwks = await (await pass.call('/.well-known/jwks.json')).json();
+    assert.deepEqual(rotatedJwks.keys.map(key => key.kid), [nextKeys.kid]);
+    const storedKids = pass.sqlite.prepare('SELECT kid FROM dinkuskit_jwks').all().map(row => row.kid);
+    assert.deepEqual(storedKids, [nextKeys.kid]);
+
+    // A fresh pass forged with the compromised old private key is also rejected.
+    const forged = await signServicePass({
+      subject: 'pass-owner-business', siteId: commerce.site_id, audience: 'dinkuskit', scope: 'commerce:settings',
+      privateJwkJson: JSON.stringify(initialPrivate),
+      pass: { issuer: ISSUER, paymentsOrigin: pass.env.PAYMENTS_ORIGIN, couponsOrigin: pass.env.COUPONS_ORIGIN, shipOrigin: pass.env.SHIP_ORIGIN },
+    });
+    assert.equal(forged.ok, true);
+    const forgedRes = await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${forged.token}` } });
+    assert.deepEqual([forgedRes.status, await forgedRes.json()], [401, { error: 'invalid_pass' }]);
+
+    // Fresh passes minted under the rotated key verify and succeed.
+    const newPass = (await (await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${commerce.store_key}` },
+      body: JSON.stringify({ site_id: commerce.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
+    })).json()).access_token;
+    await jwtVerify(newPass, createLocalJWKSet(rotatedJwks), { issuer: ISSUER, audience: 'dinkuskit' });
+    assert.equal((await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${newPass}` } })).status, 200);
+  } finally { pass.close(); }
+});
+
+test('security regression 3: self-hosted Commerce callback mismatch never falls through to hosted registry IDs', async () => {
+  const pass = await boot();
+  try {
+    const hostedCallbacks = [
+      { origin: 'https://evil.example.com', path: '/_emdash/admin/plugins/r_gshdrqaldna3r7sn/settings' },
+      { origin: 'https://evil.example.com', path: '/_emdash/admin/plugins/r_fjzjvld3ssb4j63o/settings' },
+      { origin: STORE, path: '/_emdash/admin/plugins/r_gshdrqaldna3r7sn/settings' },
+    ];
+    for (const candidate of hostedCallbacks) {
+      const verifier = randomBytes(32).toString('base64url');
+      const body = {
+        protocol_version: 2, client_id: COMMERCE.client_id, service: COMMERCE.service,
+        site_origin: candidate.origin, callback_uri: `${candidate.origin}${candidate.path}`,
+        code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
+      };
+      const started = await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(body) });
+      assert.deepEqual([started.status, await started.json()], [400, { error: 'invalid_callback' }]);
+      const lookedUp = await pass.call('/api/store-connections/lookup', {
+        method: 'POST',
+        body: JSON.stringify({
+          protocol_version: 2, client_id: COMMERCE.client_id, service: COMMERCE.service,
+          site_origin: candidate.origin, callback_uri: `${candidate.origin}${candidate.path}`,
+        }),
+      });
+      assert.deepEqual([lookedUp.status, await lookedUp.json()], [400, { error: 'invalid_callback' }]);
+    }
+    assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_store_connection').get().count, 0);
+
+    // Even when SELF_HOSTED_COMMERCE_CALLBACK is unset, hosted Commerce IDs must still be rejected.
+    pass.env.SELF_HOSTED_COMMERCE_CALLBACK = '';
+    const verifier = randomBytes(32).toString('base64url');
+    const unsetRes = await pass.call('/api/store-connections', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol_version: 2, client_id: COMMERCE.client_id, service: COMMERCE.service,
+        site_origin: 'https://evil.example.com',
+        callback_uri: 'https://evil.example.com/_emdash/admin/plugins/r_gshdrqaldna3r7sn/settings',
+        code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
+      }),
+    });
+    assert.deepEqual([unsetRes.status, await unsetRes.json()], [400, { error: 'invalid_callback' }]);
+  } finally { pass.close(); }
+});
+
+test('security regression 4: PASS_ISSUER with trailing slash or non-canonical form fails closed so signed iss matches verbatim', async () => {
+  const pass = await boot();
+  try {
+    for (const badIssuer of [`${ISSUER}/`, `${ISSUER}/account/`, 'https://PASSES.EXAMPLE.TEST']) {
+      pass.env.PASS_ISSUER = badIssuer;
+      const res = await pass.call('/.well-known/jwks.json');
+      assert.deepEqual([res.status, await res.json()], [503, { error: 'pass_service_not_configured' }], badIssuer);
+    }
+    // Canonical issuer with path succeeds and signs the exact configured string.
+    pass.env.PASS_ISSUER = `${ISSUER}/account`;
+    const commerce = connectBody(COMMERCE);
+    const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
+    pass.remember(started, commerce.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+    })).status, 200);
+    const exchanged = await (await pass.call('/api/store-connections/token', {
+      method: 'POST', body: JSON.stringify({ client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier }),
+    })).json();
+    const traded = await (await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${exchanged.store_key}` },
+      body: JSON.stringify({ site_id: exchanged.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
+    })).json();
+    assert.equal(decodeJwt(traded.access_token).iss, `${ISSUER}/account`);
+  } finally { pass.close(); }
+});
+
+test('security regression 5: readLimited enforces 8192 UTF-8 bytes on streamed bodies without Content-Length and aborts early', async () => {
+  const pass = await boot();
+  try {
+    // Streamed request without Content-Length: abort immediately after > 8192 bytes without draining the full stream.
+    let pulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream({
+      pull(controller) {
+        pulled += 1;
+        if (pulled > 100) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(1024).fill(97));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const streamedReq = new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: stream, duplex: 'half' });
+    assert.equal(streamedReq.headers.get('content-length'), null);
+    const streamedRes = await handlePassService(streamedReq, pass.env);
+    assert.deepEqual([streamedRes.status, await streamedRes.json()], [413, { error: 'request_too_large' }]);
+    assert.equal(cancelled, true, 'oversized stream must be cancelled instead of drained');
+    assert.ok(pulled <= 10, `expected early abort around 9 chunks, got ${pulled}`);
+
+    // Multibyte UTF-8 body: 3000 '€' chars = 3000 UTF-16 code units (<= 8192) but 9000 UTF-8 bytes (> 8192).
+    const multibyte = new TextEncoder().encode(`{"pad":"${'€'.repeat(3000)}"}`);
+    assert.ok(multibyte.byteLength > 8192);
+    const multibyteStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(multibyte);
+        controller.close();
+      },
+    });
+    const multibyteReq = new Request(`${ISSUER}/api/store-connections`, { method: 'POST', body: multibyteStream, duplex: 'half' });
+    const multibyteRes = await handlePassService(multibyteReq, pass.env);
+    assert.deepEqual([multibyteRes.status, await multibyteRes.json()], [413, { error: 'request_too_large' }]);
+
+    // Exact 8192-byte body passes the size check (rejected as invalid_request, not 413).
+    const exactPrefix = '{"pad":"';
+    const exactSuffix = '"}';
+    const exactPayload = `${exactPrefix}${'a'.repeat(8192 - exactPrefix.length - exactSuffix.length)}${exactSuffix}`;
+    assert.equal(Buffer.byteLength(exactPayload, 'utf8'), 8192);
+    const exactRes = await pass.call('/api/store-connections', { method: 'POST', body: exactPayload });
+    assert.equal(exactRes.status, 400);
+  } finally { pass.close(); }
+});
+
+test('security regression 6: empty {} or malformed signing key fails config validation and Commerce token exchange enforces a valid signing key', async () => {
+  const pass = await boot();
+  try {
+    const validKey = pass.env.MERCHANT_JWT_PRIVATE_JWK;
+    for (const badJwk of ['{}', '{"kty":"EC","crv":"P-256","x":"bad","y":"bad","d":"bad","kid":"k1"}', 'not-json']) {
+      pass.env.MERCHANT_JWT_PRIVATE_JWK = badJwk;
+      const res = await pass.call('/.well-known/jwks.json');
+      assert.deepEqual([res.status, await res.json()], [503, { error: 'pass_service_not_configured' }], badJwk);
+    }
+
+    // Restore valid key to create and approve a Commerce connection, then invoke exchangeStoreConnectionToken with {} and undefined.
+    pass.env.MERCHANT_JWT_PRIVATE_JWK = validKey;
+    const commerce = connectBody(COMMERCE);
+    const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
+    pass.remember(started, commerce.request);
+    assert.equal((await pass.call('/api/store-connections/consent', {
+      method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+    })).status, 200);
+
+    const extraRegistered = [{
+      clientId: COMMERCE.client_id, service: 'commerce', exactOrigin: STORE, callbackPath: COMMERCE.callback,
+      proofPath: '/_emdash/api/plugins/r_selfhostedcomm01/store-proof', audience: 'dinkuskit', scope: 'store:key',
+      plugin: 'commerce', grants: false, registersStore: true, turnsOn: false,
+    }];
+    const badExchange = await exchangeStoreConnectionToken({
+      db: pass.env.MERCHANT_DB,
+      body: { client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier },
+      jwtPrivateJwk: '{}',
+      proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
+      extraRegistered,
+    });
+    assert.deepEqual([badExchange.status, await badExchange.json()], [503, { error: 'invalid_signing_key' }]);
+    const missingExchange = await exchangeStoreConnectionToken({
+      db: pass.env.MERCHANT_DB,
+      body: { client_id: COMMERCE.client_id, connection_id: started.connection_id, code_verifier: commerce.verifier },
+      jwtPrivateJwk: undefined,
+      proofFetch: async () => ({ ok: false, reason: 'unused', transport: 'simulation' }),
+      extraRegistered,
+    });
+    assert.deepEqual([missingExchange.status, await missingExchange.json()], [503, { error: 'signing_key_unavailable' }]);
+    // Connection remains approved and no store key was issued or overwritten.
+    assert.equal(
+      pass.sqlite.prepare('SELECT status FROM dinkuskit_store_connection WHERE connection_id = ?').get(started.connection_id).status,
+      'approved',
+    );
+    assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS count FROM dinkuskit_plugin_key').get().count, 0);
+  } finally { pass.close(); }
+});
+
+test('security regression 8: HTML approval and settings pages send anti-clickjacking headers and working same-origin forms', async () => {
+  const pass = await boot();
+  try {
+    const commerce = connectBody(COMMERCE);
+    const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(commerce.request) })).json();
+    pass.remember(started, commerce.request);
+
+    const expectedCsp = "frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+    const connectPage = await pass.call(`/account/connect?connection_id=${started.connection_id}`);
+    assert.equal(connectPage.status, 200);
+    assert.equal(connectPage.headers.get('x-frame-options'), 'DENY');
+    assert.equal(connectPage.headers.get('content-security-policy'), expectedCsp);
+    const connectHtml = await connectPage.text();
+    assert.match(connectHtml, /<form method="post" action="\/account\/connect">/);
+
+    // Form POST works with same-origin action and carries the same clickjacking headers.
+    const approveForm = await pass.call('/account/connect', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ connection_id: started.connection_id, action: 'approve', owner_token: pass.env.PASS_OWNER_TOKEN }).toString(),
+    });
+    assert.equal(approveForm.status, 200);
+    assert.equal(approveForm.headers.get('x-frame-options'), 'DENY');
+    assert.equal(approveForm.headers.get('content-security-policy'), expectedCsp);
+
+    const settingsPage = await pass.call('/account/settings');
+    assert.equal(settingsPage.status, 200);
+    assert.equal(settingsPage.headers.get('x-frame-options'), 'DENY');
+    assert.equal(settingsPage.headers.get('content-security-policy'), expectedCsp);
+    const settingsHtml = await settingsPage.text();
+    assert.match(settingsHtml, /<form method="post" action="\/account\/settings">/);
+  } finally { pass.close(); }
+});
+
+test('security regression 9: self-hosted Ship always uses configured SHIP_ORIGIN and rejects SHIP_SANDBOX_REGISTRATION override', async () => {
+  const pass = await boot();
+  try {
+    // Connect Commerce, Payments, and Ship on self-hosted pass-service.
+    const connect = async install => {
+      const body = connectBody(install);
+      const started = await (await pass.call('/api/store-connections', { method: 'POST', body: JSON.stringify(body.request) })).json();
+      pass.remember(started, body.request);
+      assert.equal((await pass.call('/api/store-connections/consent', {
+        method: 'POST', headers: pass.owner, body: JSON.stringify({ connection_id: started.connection_id, action: 'approve' }),
+      })).status, 200);
+      return (await pass.call('/api/store-connections/token', {
+        method: 'POST', body: JSON.stringify({ client_id: install.client_id, connection_id: started.connection_id, code_verifier: body.verifier }),
+      })).json();
+    };
+    const commerce = await connect(COMMERCE);
+    await connect(PAYMENTS);
+    await connect(SHIP);
+    assert.equal((await pass.call('/api/commerce-settings', {
+      method: 'POST', headers: { ...pass.owner, 'content-type': 'application/json' },
+      body: JSON.stringify({ site_id: commerce.site_id, shipping_mode: 'free', shipping_amount: '', payments_mode: 'test' }),
+    })).status, 200);
+    const traded = await (await pass.call('/api/store-passes', {
+      method: 'POST', headers: { authorization: `Bearer ${commerce.store_key}` },
+      body: JSON.stringify({ site_id: commerce.site_id, scope: 'commerce:settings', audience: 'dinkuskit' }),
+    })).json();
+    const doc = JSON.parse(await (await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${traded.access_token}` } })).text());
+    assert.deepEqual(doc.ship, { origin: 'https://ship.example.test', audience: 'dinkus-ship' });
+
+    // Setting hosted SHIP_SANDBOX_REGISTRATION on self-hosted pass-service fails closed.
+    pass.env.SHIP_SANDBOX_REGISTRATION = JSON.stringify({ siteId: commerce.site_id, generation: 'gen-1' });
+    const blocked = await pass.call('/api/commerce-settings', { headers: { authorization: `Bearer ${traded.access_token}` } });
+    assert.deepEqual([blocked.status, await blocked.json()], [503, { error: 'pass_service_not_configured' }]);
+
+    // Even direct checkoutSettingsJson / shipDestination with self-hosted pass config honors SHIP_ORIGIN, never ship.sm0ky.dev.
+    const selfHostedDoc = JSON.parse(checkoutSettingsJson({
+      siteId: commerce.site_id, siteOrigin: STORE,
+      binding: { providerId: 'stripe', bindingRef: 'bind_test', stripeAccountId: 'acct_teststore', ready: true },
+      settings: { shippingMode: 'free', shippingMinor: 0, shippingRevision: 1, live: false },
+      coupons: false, ship: true,
+      registration: { siteId: commerce.site_id, generation: 'gen-1' },
+      pass: { issuer: ISSUER, paymentsOrigin: pass.env.PAYMENTS_ORIGIN, couponsOrigin: pass.env.COUPONS_ORIGIN, shipOrigin: 'https://ship.example.test' },
+    }));
+    assert.deepEqual(selfHostedDoc.ship, { origin: 'https://ship.example.test', audience: 'dinkus-ship' });
+    assert.deepEqual(
+      shipDestination({ recipient: 'ship-sandbox', generation: 'gen-1', mode: 'test' }, 'https://ship.example.test'),
+      { origin: 'https://ship.example.test', audience: 'dinkus-ship' },
+    );
+    assert.equal(
+      shipDestination({ recipient: 'ship-sandbox', generation: 'gen-1', mode: 'test' }).origin,
+      SHIP_SANDBOX_ORIGIN,
+    );
   } finally { pass.close(); }
 });

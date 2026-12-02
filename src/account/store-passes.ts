@@ -111,12 +111,17 @@ export async function cancelPluginKey(input: { db: D1Database; authorization: st
  * page can say so without the owner leaving EmDash. The pass names the key that traded for
  * it, and reads nothing once that key is cancelled, disconnected or replaced.
  */
-export async function serveStoreConnection(input: { db: D1Database; authorization: string | null; pass?: PassServiceConfig }): Promise<Response> {
+export async function serveStoreConnection(input: {
+  db: D1Database; authorization: string | null; pass?: PassServiceConfig;
+  /** When provided, verifies passes strictly against this active key set instead of all persisted JWKS rows. */
+  jwks?: { keys: JsonWebKey[] };
+}): Promise<Response> {
   const token = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!token) return json(401, { error: 'invalid_pass' });
   let siteId: string, subject: string, plugin: KeyedPlugin, ref: string;
   try {
-    const { payload } = await jwtVerify(token, createLocalJWKSet(await listPublicJwks(input.db) as Parameters<typeof createLocalJWKSet>[0]), {
+    const jwks = input.jwks ?? await listPublicJwks(input.db);
+    const { payload } = await jwtVerify(token, createLocalJWKSet(jwks as Parameters<typeof createLocalJWKSet>[0]), {
       issuer: input.pass?.issuer ?? HOSTED_PASS_CONFIG.issuer, audience: STORE_CONNECTION_PASS.audience, algorithms: ['ES256'], requiredClaims: ['exp', 'iat', 'sub'],
     });
     if (typeof payload.scope !== 'string' || !payload.scope.split(' ').includes(STORE_CONNECTION_PASS.scope) || typeof payload.site_id !== 'string') throw new Error('scope');
@@ -217,7 +222,9 @@ export async function issueStorePass(input: {
   const fields = body as Record<string, unknown>;
   if (typeof fields.site_id !== 'string') return json(400, { error: 'invalid_request' });
   const isolated = fields.audience === SHIP_SANDBOX_AUDIENCE;
-  const recipient = shipRecipient(fields.site_id, input.registration);
+  const selfHosted = input.pass !== undefined
+    && (input.pass.shipOrigin !== HOSTED_PASS_CONFIG.shipOrigin || input.pass.issuer !== HOSTED_PASS_CONFIG.issuer);
+  const recipient = selfHosted ? null : shipRecipient(fields.site_id, input.registration);
   const expectedKeys = isolated ? 'audience,generation,scope,site_id' : 'audience,scope,site_id';
   if (Object.keys(fields).sort().join(',') !== expectedKeys) return json(400, { error: 'invalid_request' });
   if (isolated && (!recipient || fields.generation !== recipient.generation || fields.scope !== 'ship:orders')) return json(403, { error: 'ship_recipient_mismatch' });

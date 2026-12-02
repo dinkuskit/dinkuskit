@@ -1,8 +1,9 @@
 import {
   PROOF_FETCH_MAX_BYTES,
   PROOF_FETCH_TIMEOUT_MS,
-  registeredInstallation,
+  resolveRegisteredInstallation,
   type RegisteredStoreService,
+  type StoreService,
 } from './config.ts';
 
 export type StoreProofReceipt = {
@@ -29,8 +30,10 @@ export type ProofFetchInput = {
   service: string;
   /** The connection's stored callback; it picks the installation whose proof path is read. */
   callbackUri: string;
-  /** Additional registered installations, checked before the static allowlist. */
+  /** Additional/overriding registered installations, checked instead of hosted entries for the same (clientId, service). */
   extraRegistered?: readonly RegisteredStoreService[];
+  /** Services whose hosted registry entries are disabled. */
+  disableHostedServices?: readonly StoreService[];
 };
 
 export type ProofFetchFn = (input: ProofFetchInput) => Promise<ProofFetchResult>;
@@ -91,20 +94,16 @@ export function parseCanonicalSiteOrigin(input: string, options: { allowExactOri
   return { ok: true, origin: url.origin };
 }
 
-function findInstallation(
-  clientId: string, service: string, siteOrigin: string, callbackUri: string, extra?: readonly RegisteredStoreService[],
-): RegisteredStoreService | null {
-  if (extra) {
-    const found = extra.find(item => item.clientId === clientId && item.service === service
-      && (item.exactOrigin === undefined || item.exactOrigin === siteOrigin)
-      && `${siteOrigin}${item.callbackPath}` === callbackUri) ?? null;
-    if (found) return found;
-  }
-  return registeredInstallation(clientId, service, siteOrigin, callbackUri);
-}
-
-export function proofUrlFor(siteOrigin: string, connectionId: string, clientId: string, service: string, callbackUri: string, extra?: readonly RegisteredStoreService[]): URL {
-  const registered = findInstallation(clientId, service, siteOrigin, callbackUri, extra);
+export function proofUrlFor(
+  siteOrigin: string,
+  connectionId: string,
+  clientId: string,
+  service: string,
+  callbackUri: string,
+  extra?: readonly RegisteredStoreService[],
+  disableHostedServices?: readonly StoreService[],
+): URL {
+  const registered = resolveRegisteredInstallation(clientId, service, siteOrigin, callbackUri, { extraRegistered: extra, disableHostedServices });
   if (!registered) throw new Error('unregistered_service');
   const url = new URL(registered.proofPath, `${siteOrigin}/`);
   url.search = '';
@@ -139,9 +138,12 @@ function asReceipt(value: unknown): StoreProofReceipt | null {
 export async function fetchStoreProofReceipt(input: Parameters<ProofFetchFn>[0]): Promise<ProofFetchResult> {
   const origin = parseCanonicalSiteOrigin(input.siteOrigin);
   if (!origin.ok) return { ok: false, reason: origin.reason, transport: 'production-fetch' };
-  const registered = findInstallation(input.clientId, input.service, origin.origin, input.callbackUri, input.extraRegistered);
+  const registered = resolveRegisteredInstallation(input.clientId, input.service, origin.origin, input.callbackUri, {
+    extraRegistered: input.extraRegistered,
+    disableHostedServices: input.disableHostedServices,
+  });
   if (!registered) return { ok: false, reason: 'unregistered_service', transport: 'production-fetch' };
-  const url = proofUrlFor(origin.origin, input.connectionId, input.clientId, input.service, input.callbackUri, input.extraRegistered);
+  const url = proofUrlFor(origin.origin, input.connectionId, input.clientId, input.service, input.callbackUri, input.extraRegistered, input.disableHostedServices);
   if (url.username || url.password) return { ok: false, reason: 'invalid_proof_url', transport: 'production-fetch' };
   if (url.pathname !== registered.proofPath) return { ok: false, reason: 'invalid_proof_path', transport: 'production-fetch' };
   if ([...url.searchParams.keys()].join(',') !== 'connection_id') {

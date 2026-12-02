@@ -1,7 +1,7 @@
 import {
   ACCOUNT_ISSUER, CONNECTION_MAX_LIFETIME_MS, STORE_CONNECTION_PROTOCOL_VERSION,
-  TOKEN_TTL_MAX_SECONDS, TOKEN_TTL_SECONDS, isRegisteredClient, registeredInstallation,
-  type RegisteredStoreService,
+  TOKEN_TTL_MAX_SECONDS, TOKEN_TTL_SECONDS, isRegisteredClient, resolveRegisteredInstallation,
+  type RegisteredStoreService, type StoreService,
 } from './config.ts';
 import {
   approveConnectionAndBind, commerceConnected, denyOwnedStoreConnection, insertStoreConnection, loadActiveBinding,
@@ -9,7 +9,7 @@ import {
   type StoreConnection,
 } from './store.ts';
 import { compareProofReceipt, parseCanonicalSiteOrigin, type ProofFetchFn, type StoreProofReceipt } from './proof-fetch.ts';
-import { prepareServiceAccess } from './jwt.ts';
+import { prepareServiceAccess, validateSigningKey } from './jwt.ts';
 import type { PassServiceConfig } from './pass-config.ts';
 import { hashKey, newStoreKey } from './store-passes.ts';
 import type { ResolvedMerchant } from './session.ts';
@@ -24,15 +24,17 @@ const randomId = () => crypto.randomUUID();
 const isChallenge = (value: string) => /^[A-Za-z0-9_-]{43,128}$/.test(value);
 
 function findRegistered(
-  clientId: unknown, service: unknown, siteOrigin: string, callbackUri: unknown, extra?: readonly RegisteredStoreService[],
+  clientId: unknown,
+  service: unknown,
+  siteOrigin: string,
+  callbackUri: unknown,
+  extra?: readonly RegisteredStoreService[],
+  disableHostedServices?: readonly StoreService[],
 ): RegisteredStoreService | null {
-  if (extra) {
-    const found = extra.find(item => item.clientId === clientId && item.service === service
-      && (item.exactOrigin === undefined || item.exactOrigin === siteOrigin)
-      && `${siteOrigin}${item.callbackPath}` === callbackUri) ?? null;
-    if (found) return found;
-  }
-  return registeredInstallation(clientId, service, siteOrigin, callbackUri);
+  return resolveRegisteredInstallation(clientId, service, siteOrigin, callbackUri, {
+    extraRegistered: extra,
+    disableHostedServices,
+  });
 }
 
 function isClientWithExtra(clientId: unknown, service: unknown, extra?: readonly RegisteredStoreService[]): boolean {
@@ -47,7 +49,12 @@ export function verificationUri(baseUrl: string, connectionId: string): string {
   return `${baseUrl.replace(/\/$/, '')}/account/connect?connection_id=${encodeURIComponent(connectionId)}`;
 }
 
-export async function startStoreConnection(db: D1Database, body: unknown, baseUrl: string, options: { allowExactOrigin?: string; extraRegistered?: readonly RegisteredStoreService[] } = {}): Promise<Response> {
+export async function startStoreConnection(
+  db: D1Database,
+  body: unknown,
+  baseUrl: string,
+  options: { allowExactOrigin?: string; extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[] } = {},
+): Promise<Response> {
   if (!body || typeof body !== 'object') return json(400, { error: 'invalid_request' });
   const input = body as Record<string, unknown>;
   if (Object.prototype.hasOwnProperty.call(input, 'site_id')) return json(400, { error: 'site_id_not_allowed' });
@@ -58,7 +65,7 @@ export async function startStoreConnection(db: D1Database, body: unknown, baseUr
   const origin = parseCanonicalSiteOrigin(input.site_origin, options);
   if (!origin.ok) return json(400, { error: origin.reason });
   if (options.allowExactOrigin && origin.origin !== options.allowExactOrigin) return json(400, { error: 'test_origin_not_admitted' });
-  const registered = findRegistered(input.client_id, input.service, origin.origin, input.callback_uri, options.extraRegistered);
+  const registered = findRegistered(input.client_id, input.service, origin.origin, input.callback_uri, options.extraRegistered, options.disableHostedServices);
   if (!registered) return json(400, { error: 'invalid_callback' });
   const expectedCallback = `${origin.origin}${registered.callbackPath}`;
   const existing = await db.prepare('SELECT site_id FROM dinkuskit_store_identity WHERE site_origin = ?').bind(origin.origin).first<{ site_id: string }>();
@@ -81,7 +88,8 @@ export async function startStoreConnection(db: D1Database, body: unknown, baseUr
 }
 
 export async function exchangeStoreConnectionToken(input: {
-  db: D1Database; body: unknown; jwtPrivateJwk?: string; proofFetch?: ProofFetchFn; pass?: PassServiceConfig; extraRegistered?: readonly RegisteredStoreService[];
+  db: D1Database; body: unknown; jwtPrivateJwk?: string; proofFetch?: ProofFetchFn; pass?: PassServiceConfig;
+  extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[];
 }): Promise<Response> {
   if (!input.proofFetch) return json(503, { error: 'integration_unavailable' });
   if (!input.body || typeof input.body !== 'object') return json(400, { error: 'invalid_request' });
@@ -89,7 +97,7 @@ export async function exchangeStoreConnectionToken(input: {
   if (typeof body.client_id !== 'string' || typeof body.connection_id !== 'string' || typeof body.code_verifier !== 'string') return json(400, { error: 'invalid_request' });
   const connection = await loadStoreConnection(input.db, body.connection_id);
   if (!connection) return json(400, { error: 'invalid_grant' });
-  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered);
+  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
   if (connection.protocolVersion !== STORE_CONNECTION_PROTOCOL_VERSION) return json(400, { error: 'unsupported_protocol' });
   if (!registered || body.client_id !== connection.clientId) return json(400, { error: 'invalid_client' });
   if (Date.now() > connection.expiresAt) return json(400, { error: 'expired_token' });
@@ -113,6 +121,10 @@ export async function exchangeStoreConnectionToken(input: {
     ? await prepareServiceAccess({ subject: connection.accountSubject, siteId: connection.siteId, service: registered.service, privateJwkJson: input.jwtPrivateJwk, ttlSeconds: TOKEN_TTL_SECONDS, pass: input.pass })
     : null;
   if (prepared && !prepared.ok) return json(503, { error: prepared.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
+  if (!registered.grants) {
+    const validated = await validateSigningKey(input.jwtPrivateJwk);
+    if (!validated.ok) return json(503, { error: validated.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
+  }
   // The plugin's own store key goes back once, in this answer, and is never shown to anyone.
   const storeKey = registered.plugin ? newStoreKey() : null;
   const redeemed = await redeemStoreConnection(input.db, {
@@ -131,6 +143,7 @@ export async function exchangeStoreConnectionToken(input: {
 export async function consentStoreConnection(input: {
   db: D1Database; merchant: ResolvedMerchant; organizationId: string; connectionId: string;
   action: 'approve' | 'deny'; proofFetch?: ProofFetchFn; extraRegistered?: readonly RegisteredStoreService[];
+  disableHostedServices?: readonly StoreService[];
 }): Promise<{ ok: true; redirect: string } | { ok: false; reason: string; status: number }> {
   const membership = await authorizeOrganization(input.db, input.merchant.userId, input.organizationId);
   if (!membership || membership.role !== 'owner' || membership.admissionStatus === 'pending_operator') return { ok: false, reason: 'organization_forbidden', status: 403 };
@@ -145,7 +158,11 @@ export async function consentStoreConnection(input: {
     return { ok: true, redirect: connection.callbackUri };
   }
   if (!input.proofFetch) return { ok: false, reason: 'integration_unavailable', status: 503 };
-  const proof = await input.proofFetch({ siteOrigin: connection.siteOrigin, connectionId: connection.connectionId, clientId: connection.clientId, service: connection.service, callbackUri: connection.callbackUri, extraRegistered: input.extraRegistered });
+  const proof = await input.proofFetch({
+    siteOrigin: connection.siteOrigin, connectionId: connection.connectionId, clientId: connection.clientId,
+    service: connection.service, callbackUri: connection.callbackUri,
+    extraRegistered: input.extraRegistered, disableHostedServices: input.disableHostedServices,
+  });
   if (!proof.ok) return { ok: false, reason: proof.reason, status: 403 };
   const expected: StoreProofReceipt = {
     version: 2, connection_id: connection.connectionId, challenge: connection.challenge,
@@ -156,7 +173,7 @@ export async function consentStoreConnection(input: {
   if (mismatch) return { ok: false, reason: mismatch, status: 403 };
   if (proof.receipt.expires_at > Date.now() + CONNECTION_MAX_LIFETIME_MS) return { ok: false, reason: 'proof_expires_too_far', status: 403 };
   if (Date.now() > connection.expiresAt) return { ok: false, reason: 'expired_token', status: 400 };
-  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered);
+  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
   if (!registered) return { ok: false, reason: 'invalid_client', status: 400 };
   const approved = await approveConnectionAndBind(input.db, {
     connectionId: connection.connectionId, subject: membership.authoritySubject, organizationId: input.organizationId,
@@ -210,7 +227,11 @@ export async function joinableStore(db: D1Database, siteOrigin: string, register
  * Body: protocol_version 2, client_id, service, site_origin, callback_uri. It names nothing
  * about the business; the plugin learns that only after it has its own key.
  */
-export async function lookupStoreConnection(db: D1Database, body: unknown, options: { allowExactOrigin?: string; extraRegistered?: readonly RegisteredStoreService[] } = {}): Promise<Response> {
+export async function lookupStoreConnection(
+  db: D1Database,
+  body: unknown,
+  options: { allowExactOrigin?: string; extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[] } = {},
+): Promise<Response> {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return json(400, { error: 'invalid_request' });
   const input = body as Record<string, unknown>;
   if (input.protocol_version !== STORE_CONNECTION_PROTOCOL_VERSION) return json(400, { error: 'unsupported_protocol' });
@@ -219,7 +240,7 @@ export async function lookupStoreConnection(db: D1Database, body: unknown, optio
   const origin = parseCanonicalSiteOrigin(input.site_origin, options);
   if (!origin.ok) return json(400, { error: origin.reason });
   if (options.allowExactOrigin && origin.origin !== options.allowExactOrigin) return json(400, { error: 'test_origin_not_admitted' });
-  const registered = findRegistered(input.client_id, input.service, origin.origin, input.callback_uri, options.extraRegistered);
+  const registered = findRegistered(input.client_id, input.service, origin.origin, input.callback_uri, options.extraRegistered, options.disableHostedServices);
   if (!registered) return json(400, { error: 'invalid_callback' });
   const joinable = await joinableStore(db, origin.origin, registered);
   return json(200, { finish_setup: joinable.ok });
@@ -236,7 +257,7 @@ const PLUGIN_NAMES: Record<string, string> = { commerce: 'Dinkus Commerce', paym
  */
 export async function finishStoreSetup(input: {
   db: D1Database; body: unknown; jwtPrivateJwk?: string; proofFetch?: ProofFetchFn; noticeEmail?: MerchantEmailBinding; baseUrl: string;
-  pass?: PassServiceConfig; extraRegistered?: readonly RegisteredStoreService[];
+  pass?: PassServiceConfig; extraRegistered?: readonly RegisteredStoreService[]; disableHostedServices?: readonly StoreService[];
 }): Promise<Response> {
   if (!input.proofFetch) return json(503, { error: 'integration_unavailable' });
   if (!input.body || typeof input.body !== 'object' || Array.isArray(input.body)) return json(400, { error: 'invalid_request' });
@@ -245,7 +266,7 @@ export async function finishStoreSetup(input: {
   const connection = await loadStoreConnection(input.db, body.connection_id);
   if (!connection) return json(400, { error: 'invalid_grant' });
   if (connection.protocolVersion !== STORE_CONNECTION_PROTOCOL_VERSION) return json(400, { error: 'unsupported_protocol' });
-  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered);
+  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
   if (!registered || body.client_id !== connection.clientId) return json(400, { error: 'invalid_client' });
   if (Date.now() > connection.expiresAt) return json(400, { error: 'expired_token' });
   // The verifier first: only the plugin that started this connection may finish it.
@@ -255,7 +276,11 @@ export async function finishStoreSetup(input: {
   if (!joinable.ok) return json(409, { error: joinable.reason });
   const store = joinable.store;
   if (store.siteId !== connection.siteId) return json(409, { error: 'owner_approval_required' });
-  const proof = await input.proofFetch({ siteOrigin: connection.siteOrigin, connectionId: connection.connectionId, clientId: connection.clientId, service: connection.service, callbackUri: connection.callbackUri, extraRegistered: input.extraRegistered });
+  const proof = await input.proofFetch({
+    siteOrigin: connection.siteOrigin, connectionId: connection.connectionId, clientId: connection.clientId,
+    service: connection.service, callbackUri: connection.callbackUri,
+    extraRegistered: input.extraRegistered, disableHostedServices: input.disableHostedServices,
+  });
   if (!proof.ok) return json(403, { error: proof.reason });
   const mismatch = compareProofReceipt(proof.receipt, {
     version: 2, connection_id: connection.connectionId, challenge: connection.challenge,
@@ -264,6 +289,8 @@ export async function finishStoreSetup(input: {
   });
   if (mismatch) return json(403, { error: mismatch });
   if (proof.receipt.expires_at > Date.now() + CONNECTION_MAX_LIFETIME_MS) return json(403, { error: 'proof_expires_too_far' });
+  const validatedKey = await validateSigningKey(input.jwtPrivateJwk);
+  if (!validatedKey.ok) return json(503, { error: validatedKey.reason === 'missing' ? 'signing_key_unavailable' : 'invalid_signing_key' });
   const approved = await approveConnectionAndBind(input.db, {
     connectionId: connection.connectionId, subject: store.subject, organizationId: store.organizationId, actorUserId: store.ownerUserId,
     siteId: connection.siteId, siteOrigin: connection.siteOrigin, service: connection.service,
@@ -275,7 +302,10 @@ export async function finishStoreSetup(input: {
     const after = await loadStoreConnection(input.db, connection.connectionId);
     return json(409, { error: after?.status === 'pending' ? 'owner_approval_required' : approved.reason });
   }
-  const answer = await exchangeStoreConnectionToken({ db: input.db, body, jwtPrivateJwk: input.jwtPrivateJwk, proofFetch: input.proofFetch, pass: input.pass, extraRegistered: input.extraRegistered });
+  const answer = await exchangeStoreConnectionToken({
+    db: input.db, body, jwtPrivateJwk: input.jwtPrivateJwk, proofFetch: input.proofFetch, pass: input.pass,
+    extraRegistered: input.extraRegistered, disableHostedServices: input.disableHostedServices,
+  });
   if (answer.ok && store.ownerEmail && input.noticeEmail) {
     const name = PLUGIN_NAMES[registered.plugin!] ?? registered.plugin!;
     const stores = `${input.baseUrl.replace(/\/$/, '')}/account/sites`;

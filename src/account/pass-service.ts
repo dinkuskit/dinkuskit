@@ -7,9 +7,8 @@ import { canonicalAccountId } from './identity.ts';
 import { passJwksPath, readPassServiceRuntime, type PassServiceEnv, type PassServiceRuntime } from './pass-config.ts';
 import { fetchStoreProofReceipt, type ProofFetchFn } from './proof-fetch.ts';
 import { applyPendingMerchantMigrations } from './migrate.ts';
-import { shipRecipient } from './ship-recipient.ts';
 import type { ResolvedMerchant } from './session.ts';
-import { loadStoreConnection, listPublicJwks } from './store.ts';
+import { loadStoreConnection, syncActivePublicJwk } from './store.ts';
 import { cancelPluginKey, issueStorePass, serveStoreConnection } from './store-passes.ts';
 
 /**
@@ -22,14 +21,26 @@ export type PassServiceDeps = {
   fetchStatus?: (input: { url: string; token: string; siteId: string }) => Promise<{ status: number; body: unknown }>;
 };
 
+const MAX_REQUEST_BYTES = 8192;
+const PASS_OWNER_USER_ID = 'pass-owner';
+const PASS_OWNER_ORG_ID = 'pass-owner-org';
+const PASS_OWNER_PERSON_SUBJECT = 'pass-owner-person';
+const PASS_OWNER_ORG_SUBJECT = 'pass-owner-business';
+
 const migrated = new WeakSet<D1Database>();
+const syncedPublicJwk = new WeakMap<D1Database, string>();
 const json = (status: number, body: unknown, extra: Record<string, string> = {}) => new Response(JSON.stringify(body), {
   status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...extra },
 });
 const html = (status: number, body: string) => new Response(body, {
   status,
   headers: {
-    'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff',
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'content-security-policy': "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
   },
 });
 
@@ -50,11 +61,40 @@ function bearer(request: Request): string | null {
 }
 
 async function readLimited(request: Request): Promise<{ ok: true; text: string } | { ok: false; response: Response }> {
-  const claimed = Number(request.headers.get('content-length') ?? '0');
-  if (Number.isFinite(claimed) && claimed > 8192) return { ok: false, response: json(413, { error: 'request_too_large' }) };
-  const text = await request.text();
-  if (text.length > 8192) return { ok: false, response: json(413, { error: 'request_too_large' }) };
-  return { ok: true, text };
+  const contentLength = request.headers.get('content-length');
+  if (contentLength !== null) {
+    const claimed = Number(contentLength);
+    if (Number.isFinite(claimed) && claimed > MAX_REQUEST_BYTES) {
+      await request.body?.cancel().catch(() => undefined);
+      return { ok: false, response: json(413, { error: 'request_too_large' }) };
+    }
+  }
+  if (!request.body) return { ok: true, text: '' };
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > MAX_REQUEST_BYTES) {
+        await reader.cancel('request_too_large').catch(() => undefined);
+        return { ok: false, response: json(413, { error: 'request_too_large' }) };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(combined) };
 }
 
 type PassOwner = { userId: string; email: string; subject: string; organizationId: string };
@@ -66,35 +106,45 @@ function merchantFrom(owner: PassOwner, issuer: string): ResolvedMerchant {
   };
 }
 
+async function organizationCount(db: D1Database): Promise<number> {
+  const row = await db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+  return Number(row?.count ?? 0);
+}
+
 async function selectOwner(db: D1Database): Promise<PassOwner | null> {
+  // Strictly scoped to the dedicated single pass-service organization; never fall over to another org.
+  if (await organizationCount(db) !== 1) return null;
   const row = await db.prepare(`SELECT o.organization_id, o.owner_user_id, o.authority_subject, u.email
     FROM dinkuskit_organization o
     JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
     JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+    JOIN dinkuskit_user_selection s ON s.user_id = o.owner_user_id AND s.organization_id = o.organization_id
     JOIN "user" u ON u.id = o.owner_user_id
-    WHERE o.status = 'active' AND o.admission_status <> 'pending_operator'
-      AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0
-    ORDER BY o.created_at, o.organization_id LIMIT 1`)
+    WHERE o.organization_id = ? AND o.owner_user_id = ? AND o.authority_subject = ?
+      AND o.status = 'active' AND o.admission_status <> 'pending_operator'
+      AND m.role = 'owner' AND m.status = 'active' AND a.disabled = 0`)
+    .bind(PASS_OWNER_ORG_ID, PASS_OWNER_USER_ID, PASS_OWNER_ORG_SUBJECT)
     .first<{ organization_id: string; owner_user_id: string; authority_subject: string; email: string }>();
   return row ? { userId: row.owner_user_id, email: row.email, subject: row.authority_subject, organizationId: row.organization_id } : null;
 }
 
-/** One business for this database. Created on the first approval when the database has none. */
+/** One dedicated business for this database. Created only when the database has no organizations yet. */
 async function ensureOwner(db: D1Database, email: string): Promise<PassOwner | null> {
-  const existing = await selectOwner(db);
-  if (existing) return existing;
+  const count = await organizationCount(db);
+  if (count === 1) return selectOwner(db);
+  if (count > 1) return null;
   const now = Math.floor(Date.now() / 1000);
   try {
     await db.batch([
-      db.prepare('INSERT OR IGNORE INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (\'pass-owner\', \'Owner\', ?, 1, ?, ?)').bind(email, now, now),
-      db.prepare('INSERT OR IGNORE INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (\'pass-owner\', \'pass-owner-person\', 0, ?, ?)').bind(now, now),
+      db.prepare('INSERT OR IGNORE INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, \'Owner\', ?, 1, ?, ?)').bind(PASS_OWNER_USER_ID, email, now, now),
+      db.prepare('INSERT OR IGNORE INTO dinkuskit_account (user_id, subject, disabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)').bind(PASS_OWNER_USER_ID, PASS_OWNER_PERSON_SUBJECT, now, now),
       db.prepare(`INSERT OR IGNORE INTO dinkuskit_organization
         (organization_id, name, status, owner_user_id, authority_subject, admission_status, created_by_user_id, created_at, updated_at)
-        VALUES ('pass-owner-org', ?, 'active', 'pass-owner', 'pass-owner-business', 'admitted', 'pass-owner', ?, ?)`).bind(DEFAULT_ORGANIZATION_NAME, now, now),
+        VALUES (?, ?, 'active', ?, ?, 'admitted', ?, ?, ?)`).bind(PASS_OWNER_ORG_ID, DEFAULT_ORGANIZATION_NAME, PASS_OWNER_USER_ID, PASS_OWNER_ORG_SUBJECT, PASS_OWNER_USER_ID, now, now),
       db.prepare(`INSERT OR IGNORE INTO dinkuskit_membership
         (organization_id, user_id, role, status, permissions, created_at, updated_at)
-        VALUES ('pass-owner-org', 'pass-owner', 'owner', 'active', '[]', ?, ?)`).bind(now, now),
-      db.prepare('INSERT OR IGNORE INTO dinkuskit_user_selection (user_id, organization_id, updated_at) VALUES (\'pass-owner\', \'pass-owner-org\', ?)').bind(now),
+        VALUES (?, ?, 'owner', 'active', '[]', ?, ?)`).bind(PASS_OWNER_ORG_ID, PASS_OWNER_USER_ID, now, now),
+      db.prepare('INSERT OR IGNORE INTO dinkuskit_user_selection (user_id, organization_id, updated_at) VALUES (?, ?, ?)').bind(PASS_OWNER_USER_ID, PASS_OWNER_ORG_ID, now),
     ]);
   } catch {
     return null;
@@ -174,11 +224,10 @@ function settingsFromRecord(value: Record<string, unknown>, amountRequired: bool
   };
 }
 
-function parseChoices(body: SettingsBody, registration: PassServiceRuntime['registration']): { ok: true; choices: CommerceChoices } | { ok: false; error: string } {
+function parseChoices(body: SettingsBody): { ok: true; choices: CommerceChoices } | { ok: false; error: string } {
   if ((body.shipping_mode !== 'free' && body.shipping_mode !== 'flat') || (body.payments_mode !== 'test' && body.payments_mode !== 'live')) return { ok: false, error: 'invalid_settings' };
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(body.site_id)) return { ok: false, error: 'invalid_request' };
   const live = body.payments_mode === 'live';
-  if (shipRecipient(body.site_id, registration) && live) return { ok: false, error: 'ship_test_required' };
   const shippingMinor = body.shipping_mode === 'flat' ? dollarsToMinor(body.shipping_amount) : 0;
   if (shippingMinor === null) return { ok: false, error: 'invalid_amount' };
   const freeOverText = body.shipping_mode === 'flat' ? body.shipping_free_over.trim() : '';
@@ -188,7 +237,7 @@ function parseChoices(body: SettingsBody, registration: PassServiceRuntime['regi
 }
 
 async function saveOwnedSettings(runtime: PassServiceRuntime, owner: PassOwner, body: SettingsBody): Promise<{ ok: true; revision: number } | { ok: false; status: number; error: string }> {
-  const parsed = parseChoices(body, runtime.registration);
+  const parsed = parseChoices(body);
   if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
   const saved = await saveCommerceSettings(runtime.db, {
     subject: owner.subject, siteId: body.site_id, organizationId: owner.organizationId, actorUserId: owner.userId, choices: parsed.choices,
@@ -264,7 +313,8 @@ async function postConsent(request: Request, runtime: PassServiceRuntime, deps: 
   if (!owner) return fromForm ? html(403, 'This pass service has no owner yet.') : json(403, { error: 'owner_unavailable' });
   const decided = await consentStoreConnection({
     db: runtime.db, merchant: merchantFrom(owner, runtime.config.issuer), organizationId: owner.organizationId,
-    connectionId, action, proofFetch: deps.proofFetch ?? fetchStoreProofReceipt, extraRegistered: runtime.extraRegistered,
+    connectionId, action, proofFetch: deps.proofFetch ?? fetchStoreProofReceipt,
+    extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
   });
   if (!decided.ok) return fromForm ? html(decided.status, 'The connection was not changed.') : json(decided.status, { error: decided.reason });
   if (fromForm) {
@@ -282,18 +332,27 @@ async function postJson(request: Request): Promise<{ ok: true; value: unknown } 
 }
 
 export async function handlePassService(request: Request, env: PassServiceEnv, deps: PassServiceDeps = {}): Promise<Response> {
-  const runtime = readPassServiceRuntime(env);
+  const runtime = await readPassServiceRuntime(env);
   if (!runtime) return json(503, { error: 'pass_service_not_configured' });
   if (!migrated.has(runtime.db)) {
     await applyPendingMerchantMigrations(runtime.db);
     migrated.add(runtime.db);
   }
+  const activePublicJwkKey = JSON.stringify(runtime.signingKey.publicJwk);
+  if (syncedPublicJwk.get(runtime.db) !== activePublicJwkKey) {
+    await syncActivePublicJwk(runtime.db, runtime.signingKey.kid, runtime.signingKey.publicJwk);
+    syncedPublicJwk.set(runtime.db, activePublicJwkKey);
+  }
+  const activeJwks = { keys: [runtime.signingKey.publicJwk] };
   const url = new URL(request.url);
   const proofFetch = deps.proofFetch ?? fetchStoreProofReceipt;
   if (url.pathname === passJwksPath(runtime.config.issuer)) {
     if (request.method !== 'GET') return json(405, { error: 'method_not_allowed' }, { allow: 'GET' });
-    return new Response(JSON.stringify(await listPublicJwks(runtime.db)), {
-      headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=60', 'x-content-type-options': 'nosniff' },
+    await syncActivePublicJwk(runtime.db, runtime.signingKey.kid, runtime.signingKey.publicJwk);
+    syncedPublicJwk.set(runtime.db, activePublicJwkKey);
+    const cacheControl = activeJwks.keys.length > 0 ? 'public, max-age=60' : 'no-store';
+    return new Response(JSON.stringify(activeJwks), {
+      headers: { 'content-type': 'application/json', 'cache-control': cacheControl, 'x-content-type-options': 'nosniff' },
     });
   }
   if (url.pathname === '/account/connect') {
@@ -311,22 +370,34 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   if (url.pathname === '/api/store-connections' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    return startStoreConnection(runtime.db, body.value, runtime.baseUrl, { extraRegistered: runtime.extraRegistered });
+    return startStoreConnection(runtime.db, body.value, runtime.baseUrl, {
+      extraRegistered: runtime.extraRegistered,
+      disableHostedServices: runtime.disableHostedServices,
+    });
   }
   if (url.pathname === '/api/store-connections/lookup' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    return lookupStoreConnection(runtime.db, body.value, { extraRegistered: runtime.extraRegistered });
+    return lookupStoreConnection(runtime.db, body.value, {
+      extraRegistered: runtime.extraRegistered,
+      disableHostedServices: runtime.disableHostedServices,
+    });
   }
   if (url.pathname === '/api/store-connections/token' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    return exchangeStoreConnectionToken({ db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, pass: runtime.config, extraRegistered: runtime.extraRegistered });
+    return exchangeStoreConnectionToken({
+      db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, pass: runtime.config,
+      extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
+    });
   }
   if (url.pathname === '/api/store-connections/finish' && request.method === 'POST') {
     const body = await postJson(request);
     if (!body.ok) return body.response;
-    return finishStoreSetup({ db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, baseUrl: runtime.baseUrl, pass: runtime.config, extraRegistered: runtime.extraRegistered });
+    return finishStoreSetup({
+      db: runtime.db, body: body.value, jwtPrivateJwk: runtime.privateJwk, proofFetch, baseUrl: runtime.baseUrl, pass: runtime.config,
+      extraRegistered: runtime.extraRegistered, disableHostedServices: runtime.disableHostedServices,
+    });
   }
   if (url.pathname === '/api/store-connections/consent' && request.method === 'POST') return postConsent(request, runtime, deps, false);
   if (url.pathname === '/api/store-passes' && request.method === 'POST') {
@@ -334,7 +405,7 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
     if (!body.ok) return body.response;
     return issueStorePass({
       db: runtime.db, authorization: request.headers.get('authorization'), body: body.value,
-      privateJwkJson: runtime.privateJwk, registration: runtime.registration, pass: runtime.config,
+      privateJwkJson: runtime.privateJwk, pass: runtime.config,
     });
   }
   if (url.pathname === '/api/store-keys/cancel' && request.method === 'POST') {
@@ -345,13 +416,15 @@ export async function handlePassService(request: Request, env: PassServiceEnv, d
   if (url.pathname === '/api/commerce-settings' && request.method === 'GET') {
     return serveCommerceSettings({
       db: runtime.db, authorization: request.headers.get('authorization'), privateJwkJson: runtime.privateJwk,
-      registration: runtime.registration, fetchStatus: deps.fetchStatus, freeOver: url.searchParams.get('shipping') === 'free-over',
-      pass: runtime.config,
+      fetchStatus: deps.fetchStatus, freeOver: url.searchParams.get('shipping') === 'free-over',
+      pass: runtime.config, jwks: activeJwks,
     });
   }
   if (url.pathname === '/api/commerce-settings' && request.method === 'POST') return postJsonSettings(request, runtime);
   if (url.pathname === '/api/store-connection' && request.method === 'GET') {
-    return serveStoreConnection({ db: runtime.db, authorization: request.headers.get('authorization'), pass: runtime.config });
+    return serveStoreConnection({
+      db: runtime.db, authorization: request.headers.get('authorization'), pass: runtime.config, jwks: activeJwks,
+    });
   }
   return json(404, { error: 'not_found' });
 }

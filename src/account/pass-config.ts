@@ -1,6 +1,9 @@
-import { ACCOUNT_ISSUER, COMMERCE_CLIENT_ID, COMMERCE_SERVICE, COUPONS_ORIGIN, PAYMENTS_ORIGIN, SHIP_ORIGIN, type RegisteredStoreService } from './config.ts';
+import {
+  ACCOUNT_ISSUER, COMMERCE_CLIENT_ID, COMMERCE_SERVICE, COUPONS_ORIGIN, PAYMENTS_ORIGIN, SHIP_ORIGIN,
+  type RegisteredStoreService, type StoreService,
+} from './config.ts';
+import { validateSigningKey } from './jwt.ts';
 import { parseCanonicalSiteOrigin } from './proof-fetch.ts';
-import { readShipSandboxRegistration, type ShipSandboxRegistration } from './ship-recipient.ts';
 
 /**
  * Addresses a pass carries and a checkout-settings document names.
@@ -31,7 +34,7 @@ export type PassServiceEnv = {
   PASS_OWNER_TOKEN?: string;
   PASS_OWNER_EMAIL?: string;
   SHIP_SANDBOX_REGISTRATION?: string;
-  /** Exact HTTPS callback of the Commerce (self-hosted) listing. Empty keeps only the hosted Commerce IDs. */
+  /** Exact HTTPS callback of the Commerce (self-hosted) listing. Without it, Commerce Connect fails closed with invalid_callback. */
   SELF_HOSTED_COMMERCE_CALLBACK?: string;
 };
 
@@ -42,9 +45,11 @@ export type PassServiceRuntime = {
   ownerToken: string;
   ownerEmail: string;
   privateJwk: string;
-  registration?: ShipSandboxRegistration;
+  signingKey: { kid: string; publicJwk: JsonWebKey };
   /** Additional registered installations for the self-hosted Commerce listing, from explicit env. */
   extraRegistered: readonly RegisteredStoreService[];
+  /** Hosted services disabled on the self-hosted pass service so mismatched callbacks never fall through to hosted IDs. */
+  disableHostedServices: readonly StoreService[];
 };
 
 /** JWKS URL path for an issuer: `{issuer}/.well-known/jwks.json`. */
@@ -55,14 +60,16 @@ export function passJwksPath(issuer: string): string {
 }
 
 function publicHttps(value: string, kind: 'origin' | 'issuer'): string | null {
-  if (value.length > 200) return null;
+  if (value.length > 200 || value.endsWith('/')) return null;
   let url: URL;
   try { url = new URL(value); } catch { return null; }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
-  const path = url.pathname.replace(/\/$/, '');
-  if (kind === 'origin') return path === '' ? url.origin : null;
+  if (url.pathname.includes('//')) return null;
+  const path = url.pathname === '/' ? '' : url.pathname;
+  if (kind === 'origin') return path === '' && url.origin === value ? url.origin : null;
   if (path !== '' && !/^\/[A-Za-z0-9/_-]+$/.test(path)) return null;
-  return path === '' ? url.origin : `${url.origin}${path}`;
+  const canonical = path === '' ? url.origin : `${url.origin}${path}`;
+  return canonical === value ? canonical : null;
 }
 
 function ownerEmail(value: string | undefined): string | null {
@@ -109,8 +116,10 @@ export function selfHostedCommerceRegistration(value: string | undefined): Regis
 }
 
 /** Reads the worker bindings. Missing or malformed config fails closed. */
-export function readPassServiceRuntime(env: PassServiceEnv): PassServiceRuntime | null {
+export async function readPassServiceRuntime(env: PassServiceEnv): Promise<PassServiceRuntime | null> {
   if (!env.MERCHANT_DB) return null;
+  // Hosted Ship sandbox override (ship.sm0ky.dev) is never used when self-hosting; fail closed if set.
+  if (env.SHIP_SANDBOX_REGISTRATION !== undefined && env.SHIP_SANDBOX_REGISTRATION !== '') return null;
   const issuer = env.PASS_ISSUER ? publicHttps(env.PASS_ISSUER, 'issuer') : null;
   const paymentsOrigin = env.PAYMENTS_ORIGIN ? publicHttps(env.PAYMENTS_ORIGIN, 'origin') : null;
   const couponsOrigin = env.COUPONS_ORIGIN ? publicHttps(env.COUPONS_ORIGIN, 'origin') : null;
@@ -119,22 +128,26 @@ export function readPassServiceRuntime(env: PassServiceEnv): PassServiceRuntime 
   const token = ownerToken(env.PASS_OWNER_TOKEN);
   const privateJwk = typeof env.MERCHANT_JWT_PRIVATE_JWK === 'string' ? env.MERCHANT_JWT_PRIVATE_JWK.trim() : '';
   if (!issuer || !paymentsOrigin || !couponsOrigin || !shipOrigin || !email || !token || !privateJwk.startsWith('{') || privateJwk.length > 8192) return null;
+  const validatedKey = await validateSigningKey(privateJwk);
+  if (!validatedKey.ok) return null;
   let baseUrl = new URL(issuer).origin;
   if (env.PASS_BASE_URL !== undefined && env.PASS_BASE_URL !== '') {
     const parsed = publicHttps(env.PASS_BASE_URL, 'origin');
     if (!parsed) return null;
     baseUrl = parsed;
   }
-  let registration: ShipSandboxRegistration | undefined;
-  try { registration = readShipSandboxRegistration(env.SHIP_SANDBOX_REGISTRATION); }
-  catch { return null; }
   const selfHosted = selfHostedCommerceRegistration(env.SELF_HOSTED_COMMERCE_CALLBACK);
   if (selfHosted === null) return null;
   const extraRegistered: readonly RegisteredStoreService[] = selfHosted ? [selfHosted] : [];
   return {
     db: env.MERCHANT_DB,
     config: { issuer, paymentsOrigin, couponsOrigin, shipOrigin },
-    baseUrl, ownerToken: token, ownerEmail: email, privateJwk, registration,
+    baseUrl,
+    ownerToken: token,
+    ownerEmail: email,
+    privateJwk,
+    signingKey: { kid: validatedKey.kid, publicJwk: validatedKey.publicJwk },
     extraRegistered,
+    disableHostedServices: [COMMERCE_SERVICE],
   };
 }

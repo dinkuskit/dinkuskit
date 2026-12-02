@@ -28,7 +28,7 @@ export function shipClaims(recipient: ShipRecipient | null): Record<string, stri
   return recipient ? { ship_recipient: recipient.recipient, ship_generation: recipient.generation, ship_mode: recipient.mode } : {};
 }
 export function shipDestination(recipient: ShipRecipient | null, origin = SHIP_ORIGIN) {
-  return recipient
+  return recipient && origin === SHIP_ORIGIN
     ? { origin: SHIP_SANDBOX_ORIGIN, audience: SHIP_SANDBOX_AUDIENCE, ...recipient }
     : { origin, audience: SHIP_AUDIENCE };
 }

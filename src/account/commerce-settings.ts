@@ -140,7 +140,9 @@ export function checkoutSettingsJson(input: {
 }): string {
   const { binding, settings } = input;
   const configured = input.pass ?? HOSTED_PASS_CONFIG;
-  const recipient = shipRecipient(input.siteId, input.registration);
+  const selfHosted = input.pass !== undefined
+    && (input.pass.shipOrigin !== HOSTED_PASS_CONFIG.shipOrigin || input.pass.issuer !== HOSTED_PASS_CONFIG.issuer);
+  const recipient = selfHosted ? null : shipRecipient(input.siteId, input.registration);
   if (recipient && settings.live) throw new Error('ship_test_required');
   const value = {
     schema: CHECKOUT_SETTINGS_SCHEMA,
@@ -190,13 +192,16 @@ export async function serveCommerceSettings(input: {
   /** Commerce 0.7.0 and later ask with ?shipping=free-over. */
   freeOver?: boolean;
   pass?: PassServiceConfig;
+  /** When provided, verifies passes strictly against this active key set instead of all persisted JWKS rows. */
+  jwks?: { keys: JsonWebKey[] };
 }): Promise<Response> {
   const refuse = (status: number, error: string) => answer(status, JSON.stringify({ error }));
   const token = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!token) return refuse(401, 'invalid_pass');
   let siteId: string, subject: string;
   try {
-    const { payload } = await jwtVerify(token, createLocalJWKSet(await listPublicJwks(input.db) as Parameters<typeof createLocalJWKSet>[0]), {
+    const jwks = input.jwks ?? await listPublicJwks(input.db);
+    const { payload } = await jwtVerify(token, createLocalJWKSet(jwks as Parameters<typeof createLocalJWKSet>[0]), {
       issuer: input.pass?.issuer ?? HOSTED_PASS_CONFIG.issuer, audience: COMMERCE_SETTINGS_PASS.audience, algorithms: ['ES256'], requiredClaims: ['exp', 'iat', 'sub'],
     });
     if (typeof payload.scope !== 'string' || !payload.scope.split(' ').includes(COMMERCE_SETTINGS_PASS.scope) || typeof payload.site_id !== 'string') throw new Error('scope');

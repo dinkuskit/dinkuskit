@@ -43,7 +43,7 @@ Create a D1 database named `dinkuskit-pass-service` in the Cloudflare account th
 | Setting | Value |
 | --- | --- |
 | `database_id` | The id from the D1 database you just created. The `00000000-0000-0000-0000-000000000030` value in git is a placeholder. |
-| `PASS_ISSUER` | The public https issuer, with no user name, query, or hash. Use `https://passes.example.com` (your real host). The public key set is then `https://passes.example.com/.well-known/jwks.json`. |
+| `PASS_ISSUER` | The public https issuer, with no trailing slash, user name, query, or hash. Use `https://passes.example.com` (your real host). The worker signs `iss` with this exact string and rejects a trailing slash. The public key set is then `https://passes.example.com/.well-known/jwks.json`. |
 | `PAYMENTS_ORIGIN` | The https origin of the Payments Worker from step 2. You can fill this in before that worker is deployed, as long as the host will be that origin. |
 | `SHIP_ORIGIN` | The https origin of the Ship Worker from step 3. |
 | `COUPONS_ORIGIN` | The https origin checkout settings should name if Coupons is later turned on. Coupons is not one of the five pieces. Leave it off until that host is real. The worker still requires the setting. |
@@ -74,7 +74,7 @@ Create the signing key:
 node scripts/generate-signing-key.mjs | npx wrangler secret put MERCHANT_JWT_PRIVATE_JWK --config pass-service/wrangler.jsonc
 ```
 
-You type the saved owner token on the approve page and on the checkout-settings page. The signing key is also never shown again — it lives only as `MERCHANT_JWT_PRIVATE_JWK` in Cloudflare. If you lose it, generate a new one and put the secret again; passes signed with the old key stop verifying once that public key is no longer published. Publishing happens when a pass is signed, and the worker keeps each public key it has published.
+You type the saved owner token on the approve page and on the checkout-settings page. The signing key is also never shown again — it lives only as `MERCHANT_JWT_PRIVATE_JWK` in Cloudflare. To rotate or replace it, generate a new one and put the secret again; the worker publishes and trusts only the public key derived from the currently configured `MERCHANT_JWT_PRIVATE_JWK` and prunes retired keys on rotation, so passes signed with the old key stop verifying immediately once the new secret is live (and after any verifier's JWKS cache expires).
 
 Deploy when the settings and secrets are in place:
 
@@ -84,7 +84,7 @@ npx wrangler deploy --config pass-service/wrangler.jsonc
 
 The first request creates the tables from `migrations/merchant` (the same schema dinkuskit.com accounts use). Do not also run `wrangler d1 migrations apply` against that database. A second apply will fail once the tables exist.
 
-Open `https://passes.example.com/.well-known/jwks.json` (your issuer, plus `/.well-known/jwks.json`). Before the first pass is signed the key list is empty. That is expected.
+Open `https://passes.example.com/.well-known/jwks.json` (your issuer, plus `/.well-known/jwks.json`). Confirm it returns a `keys` array containing the active ES256 public key derived from `MERCHANT_JWT_PRIVATE_JWK` right away, before the first pass is signed.
 
 ## 2. Payments Worker
 
@@ -102,7 +102,7 @@ Point Payments at this pass service:
 
 Deploy the Ship Worker from [dinkuskit/ship](https://github.com/dinkuskit/ship) onto the Cloudflare account that should hold the carrier credentials. Those credentials stay on Ship.
 
-Point Ship at the same issuer and the same public key set. Ship passes use audience `dinkus-ship`. The store admin uses scope `ship:admin`. Commerce uses scope `ship:orders` when it sends an order. `SHIP_ORIGIN` on the pass service is the origin checkout settings will name after Ship is connected.
+Point Ship at the same issuer and the same public key set. Ship passes use audience `dinkus-ship`. The store admin uses scope `ship:admin`. Commerce uses scope `ship:orders` when it sends an order. `SHIP_ORIGIN` on the pass service is always the origin checkout settings name after Ship is connected (the hosted `SHIP_SANDBOX_REGISTRATION` sandbox override is not used when self-hosting, and setting it on the pass service fails closed).
 
 You can skip Ship until you need labels. Connect Commerce and Payments first. Checkout settings leave Ship out until the Ship plugin is connected.
 

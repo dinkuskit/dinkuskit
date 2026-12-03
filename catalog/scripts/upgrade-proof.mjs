@@ -162,6 +162,12 @@ try {
   await migrate(catalogDb, join(root, 'catalog/migrations'), newMigrations);
   const columns = (await catalogDb.prepare('PRAGMA table_info(catalog_offer)').all()).results.map(column => column.name);
   check('catalog_offer gains the store category columns', ['category_id', 'category_name'].every(name => columns.includes(name)), true);
+  const storeColumns = (await catalogDb.prepare('PRAGMA table_info(catalog_store)').all()).results.map(column => column.name);
+  check('catalog_store gains the refresh-order columns', ['refresh_seq', 'accepted_seq'].every(name => storeColumns.includes(name)), true);
+  const seqTables = (await catalogDb.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_store_seq'`).all()).results.map(row => row.name);
+  check('the durable ordering table exists after the upgrade', seqTables, ['catalog_store_seq']);
+  const seeded = (await catalogDb.prepare('SELECT site_id, refresh_seq, accepted_seq, generation FROM catalog_store_seq ORDER BY site_id').all()).results;
+  check('migration 0004 seeds durable ordering from the filled rows', seeded, seeded.map(row => ({ site_id: row.site_id, refresh_seq: 0, accepted_seq: 0, generation: 0 })));
   check('every stored product is still there, with no store pick yet',
     (await catalogDb.prepare('SELECT count(*) AS offers, count(category_id) AS picked FROM catalog_offer').first()), { offers: 3, picked: 0 });
 
@@ -185,6 +191,8 @@ try {
   console.log('\n== 4. The new Worker reads the stores: a store pick wins, the rest keep the guess ==');
   feeds[ALPHA].products[1].category = { taxonomy: 'shopify', id: `gid://shopify/TaxonomyCategory/${TEES.id}`, name: TEES.name };
   await after.scheduled({ cron: '*/5 * * * *' });
+  const afterFirstRead = (await catalogDb.prepare('SELECT site_id, refresh_seq, accepted_seq, generation FROM catalog_store_seq ORDER BY site_id').all()).results;
+  check('durable ordering advanced on the first new read', afterFirstRead.map(row => [row.refresh_seq, row.accepted_seq, row.generation]), [[1, 1, 0], [1, 1, 0]]);
   check('the store\'s pick is stored on its own row only',
     (await catalogDb.prepare('SELECT store_product_id, category_id FROM catalog_offer ORDER BY site_id, store_product_id').all()).results,
     [{ store_product_id: 'hat', category_id: null }, { store_product_id: 'tee', category_id: TEES.id }, { store_product_id: 'hat', category_id: null }]);

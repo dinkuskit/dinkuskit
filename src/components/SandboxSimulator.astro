@@ -63,8 +63,8 @@ const rejectedStep = rejectSimulation(simulation).trace.at(-1)!;
       {simulation.invariants.map(invariant => <li>{invariant}</li>)}
     </ul>
   </div>
-  <div class="sandbox-gate" role="status" aria-live="polite" data-sandbox-gate>
-    <p>Status: <strong data-sandbox-status-text>{isApproved ? 'approved' : isRejected ? 'rejected' : 'WAITING_FOR_HUMAN'}</strong><span data-sandbox-status-suffix>{!isApproved && !isRejected ? '. Nothing has committed yet.' : isApproved ? '. The sandboxed twin committed.' : '. The sandboxed twin was not committed.'}</span></p>
+  <div class="sandbox-gate" data-sandbox-gate>
+    <p role="status">Status: <strong data-sandbox-status-text>{isApproved ? 'approved' : isRejected ? 'rejected' : 'WAITING_FOR_HUMAN'}</strong><span data-sandbox-status-suffix>{!isApproved && !isRejected ? '. Nothing has committed yet.' : isApproved ? '. The sandboxed twin committed.' : '. The sandboxed twin was not committed.'}</span></p>
     {isWaiting ? (
       <p class="sandbox-gate-actions" data-sandbox-gate-actions>
         <button type="button" data-sandbox-approve>Approve simulation</button>
@@ -95,6 +95,8 @@ const rejectedStep = rejectSimulation(simulation).trace.at(-1)!;
     const actions = surface.querySelector<HTMLElement>('[data-sandbox-gate-actions]');
     const approveBtn = surface.querySelector<HTMLButtonElement>('[data-sandbox-approve]');
     const rejectBtn = surface.querySelector<HTMLButtonElement>('[data-sandbox-reject]');
+    const resetBtn = surface.querySelector<HTMLButtonElement>('[data-sandbox-reset]');
+    const restartBtn = surface.querySelector<HTMLButtonElement>('[data-sandbox-restart]');
     const content = surface.querySelector<HTMLElement>('[data-sandbox-content]');
     const emptyNote = surface.querySelector<HTMLElement>('[data-sandbox-empty-note]');
     const restartWrap = surface.querySelector<HTMLElement>('[data-sandbox-restart-wrap]');
@@ -141,6 +143,7 @@ const rejectedStep = rejectSimulation(simulation).trace.at(-1)!;
       setStatus('approved');
       appendTraceDecision('approved');
       setGateActionsVisible(false);
+      resetBtn?.focus();
     });
 
     rejectBtn?.addEventListener('click', () => {
@@ -148,9 +151,10 @@ const rejectedStep = rejectSimulation(simulation).trace.at(-1)!;
       setStatus('rejected');
       appendTraceDecision('rejected');
       setGateActionsVisible(false);
+      resetBtn?.focus();
     });
 
-    surface.querySelector('[data-sandbox-reset]')?.addEventListener('click', () => {
+    resetBtn?.addEventListener('click', () => {
       setStatus('empty');
       clearTraceDecision();
       // Keep #sandbox-plan-heading in place so aria-labelledby stays valid;
@@ -159,17 +163,19 @@ const rejectedStep = rejectSimulation(simulation).trace.at(-1)!;
       emptyNote?.removeAttribute('hidden');
       restartWrap?.removeAttribute('hidden');
       setGateActionsVisible(false);
+      restartBtn?.focus();
     });
 
     // Restart cleanly in memory with fresh WAITING_FOR_HUMAN controls and
     // zero network side effects.
-    surface.querySelector('[data-sandbox-restart]')?.addEventListener('click', () => {
+    restartBtn?.addEventListener('click', () => {
       clearTraceDecision();
       content?.removeAttribute('hidden');
       emptyNote?.setAttribute('hidden', '');
       restartWrap?.setAttribute('hidden', '');
       setGateActionsVisible(true);
       setStatus('WAITING_FOR_HUMAN');
+      approveBtn?.focus();
     });
   }
 </script>
@@ -177,10 +183,35 @@ const rejectedStep = rejectSimulation(simulation).trace.at(-1)!;
   .sandbox-surface { display: grid; gap: 1rem; }
   .sandbox-surface [hidden] { display: none; }
   .sandbox-scenario-label { margin: 0; }
-  .sandbox-badge { margin: 0; padding: .75rem 1rem; border: 1px dashed var(--accent-line); border-radius: 6px; }
+  .sandbox-badge { margin: 0; max-inline-size: 68ch; padding: .75rem 1rem; border: 1px dashed var(--accent-line); border-radius: 6px; }
   .sandbox-trace li { margin-block: .25rem; }
   .sandbox-gate { display: grid; gap: .5rem; padding: 1rem; border: 1px solid var(--line); border-radius: 6px; }
   .sandbox-gate-actions { display: flex; flex-wrap: wrap; gap: .75rem; }
+  .sandbox-gate button {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+    max-inline-size: 100%;
+    padding: .5rem .875rem;
+    border: 1px solid var(--accent);
+    font: inherit;
+    font-weight: 600;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+    background: var(--surface);
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .sandbox-gate button[data-sandbox-approve], .sandbox-gate button[data-sandbox-restart] {
+    border-color: var(--button);
+    background: var(--button);
+    color: var(--button-ink);
+  }
+  @media (hover: hover) {
+    .sandbox-gate button:not(:disabled):hover { text-decoration: underline; }
+  }
+  .sandbox-gate button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+  .sandbox-gate button:not(:disabled):active { outline: 2px solid var(--ink); outline-offset: -4px; }
+  .sandbox-gate button:disabled { cursor: not-allowed; }
   .sandbox-surface[data-sandbox-status="approved"] .sandbox-gate { border-color: var(--button); }
   .sandbox-surface[data-sandbox-status="rejected"] .sandbox-gate { border-color: var(--error); }
 </style>

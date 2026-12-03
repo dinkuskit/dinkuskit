@@ -1372,6 +1372,88 @@ test('an in-flight first refresh is not expired, and a real stale snapshot still
   assert.equal(await count(), 0);
 });
 
+test('a transient DB error during the refresh-order probe bubbles cleanly instead of falling back to un-sequenced writes', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: empty }), 1000);
+  const before = await snapshot();
+  assert.equal(await count(), 0);
+
+  // 1. Transient D1 failure on sqlite_master at claim time propagates without fetching or writing.
+  let fetched = false;
+  const failOnMaster = {
+    prepare(sql) {
+      if (sql.includes('sqlite_master')) {
+        return {
+          bind() { return this; },
+          async first() { throw new Error('D1_ERROR: transient sqlite_master timeout'); },
+          async all() { throw new Error('D1_ERROR: transient sqlite_master timeout'); },
+          async run() { throw new Error('D1_ERROR: transient sqlite_master timeout'); },
+        };
+      }
+      return db.prepare(sql);
+    },
+    batch: (statements) => db.batch(statements),
+  };
+  await assert.rejects(
+    () => refreshStore(failOnMaster, stores[0], async () => { fetched = true; return new Response(JSON.stringify(populated), { status: 200 }); }, 1100),
+    /D1_ERROR: transient sqlite_master timeout/,
+    'transient sqlite_master error propagates out of refreshStore',
+  );
+  assert.equal(fetched, false, 'a failed order probe aborts before fetching or writing');
+  assert.deepEqual(await snapshot(), before, 'accepted snapshot is untouched');
+  assert.equal(await count(), 0);
+
+  // 2. Transient D1 failure on PRAGMA table_info inside storeFeed after a newer refresh committed
+  // must propagate rather than degrading an older refresh to the un-sequenced pre-0004 write path.
+  let releaseSlow;
+  const gateSlow = new Promise((resolve) => { releaseSlow = resolve; });
+  let pragmaCalls = 0;
+  const failOnStoreFeedProbe = {
+    prepare(sql) {
+      if (sql.includes('PRAGMA table_info(catalog_store)')) {
+        pragmaCalls += 1;
+        // Calls 1 (claimRefreshStart) and 2 (refreshStore) succeed; call 3 (inside storeFeed) throws.
+        if (pragmaCalls === 3) {
+          return {
+            bind() { return this; },
+            async first() { throw new Error('D1_ERROR: transient pragma failure'); },
+            async all() { throw new Error('D1_ERROR: transient pragma failure'); },
+            async run() { throw new Error('D1_ERROR: transient pragma failure'); },
+          };
+        }
+      }
+      return db.prepare(sql);
+    },
+    batch: (statements) => db.batch(statements),
+  };
+  const slow = refreshStore(failOnStoreFeedProbe, stores[0], async () => {
+    await gateSlow;
+    return new Response(JSON.stringify(populated), { status: 200 });
+  }, 1200);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = await refreshStore(db, stores[0], fetcher({ [ALPHA]: empty }), 1150);
+  assert.equal(newer.outcome, 'unchanged');
+  const afterNewer = await snapshot();
+  assert.equal(afterNewer.validated_at, 1150);
+
+  releaseSlow();
+  await assert.rejects(
+    () => slow,
+    /D1_ERROR: transient pragma failure/,
+    'transient PRAGMA error inside storeFeed propagates instead of writing un-sequenced',
+  );
+  assert.deepEqual(await snapshot(), afterNewer, 'stale refresh did not overwrite the newer snapshot');
+  assert.equal(await count(), 0, 'stale populated offers were not relisted');
+});
+
 const ghosts = (count, prefix) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
 
 test('a shop list past the D1 parameter limit still searches, groups sellers and pages', async () => {

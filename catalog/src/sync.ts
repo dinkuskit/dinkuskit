@@ -31,22 +31,19 @@ type SeqRow = { refresh_seq: number; accepted_seq: number; generation: number };
  * with its ordering columns, and both ordering columns on the store row.
  * A database holding migrations 0001-0003 only (or a partly applied 0004)
  * reports false, and every statement on that path uses the pre-0004 schema:
- * no statement names the ordering table or its columns.
+ * no statement names the ordering table or its columns. Transient database
+ * errors propagate rather than degrading to the un-sequenced path.
  */
 async function hasRefreshOrder(db: D1Database): Promise<boolean> {
-  try {
-    const table = await db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_store_seq'`)
-      .first<{ name: string }>();
-    if (table === null) return false;
-    const storeColumns = await db.prepare('PRAGMA table_info(catalog_store)').all<{ name: string }>();
-    const storeNames = (storeColumns.results ?? []).map(column => column.name);
-    if (!storeNames.includes('refresh_seq') || !storeNames.includes('accepted_seq')) return false;
-    const seqColumns = await db.prepare('PRAGMA table_info(catalog_store_seq)').all<{ name: string }>();
-    const seqNames = (seqColumns.results ?? []).map(column => column.name);
-    return seqNames.includes('refresh_seq') && seqNames.includes('accepted_seq') && seqNames.includes('generation');
-  } catch {
-    return false;
-  }
+  const table = await db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_store_seq'`)
+    .first<{ name: string }>();
+  if (!table) return false;
+  const storeColumns = await db.prepare('PRAGMA table_info(catalog_store)').all<{ name: string }>();
+  const storeNames = (storeColumns.results ?? []).map(column => column.name);
+  if (!storeNames.includes('refresh_seq') || !storeNames.includes('accepted_seq')) return false;
+  const seqColumns = await db.prepare('PRAGMA table_info(catalog_store_seq)').all<{ name: string }>();
+  const seqNames = (seqColumns.results ?? []).map(column => column.name);
+  return seqNames.includes('refresh_seq') && seqNames.includes('accepted_seq') && seqNames.includes('generation');
 }
 async function readSeq(db: D1Database, siteId: string): Promise<SeqRow | null> {
   const row = await db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?')

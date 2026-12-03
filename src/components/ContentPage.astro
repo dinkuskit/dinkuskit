@@ -1,40 +1,34 @@
 ---
 import { getEmDashEntry } from 'emdash';
-import { Blocks, type BlockValue } from 'emdash/ui';
+import { Blocks } from 'emdash/ui';
 import Site from '../layouts/Site.astro';
 import TextSection from './TextSection.astro';
 import PluginRow from './PluginRow.astro';
 import StartAccount from './StartAccount.astro';
 import StartChecklist from './StartChecklist.astro';
 import StartSteps from './StartSteps.astro';
-import { safeHttpUrl } from '../../scripts/lib/safe-http-url.mjs';
+import SandboxSimulator from './SandboxSimulator.astro';
+import type { AnySimulation, ScenarioId } from '../sandbox/dinkus-run.ts';
+import { CONTENT_UNAVAILABLE_DESCRIPTION, CONTENT_UNAVAILABLE_HEADING, CONTENT_UNAVAILABLE_MESSAGE, CONTENT_UNAVAILABLE_TITLE, readStoredPage, safeSiteOrHttpUrl } from '../sandbox/stored-content.ts';
 
-interface Props { slug: string; signedInAs?: string | null }
+interface Props { slug: string; signedInAs?: string | null; sandbox?: { scenario: ScenarioId; simulation: AnySimulation } }
 const { entry } = await getEmDashEntry('pages', Astro.props.slug);
-const page = entry?.data as { title?: string; description?: string; action_label?: string; action_href?: string; layout?: BlockValue[] } | undefined;
-if (!page) Astro.response.status = 503;
-
-// Consecutive checklist steps share one numbered list; the account block needs
-// who is signed in, which only the page knows. Everything else is native blocks.
-type Segment = { kind: 'blocks' | 'steps'; blocks: BlockValue[] } | { kind: 'account'; block: BlockValue };
-const segments: Segment[] = [];
-for (const block of page?.layout ?? []) {
-  const last = segments.at(-1);
-  if (block._type === 'start_account') segments.push({ kind: 'account', block });
-  else if (block._type === 'start_step') last?.kind === 'steps' ? last.blocks.push(block) : segments.push({ kind: 'steps', blocks: [block] });
-  else last?.kind === 'blocks' ? last.blocks.push(block) : segments.push({ kind: 'blocks', blocks: [block] });
-}
+// A database that has not imported the page yet (or has no row for this slug)
+// is entry null. That is the same 503 as every other CMS page, not a throw.
+const loaded = readStoredPage(entry);
+if (!loaded.available) Astro.response.status = loaded.status;
+const page = loaded.page;
+const segments = loaded.segments;
 // A page made only of text sections reads as a split: the intro on the left,
 // the sections as cards on the right. Pages with other blocks stay stacked.
 const split = (page?.layout?.length ?? 0) > 0 && page!.layout!.every(block => block._type === 'text_section');
 // The button may point at a page on this site ("/start") or an http(s) address.
-const actionHref = page?.action_href?.trim();
 const action = {
   label: page?.action_label?.trim(),
-  href: actionHref && /^\/(?!\/)/.test(actionHref) && !actionHref.includes('\\') ? actionHref : safeHttpUrl(actionHref),
+  href: safeSiteOrHttpUrl(page?.action_href),
 };
 ---
-<Site title={page?.title ?? 'Content unavailable'} description={page?.description ?? 'The DinkusKit website is being prepared.'}>
+<Site title={page?.title ?? CONTENT_UNAVAILABLE_TITLE} description={page?.description ?? CONTENT_UNAVAILABLE_DESCRIPTION}>
   {page ? (
     <div class:list={['content-page', { 'content-split': split }]}>
       <div class="fx-wash" data-fx-wash aria-hidden="true"></div>
@@ -47,6 +41,8 @@ const action = {
       <div class="page-sections" data-native-blocks>
         {segments.map(segment => segment.kind === 'account'
           ? <StartAccount value={segment.block} signedInAs={Astro.props.signedInAs ?? null} />
+          : segment.kind === 'sandbox'
+            ? Astro.props.sandbox && <SandboxSimulator value={segment.block} scenario={Astro.props.sandbox.scenario} simulation={Astro.props.sandbox.simulation} />
           : segment.kind === 'steps'
             ? <StartSteps steps={segment.blocks} />
             : <Blocks value={segment.blocks} components={{ text_section: TextSection, start_checklist: StartChecklist, plugin_row: PluginRow }} />)}
@@ -54,8 +50,8 @@ const action = {
     </div>
   ) : (
     <div class="intro">
-      <h1>Content is not available yet.</h1>
-      <p>Please try again later.</p>
+      <h1>{CONTENT_UNAVAILABLE_HEADING}</h1>
+      <p>{CONTENT_UNAVAILABLE_MESSAGE}</p>
     </div>
   )}
 </Site>

@@ -56,14 +56,18 @@ function offerVariants(row: OfferRow): UcpVariant[] {
 }
 
 /**
- * One product from the rows that share its universal id. The first row supplies the
- * words and pictures; every row supplies its store's offers, so one product can list
- * several sellers. `availableOnly` leaves out variants that cannot be bought now.
+ * One product from the rows that share its universal id. Every row supplies its store's
+ * offers, in the order given, so one product can list several sellers. The first row
+ * supplies the words, pictures and page. `availableOnly` leaves out variants that cannot
+ * be bought now; the words, pictures and page then come from the first row that still
+ * has a variant in the answer.
  */
 export function toProduct(rows: OfferRow[], availableOnly: boolean): UcpProduct | null {
-  const lead = rows[0];
+  const variantsByRow = rows.map(row => offerVariants(row).filter(variant => !availableOnly || variant.availability.available));
+  const leadIndex = availableOnly ? variantsByRow.findIndex(group => group.length > 0) : 0;
+  const lead = leadIndex >= 0 ? rows[leadIndex] : undefined;
   if (!lead) return null;
-  const variants = rows.flatMap(offerVariants).filter(variant => !availableOnly || variant.availability.available);
+  const variants = variantsByRow.flatMap(group => group);
   if (!variants.length) return null;
   const prices = variants.map(variant => variant.price.amount);
   const options: UcpProduct['options'] = [];

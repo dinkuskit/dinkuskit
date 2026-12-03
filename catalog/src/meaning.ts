@@ -159,7 +159,7 @@ export async function nearestProducts(db: D1Database, meaning: Meaning, vector: 
   const ids = found.matches.map(match => match.id);
   if (!ids.length) return [];
   const rows = await db.prepare(`SELECT v.vector_id, o.upid FROM catalog_vector v JOIN catalog_offer o ON o.offer_id = v.offer_id
-    WHERE v.vector_id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all<{ vector_id: string; upid: string }>();
+    WHERE v.vector_id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(ids)).all<{ vector_id: string; upid: string }>();
   const upidOf = new Map((rows.results ?? []).map(row => [row.vector_id, row.upid]));
   return [...new Set(ids.flatMap(id => upidOf.get(id) ?? []))];
 }

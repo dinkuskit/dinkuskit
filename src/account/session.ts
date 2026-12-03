@@ -17,17 +17,39 @@ export type ResolvedMerchant = {
 /** sessionId is the Better Auth sign-in session; Ship's sign-in is bound to it. */
 export type AuthenticatedLogin = { userId: string; email: string; sessionId: string };
 
-export async function resolveLogin(auth: MerchantAuth, db: D1Database, request: Request): Promise<AuthenticatedLogin | null> {
-  const result = await auth.api.getSession({ headers: request.headers });
-  if (!result?.user?.id) return null;
-  const account = await loadMerchantAccountByUserId(db, result.user.id);
+export async function resolveLogin(
+  auth: MerchantAuth,
+  db: D1Database,
+  request: Request,
+  forwardCookies?: (cookies: string[]) => void,
+): Promise<AuthenticatedLogin | null> {
+  // Verify the session and active merchant account before allowing Better Auth to refresh D1 or emit cookies.
+  const initial = await auth.api.getSession({
+    headers: request.headers,
+    query: { disableRefresh: true },
+  });
+  if (!initial?.user?.id || !initial.session?.id) return null;
+  const account = await loadMerchantAccountByUserId(db, initial.user.id);
   if (!account || account.disabled) return null;
-  return { userId: result.user.id, email: result.user.email, sessionId: result.session.id };
+  if (!forwardCookies) {
+    return { userId: initial.user.id, email: initial.user.email, sessionId: initial.session.id };
+  }
+  const { headers, response: refreshed } = await auth.api.getSession({
+    headers: request.headers,
+    query: { disableRefresh: false },
+    returnHeaders: true,
+  });
+  if (!refreshed?.user?.id || refreshed.user.id !== initial.user.id || !refreshed.session?.id) return null;
+  forwardCookies(headers.getSetCookie());
+  return { userId: refreshed.user.id, email: refreshed.user.email, sessionId: refreshed.session.id };
+}
+
+export async function resolveMerchant(auth: MerchantAuth, db: D1Database, request: Request): Promise<ResolvedMerchant | null> {
+  return resolveMerchantForLogin(db, await resolveLogin(auth, db, request));
 }
 
 /** Login authenticates the person; selected current membership authorizes the business. */
-export async function resolveMerchant(auth: MerchantAuth, db: D1Database, request: Request): Promise<ResolvedMerchant | null> {
-  const login = await resolveLogin(auth, db, request);
+export async function resolveMerchantForLogin(db: D1Database, login: AuthenticatedLogin | null): Promise<ResolvedMerchant | null> {
   if (!login) return null;
   const account = await loadCurrentMerchant(db, login.userId);
   return account ? { ...login, subject: account.subject, accountId: account.accountId, organizationId: account.organizationId } : null;

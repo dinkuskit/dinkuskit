@@ -1,11 +1,16 @@
 import { createLocalJWKSet, jwtVerify } from 'jose';
 import {
-  ACCOUNT_ISSUER, DINKUSKIT_PASSES, KEYED_PLUGINS, STORE_CONNECTION_PASS, OWNER_ENABLED_SERVICES, PLUGIN_KEY_SCOPES, STORE_KEY_PREFIX, STORE_PASS_LIMIT_PER_MINUTE,
+  DINKUSKIT_PASSES, KEYED_PLUGINS, STORE_CONNECTION_PASS, OWNER_ENABLED_SERVICES, PLUGIN_KEY_SCOPES, STORE_KEY_PREFIX, STORE_PASS_LIMIT_PER_MINUTE,
   STORE_PASS_SERVICES, type KeyedPlugin, type OwnerEnabledService, type StorePassService,
 } from './config.ts';
-import { shipRecipient, shipClaims, shipTestMode, SHIP_SANDBOX_AUDIENCE, type ShipSandboxRegistration } from './ship-recipient.ts';
+import { HOSTED_PASS_CONFIG, type PassServiceConfig } from './pass-config.ts';
+import { shipRecipient, shipClaims, SHIP_SANDBOX_AUDIENCE, type ShipSandboxRegistration } from './ship-recipient.ts';
 import { signServicePass } from './jwt.ts';
-import { listPublicJwks, persistPublicJwk, revokeServiceGrant } from './store.ts';
+import {
+  hasForeignPendingConnections, isMissingPassServiceOwnerTableError, listPublicJwks, matchesPassServiceOwner,
+  NO_FOREIGN_PENDING_SQL, PASS_SERVICE_OWNER_TABLE_GUARD, persistPublicJwk, revokeServiceGrant,
+  SELF_HOSTED_BUSINESS_PREFIX, SELF_HOSTED_ORG_PREFIX,
+} from './store.ts';
 
 /**
  * Store keys and the passes plugins trade them for. Each plugin gets its own key at
@@ -80,7 +85,13 @@ export async function disconnectPlugin(db: D1Database, input: OwnerInput & { plu
  * and any service grant stay, and nothing is remembered, so installing the plugin again
  * finishes setup as before. An approved Connect for that plugin not yet picked up dies too.
  */
-export async function cancelPluginKey(input: { db: D1Database; authorization: string | null; body: unknown }): Promise<Response> {
+export async function cancelPluginKey(input: {
+  db: D1Database; authorization: string | null; body: unknown;
+  /** When set (self-hosted pass service), atomically scopes key cancellation to this sole organization in D1. */
+  expectedSubject?: string;
+  expectedOrganizationId?: string;
+  expectedOwnerUserId?: string;
+}): Promise<Response> {
   const key = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!key || !KEY_PATTERN.test(key)) return json(401, { error: 'invalid_store_key' });
   const fields = input.body as Record<string, unknown> | null;
@@ -91,16 +102,68 @@ export async function cancelPluginKey(input: { db: D1Database; authorization: st
   const row = await input.db.prepare('SELECT site_id, plugin FROM dinkuskit_plugin_key WHERE key_hash = ?').bind(hash)
     .first<{ site_id: string; plugin: KeyedPlugin }>();
   if (!row) return json(401, { error: 'invalid_store_key' });
+  const scoped = Boolean(input.expectedSubject && input.expectedOrganizationId);
+  if (scoped) {
+    const identity = await input.db.prepare('SELECT account_subject FROM dinkuskit_store_identity WHERE site_id = ?').bind(row.site_id)
+      .first<{ account_subject: string }>();
+    if (!identity || identity.account_subject !== input.expectedSubject) return json(403, { error: 'owner_unavailable' });
+  }
   if (row.site_id !== fields.site_id) return json(403, { error: 'site_mismatch' });
+  const scopeGuard = scoped
+    ? ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i
+        JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+        JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+        WHERE i.site_id = ? AND i.account_subject = ? AND o.organization_id = ?
+          ${input.expectedOwnerUserId ? 'AND o.owner_user_id = ? AND m.user_id = ?' : ''}
+          AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+          AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active'
+          AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1
+          AND ${PASS_SERVICE_OWNER_TABLE_GUARD}
+          AND ${NO_FOREIGN_PENDING_SQL})`
+    : ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i
+        JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
+        JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
+        WHERE i.site_id = ? AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%'
+          AND o.organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%'
+          AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted')
+          AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active')`;
+  const scopeArgs = scoped
+    ? [
+      row.site_id, input.expectedSubject!, input.expectedOrganizationId!,
+      ...(input.expectedOwnerUserId ? [input.expectedOwnerUserId, input.expectedOwnerUserId] : []),
+      input.expectedOrganizationId!, input.expectedOrganizationId!,
+    ]
+    : [row.site_id];
   // One transaction, and only while this exact key is still current: a key the owner already
   // disconnected (or replaced) cancels nothing, so it cannot deny a Connect approved since.
-  const [, deleted] = await input.db.batch([
-    input.db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied' WHERE site_id = ? AND service = ? AND status = 'approved'
-      AND EXISTS (SELECT 1 FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?)`)
-      .bind(row.site_id, row.plugin, hash, row.site_id, row.plugin),
-    input.db.prepare('DELETE FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?').bind(hash, row.site_id, row.plugin),
-  ]) as { meta?: { changes?: number } }[];
-  if ((deleted?.meta?.changes ?? 0) === 0) return json(401, { error: 'invalid_store_key' });
+  let deleted: { meta?: { changes?: number } } | undefined;
+  try {
+    [, deleted] = await input.db.batch([
+      input.db.prepare(`UPDATE dinkuskit_store_connection SET status = 'denied' WHERE site_id = ? AND service = ? AND status = 'approved'
+        AND EXISTS (SELECT 1 FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?)${scopeGuard}`)
+        .bind(row.site_id, row.plugin, hash, row.site_id, row.plugin, ...scopeArgs),
+      input.db.prepare(`DELETE FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?${scopeGuard}`)
+        .bind(hash, row.site_id, row.plugin, ...scopeArgs),
+    ]) as { meta?: { changes?: number } }[];
+  } catch (error) {
+    if (scoped && isMissingPassServiceOwnerTableError(error)) return json(403, { error: 'owner_unavailable' });
+    throw error;
+  }
+  if ((deleted?.meta?.changes ?? 0) === 0) {
+    const stillExists = await input.db.prepare('SELECT 1 AS yes FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?')
+      .bind(hash, row.site_id, row.plugin).first<{ yes: number }>();
+    if (stillExists) {
+      if (scoped) return json(403, { error: 'owner_unavailable' });
+      const selfHostedStore = await input.db.prepare(`SELECT 1 AS yes FROM dinkuskit_store_identity i
+        LEFT JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        WHERE i.site_id = ? AND (i.account_subject LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' OR o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%')`)
+        .bind(row.site_id).first<{ yes: number }>();
+      if (!selfHostedStore) return json(403, { error: 'store_suspended' });
+    }
+    return json(401, { error: 'invalid_store_key' });
+  }
   return json(200, { cancelled: true });
 }
 
@@ -110,13 +173,22 @@ export async function cancelPluginKey(input: { db: D1Database; authorization: st
  * page can say so without the owner leaving EmDash. The pass names the key that traded for
  * it, and reads nothing once that key is cancelled, disconnected or replaced.
  */
-export async function serveStoreConnection(input: { db: D1Database; authorization: string | null }): Promise<Response> {
+export async function serveStoreConnection(input: {
+  db: D1Database; authorization: string | null; pass?: PassServiceConfig;
+  /** When provided, verifies passes strictly against this active key set instead of all persisted JWKS rows. */
+  jwks?: { keys: JsonWebKey[] };
+  /** When set (self-hosted pass service), enforces single-organization authority in SQL. */
+  expectedSubject?: string;
+  expectedOrganizationId?: string;
+  expectedOwnerUserId?: string;
+}): Promise<Response> {
   const token = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!token) return json(401, { error: 'invalid_pass' });
   let siteId: string, subject: string, plugin: KeyedPlugin, ref: string;
   try {
-    const { payload } = await jwtVerify(token, createLocalJWKSet(await listPublicJwks(input.db) as Parameters<typeof createLocalJWKSet>[0]), {
-      issuer: ACCOUNT_ISSUER, audience: STORE_CONNECTION_PASS.audience, algorithms: ['ES256'], requiredClaims: ['exp', 'iat', 'sub'],
+    const jwks = input.jwks ?? await listPublicJwks(input.db);
+    const { payload } = await jwtVerify(token, createLocalJWKSet(jwks as Parameters<typeof createLocalJWKSet>[0]), {
+      issuer: input.pass?.issuer ?? HOSTED_PASS_CONFIG.issuer, audience: STORE_CONNECTION_PASS.audience, algorithms: ['ES256'], requiredClaims: ['exp', 'iat', 'sub'],
     });
     if (typeof payload.scope !== 'string' || !payload.scope.split(' ').includes(STORE_CONNECTION_PASS.scope) || typeof payload.site_id !== 'string') throw new Error('scope');
     if (typeof payload.plugin !== 'string' || !KEYED_PLUGINS.includes(payload.plugin as KeyedPlugin) || typeof payload.key_ref !== 'string') throw new Error('plugin');
@@ -127,10 +199,45 @@ export async function serveStoreConnection(input: { db: D1Database; authorizatio
   } catch {
     return json(401, { error: 'invalid_pass' });
   }
-  const store = await input.db.prepare(`SELECT i.site_origin, o.name, ${STORE_ACTIVE} AS active FROM dinkuskit_store_identity i
-    JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
-    WHERE i.site_id = ? AND i.account_subject = ?`).bind(siteId, subject).first<{ site_origin: string; name: string; active: number }>();
-  if (!store) return json(401, { error: 'invalid_pass' });
+  if (input.expectedSubject && subject !== input.expectedSubject) return json(403, { error: 'owner_unavailable' });
+  const orgFence = input.expectedOrganizationId
+    ? ` AND o.organization_id = ?${input.expectedOwnerUserId ? ' AND o.owner_user_id = ?' : ''} AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`
+    : ` AND o.organization_id NOT LIKE '${SELF_HOSTED_ORG_PREFIX}%' AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%'`;
+  let store: { site_origin: string; name: string; active: number } | null;
+  try {
+    store = await input.db.prepare(`SELECT i.site_origin, o.name, ${STORE_ACTIVE} AS active FROM dinkuskit_store_identity i
+      JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+      WHERE i.site_id = ? AND i.account_subject = ?${orgFence}`)
+      .bind(siteId, subject, ...(input.expectedOrganizationId
+        ? [
+          input.expectedOrganizationId,
+          ...(input.expectedOwnerUserId ? [input.expectedOwnerUserId] : []),
+          input.expectedOrganizationId,
+          input.expectedOrganizationId,
+        ]
+        : []))
+      .first<{ site_origin: string; name: string; active: number }>();
+  } catch (error) {
+    if (input.expectedOrganizationId && isMissingPassServiceOwnerTableError(error)) return json(403, { error: 'owner_unavailable' });
+    throw error;
+  }
+  if (!store) {
+    if (input.expectedOrganizationId) {
+      const countRow = await input.db.prepare('SELECT COUNT(*) AS count FROM dinkuskit_organization').first<{ count: number }>();
+      const ownerMatches = !input.expectedOwnerUserId || Boolean(await input.db.prepare(
+        'SELECT 1 AS yes FROM dinkuskit_organization WHERE organization_id = ? AND owner_user_id = ?',
+      ).bind(input.expectedOrganizationId, input.expectedOwnerUserId).first<{ yes: number }>());
+      if (
+        Number(countRow?.count ?? 0) !== 1
+        || !ownerMatches
+        || !await matchesPassServiceOwner(input.db, input.expectedOrganizationId)
+        || await hasForeignPendingConnections(input.db, input.expectedOrganizationId)
+      ) {
+        return json(403, { error: 'owner_unavailable' });
+      }
+    }
+    return json(401, { error: 'invalid_pass' });
+  }
   if (Number(store.active) !== 1) return json(403, { error: 'store_suspended' });
   const keys = await input.db.prepare('SELECT plugin, key_hash FROM dinkuskit_plugin_key WHERE site_id = ?').bind(siteId).all<{ plugin: KeyedPlugin; key_hash: string }>();
   const connected = new Set((keys.results ?? []).map(row => row.plugin));
@@ -207,6 +314,11 @@ function json(status: number, body: unknown): Response {
 /** POST /api/store-passes: trades a store key for a 5-minute pass for one service, or for Commerce's settings read. */
 export async function issueStorePass(input: {
   db: D1Database; authorization: string | null; body: unknown; privateJwkJson?: string; registration?: ShipSandboxRegistration;
+  pass?: PassServiceConfig;
+  /** When set (self-hosted pass service), atomically scopes pass issuance to this sole organization in D1. */
+  expectedSubject?: string;
+  expectedOrganizationId?: string;
+  expectedOwnerUserId?: string;
 }): Promise<Response> {
   const key = input.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
   if (!key || !KEY_PATTERN.test(key)) return json(401, { error: 'invalid_store_key' });
@@ -215,7 +327,9 @@ export async function issueStorePass(input: {
   const fields = body as Record<string, unknown>;
   if (typeof fields.site_id !== 'string') return json(400, { error: 'invalid_request' });
   const isolated = fields.audience === SHIP_SANDBOX_AUDIENCE;
-  const recipient = shipRecipient(fields.site_id, input.registration);
+  const selfHosted = input.pass !== undefined
+    && (input.pass.shipOrigin !== HOSTED_PASS_CONFIG.shipOrigin || input.pass.issuer !== HOSTED_PASS_CONFIG.issuer);
+  const recipient = selfHosted ? null : shipRecipient(fields.site_id, input.registration);
   const expectedKeys = isolated ? 'audience,generation,scope,site_id' : 'audience,scope,site_id';
   if (Object.keys(fields).sort().join(',') !== expectedKeys) return json(400, { error: 'invalid_request' });
   if (isolated && (!recipient || fields.generation !== recipient.generation || fields.scope !== 'ship:orders')) return json(403, { error: 'ship_recipient_mismatch' });
@@ -227,39 +341,99 @@ export async function issueStorePass(input: {
   if (service?.service === 'ship' && recipient && !isolated) return json(403, { error: 'ship_recipient_mismatch' });
   if (!service && !settingsPass) return json(400, { error: 'invalid_request' });
 
-  const minute = Math.floor(Date.now() / 60_000), hash = await hashKey(key);
+  const hash = await hashKey(key);
+  const scoped = Boolean(input.expectedSubject && input.expectedOrganizationId);
+  const keyScopeGuard = scoped
+    ? ` AND EXISTS (SELECT 1 FROM dinkuskit_store_identity i JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        WHERE i.site_id = dinkuskit_plugin_key.site_id AND i.account_subject = ? AND o.organization_id = ?
+          ${input.expectedOwnerUserId ? 'AND o.owner_user_id = ?' : ''}
+          AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1 AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL})`
+    : ` AND NOT EXISTS (SELECT 1 FROM dinkuskit_store_identity i
+        LEFT JOIN dinkuskit_organization o ON o.authority_subject = i.account_subject
+        WHERE i.site_id = dinkuskit_plugin_key.site_id
+          AND (i.account_subject LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' OR o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%'))`;
   // Only a plugin's own key from Connect: a key pasted before Connect no longer works (store-connect-no-paste-082).
-  const used = await input.db.prepare(`UPDATE dinkuskit_plugin_key SET
-      window_count = CASE WHEN window_start = ? THEN window_count + 1 ELSE 1 END,
-      window_start = ?, last_used_at = ?
-    WHERE key_hash = ? RETURNING site_id, plugin, window_count`)
-    .bind(minute, minute, now(), hash).first<{ site_id: string; plugin: KeyedPlugin; window_count: number }>();
-  if (!used) return json(401, { error: 'invalid_store_key' });
+  // Compute the minute bucket from SQLite's live clock monotonically so delayed requests never rewind window_start,
+  // and keep last_used_at >= created_at even when a same-second reconnect advanced created_at into the next second.
+  let used: { site_id: string; plugin: KeyedPlugin; window_count: number } | null;
+  try {
+    used = await input.db.prepare(`UPDATE dinkuskit_plugin_key SET
+        window_count = CASE
+          WHEN MAX(window_start, CAST(unixepoch() / 60 AS INTEGER)) = window_start THEN window_count + 1
+          ELSE 1
+        END,
+        window_start = MAX(window_start, CAST(unixepoch() / 60 AS INTEGER)),
+        last_used_at = MAX(unixepoch(), created_at, COALESCE(last_used_at, 0))
+      WHERE key_hash = ?${keyScopeGuard} RETURNING site_id, plugin, window_count`)
+      .bind(hash, ...(scoped
+        ? [
+          input.expectedSubject!, input.expectedOrganizationId!,
+          ...(input.expectedOwnerUserId ? [input.expectedOwnerUserId] : []),
+          input.expectedOrganizationId!, input.expectedOrganizationId!,
+        ]
+        : []))
+      .first<{ site_id: string; plugin: KeyedPlugin; window_count: number }>();
+  } catch (error) {
+    if (scoped && isMissingPassServiceOwnerTableError(error)) return json(403, { error: 'owner_unavailable' });
+    throw error;
+  }
+  if (!used) {
+    if (scoped) {
+      const foreignKey = await input.db.prepare('SELECT 1 AS yes FROM dinkuskit_plugin_key WHERE key_hash = ?').bind(hash).first<{ yes: number }>();
+      if (foreignKey) return json(403, { error: 'owner_unavailable' });
+    }
+    return json(401, { error: 'invalid_store_key' });
+  }
   if (used.window_count > STORE_PASS_LIMIT_PER_MINUTE) return json(429, { error: 'rate_limited' });
   if (used.site_id !== fields.site_id) return json(403, { error: 'site_mismatch' });
   // A plugin's key gets only its plugin's passes; only Commerce's reads checkout settings.
   if (!PLUGIN_KEY_SCOPES[used.plugin].includes(fields.scope as string)) return json(403, { error: 'scope_not_allowed' });
 
-  const store = await input.db.prepare(`SELECT i.account_subject, i.site_origin, g.revoked, g.revoked_by,
-      ${STORE_ACTIVE} AS store_active
-    FROM dinkuskit_store_identity i
-    LEFT JOIN dinkuskit_service_grant g ON g.site_id = i.site_id AND g.service = ?
-    WHERE i.site_id = ?`).bind(service?.service ?? '', used.site_id)
-    .first<{ account_subject: string; site_origin: string; revoked: number | null; revoked_by: string | null; store_active: number }>();
-  if (!store || Number(store.store_active) !== 1) return json(403, { error: 'store_suspended' });
+  const storeScopeGuard = scoped
+    ? ` AND i.account_subject = ? AND EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.organization_id = ?${input.expectedOwnerUserId ? ' AND o.owner_user_id = ?' : ''} AND o.authority_subject = i.account_subject AND (SELECT COUNT(*) FROM dinkuskit_organization) = 1) AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`
+    : ` AND i.account_subject NOT LIKE '${SELF_HOSTED_BUSINESS_PREFIX}%' AND NOT EXISTS (SELECT 1 FROM dinkuskit_organization o WHERE o.authority_subject = i.account_subject AND o.organization_id LIKE '${SELF_HOSTED_ORG_PREFIX}%')`;
+  // Atomically verify this exact key is still current alongside store, business, service-grant, and checkout test-mode state.
+  let store: { account_subject: string; site_origin: string; revoked: number | null; revoked_by: string | null; commerce_live: number | null; store_active: number } | null;
+  try {
+    store = await input.db.prepare(`SELECT i.account_subject, i.site_origin, g.revoked, g.revoked_by,
+        cs.live AS commerce_live, ${STORE_ACTIVE} AS store_active
+      FROM dinkuskit_store_identity i
+      JOIN dinkuskit_plugin_key k ON k.site_id = i.site_id AND k.key_hash = ? AND k.plugin = ?
+      LEFT JOIN dinkuskit_service_grant g ON g.site_id = i.site_id AND g.service = ?
+      LEFT JOIN dinkuskit_commerce_settings cs ON cs.site_id = i.site_id
+      WHERE i.site_id = ?${storeScopeGuard}`)
+      .bind(hash, used.plugin, service?.service ?? '', used.site_id, ...(scoped
+        ? [
+          input.expectedSubject!, input.expectedOrganizationId!,
+          ...(input.expectedOwnerUserId ? [input.expectedOwnerUserId] : []),
+          input.expectedOrganizationId!, input.expectedOrganizationId!,
+        ]
+        : []))
+      .first<{ account_subject: string; site_origin: string; revoked: number | null; revoked_by: string | null; commerce_live: number | null; store_active: number }>();
+  } catch (error) {
+    if (scoped && isMissingPassServiceOwnerTableError(error)) return json(403, { error: 'owner_unavailable' });
+    throw error;
+  }
+  if (!store) {
+    const stillCurrent = await input.db.prepare('SELECT 1 AS yes FROM dinkuskit_plugin_key WHERE key_hash = ? AND site_id = ? AND plugin = ?')
+      .bind(hash, used.site_id, used.plugin).first<{ yes: number }>();
+    if (!stillCurrent) return json(401, { error: 'invalid_store_key' });
+    return scoped ? json(403, { error: 'owner_unavailable' }) : json(403, { error: 'store_suspended' });
+  }
+  if (Number(store.store_active) !== 1) return json(403, { error: 'store_suspended' });
   if (service && store.revoked === 1 && store.revoked_by === 'operator') return json(403, { error: 'service_cut_off' });
   if (service && store.revoked !== 0) return json(403, { error: 'service_not_enabled' });
 
-  if (isolated && !await shipTestMode(input.db, used.site_id, recipient)) return json(403, { error: 'ship_test_required' });
+  if (isolated && (store.commerce_live === null || Number(store.commerce_live) !== 0)) return json(403, { error: 'ship_test_required' });
   const signed = await signServicePass({
     subject: store.account_subject, siteId: used.site_id, audience: service?.audience ?? ownPass!.audience,
-    scope: service?.scope ?? ownPass!.scope, privateJwkJson: input.privateJwkJson,
+    scope: service?.scope ?? ownPass!.scope, privateJwkJson: input.privateJwkJson, pass: input.pass,
     // The store's web address as Connect checked it, so Payments can send shoppers back to the store.
     claims: { site_origin: store.site_origin, ...(isolated ? shipClaims(recipient) : {}),
       // The connected-to read stops the moment this exact key is cancelled, disconnected or replaced.
       ...(ownPass === STORE_CONNECTION_PASS ? { plugin: used.plugin, key_ref: await keyRef(hash) } : {}) }, backdateSeconds: 2,
   });
   if (!signed.ok) return json(503, { error: 'signing_unavailable' });
-  await persistPublicJwk(input.db, signed.kid, signed.publicJwk);
+  if (!input.pass) await persistPublicJwk(input.db, signed.kid, signed.publicJwk);
   return json(200, { access_token: signed.token, token_type: 'Bearer', expires_in: signed.expiresIn });
 }

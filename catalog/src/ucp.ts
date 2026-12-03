@@ -55,27 +55,31 @@ function offerVariants(row: OfferRow): UcpVariant[] {
   }));
 }
 
+export type VariantFilter = { available: boolean; priceMin?: number; priceMax?: number };
+
 /**
- * One product from the rows that share its universal id. Every row supplies its store's
- * offers, in the order given, so one product can list several sellers. The first row
- * supplies the words, pictures and page. `availableOnly` leaves out variants that cannot
- * be bought now; the words, pictures and page then come from the first row that still
- * has a variant in the answer.
+ * One product from the rows that share its universal id. A filtered result takes
+ * its words, pictures and page from the first row with a matching variant. For
+ * price-filtered lookup, only those rows also supply options and seller counts.
  */
-export function toProduct(rows: OfferRow[], availableOnly: boolean): UcpProduct | null {
-  const variantsByRow = rows.map(row => offerVariants(row).filter(variant => !availableOnly || variant.availability.available));
-  const leadIndex = availableOnly ? variantsByRow.findIndex(group => group.length > 0) : 0;
-  const lead = leadIndex >= 0 ? rows[leadIndex] : undefined;
-  if (!lead) return null;
-  const variants = variantsByRow.flatMap(group => group);
-  if (!variants.length) return null;
+export function toProduct(rows: OfferRow[], { available, priceMin, priceMax }: VariantFilter): UcpProduct | null {
+  const hasPriceFilter = priceMin !== undefined || priceMax !== undefined;
+  const variantsByRow = rows.map(row => offerVariants(row).filter(variant =>
+    (!available || variant.availability.available) &&
+    (priceMin === undefined || variant.price.amount >= priceMin) &&
+    (priceMax === undefined || variant.price.amount <= priceMax)));
+  const leadIndex = available || hasPriceFilter ? variantsByRow.findIndex(group => group.length > 0) : 0;
+  const lead = rows[leadIndex];
+  const variants = variantsByRow.flat();
+  if (!lead || !variants.length) return null;
+  const included = hasPriceFilter ? rows.filter((_, index) => variantsByRow[index]?.length) : rows;
   const prices = variants.map(variant => variant.price.amount);
   const options: UcpProduct['options'] = [];
-  for (const row of rows) for (const option of parse<{ name: string; values: string[] }[]>(row.options, [])) {
+  for (const row of included) for (const option of parse<{ name: string; values: string[] }[]>(row.options, [])) {
     const known = options.find(item => item.name === option.name) ?? options[options.push({ name: option.name, values: [] }) - 1]!;
     for (const label of option.values) if (!known.values.some(value => value.label === label)) known.values.push({ label });
   }
-  const sellers = new Set(rows.map(row => row.site_id));
+  const sellers = new Set(included.map(row => row.site_id));
   return {
     id: lead.upid, title: lead.title, description: { plain: lead.description }, url: lead.url,
     ...(lead.category_id ? { categories: [{ value: lead.category_id, taxonomy: 'shopify' }] } : {}),

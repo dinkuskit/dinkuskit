@@ -2,9 +2,13 @@
 
 This is the order for a merchant who runs DinkusKit on their own Cloudflare account. dinkuskit.com keeps its own sign-in, account pages, and API routes. Those do not move. The pass service in this repository is the piece that replaces dinkuskit.com for Connect, store keys, five-minute passes, the public key set, and checkout settings.
 
-Do these five deploys in order. Each one can live in the same Cloudflare account or in its own account. A secret stays on the worker that uses it. Do not copy a secret from one worker onto another.
+## Before you provision anything
 
-The commands below are what you run, on your own account, when you are ready. Nothing in this repository's tests deploys, creates a Cloudflare account, or calls the live network.
+In EmDash's plugin Registry, check that you can install a released version of **DinkusKit Commerce (self-hosted)** (`dinkus-commerce-self-hosted`). For checkout, you also need a compatible Payments plugin that can connect to your own pass service. For labels, check for compatible Ship support as well. The standard hosted listings are not substitutes. A branch build or a passing local test does not make a listing installable.
+
+If the releases you need are not available, stop here. You can still [test the pass service locally](#local-test-with-no-deploy) without creating Cloudflare resources or changing your store. If you already use hosted Commerce, leave it connected: the self-hosted listing has a separate Registry installation ID and cannot upgrade that install in place.
+
+Once the releases are available, set up the pieces in the order below. Each worker can live in the same Cloudflare account or in its own account. Keep each secret on the worker that uses it.
 
 ## Ownership map
 
@@ -119,7 +123,7 @@ The self-hosted listing has its own Registry installation id, different from the
 Do this registration before you tell anyone to use the storefront or press **Connect** as a shopper.
 
 1. Point the listing at your pass service (step 4 above: `PASS_BASE_URL`, or the origin of `PASS_ISSUER`). Confirm the base is not `https://dinkuskit.com`.
-2. Read that listing's exact callback from its Connect request: the `callback_uri` it sends is `https://{store-origin}/_emdash/admin/plugins/{installed-plugin-id}/settings` (for example `https://store.example.com/_emdash/admin/plugins/r_selfhostedcomm01/settings`). That value is the store's site origin plus the settings page of the installed listing.
+2. Open that installed listing's **Commerce settings** and copy its public HTTPS settings URL before pressing **Connect**. The `callback_uri` is the store origin plus `/_emdash/admin/plugins/{installed-plugin-id}/settings`, for example `https://store.example.com/_emdash/admin/plugins/r_selfhostedcomm01/settings`. Do not use the hosted listing's ID or copy a query or fragment.
 3. Add that exact value to `SELF_HOSTED_COMMERCE_CALLBACK` in `pass-service/wrangler.jsonc` `vars`, and redeploy the pass service with `npx wrangler deploy --config pass-service/wrangler.jsonc`. The value must be an https URL with that origin and that path, with no user name, query, or hash. The pass service accepts only that one origin and path for `dinkus-commerce-emdash` / `commerce` — it never accepts a wildcard. The system will reject a `POST /api/store-connections` whose `callback_uri` does not match it with `invalid_callback`, and that is fixed only by adding the matching `SELF_HOSTED_COMMERCE_CALLBACK` and redeploying.
 4. Register that store's site origin with the pass service: the listing sends `POST {pass}/api/store-connections` from the public https address in step 5. The pass service creates a pending connection and shows the approve link.
 5. You approve that connection as the owner at `{pass}/account/connect` with the saved owner token. The listing then fetches its `dk_store_` key at `POST {pass}/api/store-connections/token` and keeps it only in that plugin's encrypted setting. Only the hash lives in the pass service database. A wrong owner token is refused with `invalid_owner_token` and leaves the connection pending.

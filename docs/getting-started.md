@@ -18,7 +18,7 @@ Hosted Inventory is coming soon and is **not** a prerequisite for Commerce. When
 
 ## Hosted and self-host paths
 
-dinkuskit.com hosts accounts for stores that connect there. A merchant who runs the services on their own Cloudflare account follows [Self-hosting](self-hosting.md): the pass service, Payments, Ship, the Commerce (self-hosted) Registry listing, then the store. Pricing, billing, trial length, and rollout timing for hosted plans are undecided. This site does not sell a plan or collect payment details.
+dinkuskit.com hosts accounts for stores that connect there. To run the services yourself, start with the [Self-hosting release checks](self-hosting.md#before-you-provision-anything) before provisioning Workers. The pass service can be tested locally even before compatible plugin releases are available. Pricing, billing, trial length, and rollout timing for hosted plans are undecided. This site does not sell a plan or collect payment details.
 
 ## Commerce and Template Store
 

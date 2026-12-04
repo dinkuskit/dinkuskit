@@ -1,0 +1,57 @@
+---
+import Site from '../../layouts/Site.astro';
+import CheatSheet from '../../components/CheatSheet.astro';
+import FoolishAssumptions from '../../components/FoolishAssumptions.astro';
+import MarginCallout from '../../components/MarginCallout.astro';
+import { getVolume } from '../../volumes.ts';
+
+export const prerender = false;
+const volume = getVolume(Astro.params.slug ?? '');
+if (!volume) return Astro.redirect('/volumes', 302);
+const available = volume.availability === 'available';
+---
+<Site
+  title={`${volume.name} volume: ${volume.packageName}`}
+  description={`${volume.packageName} for a single EmDash operator: ${volume.solves} ${volume.statusLine}`}
+>
+  <div class="intro">
+    <p class="eyebrow">{volume.packageName} · {available ? 'Available now' : 'Planned volume'}</p>
+    <h1>The {volume.name} volume</h1>
+    <p class="lead">{volume.solves}</p>
+    <p><strong>{volume.statusLine}</strong></p>
+    {volume.release ? (
+      <p>
+        This overview is the fast path. The full, version-checked details live in the
+        <a href={volume.release.referencePath}>{volume.name} reference</a>
+        ({volume.release.versionScope}); when the two disagree, the reference wins.
+      </p>
+    ) : (
+      <p>
+        This volume is planned, so there is no install button to hunt for.
+        The available volumes on <a href="/volumes">the shelf</a> cover selling, payments, and
+        shipping today, and <a href="/getting-started">How it works</a> marks what is planned.
+      </p>
+    )}
+  </div>
+
+  <FoolishAssumptions />
+  <CheatSheet volume={volume} />
+
+  <section aria-labelledby="volume-margins">
+    <h2 id="volume-margins">Margin notes for {volume.name}</h2>
+    {volume.callouts.map(callout => (
+      <MarginCallout kind={callout.kind} title={callout.title}>
+        <p>{callout.body}</p>
+      </MarginCallout>
+    ))}
+  </section>
+
+  <section aria-labelledby="volume-next">
+    <h2 id="volume-next">Where to go next</h2>
+    <ul>
+      {volume.release && <li><a href={volume.release.referencePath}>{volume.name} reference ({volume.release.versionScope})</a> — every screen and rule, checked against the release.</li>}
+      <li><a href="/start">Start your store</a> — the setup checklist from a new EmDash site to a verified TEST order.</li>
+      <li><a href="/volumes">All volumes</a> — pick the next book only when the business needs it.</li>
+    </ul>
+  </section>
+</Site>

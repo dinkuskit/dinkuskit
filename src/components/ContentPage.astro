@@ -37,6 +37,7 @@ const action = {
         <h1>{page.title}</h1>
         <p class="lead">{page.description}</p>
         {action.label && action.href && <a class="intro-action" href={action.href}>{action.label}</a>}
+        <slot name="after-intro" />
       </div>
       <div class="page-sections" data-native-blocks>
         {segments.map(segment => segment.kind === 'account'

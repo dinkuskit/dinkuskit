@@ -1,0 +1,16 @@
+---
+import { FOOLISH_ASSUMPTIONS } from '../volumes.ts';
+---
+<section class="foolish-assumptions" aria-labelledby="foolish-assumptions-title">
+  <p class="eyebrow">Chapter 0</p>
+  <h2 id="foolish-assumptions-title">Foolish Assumptions</h2>
+  <p>Every DinkusKit volume is written as if these are true. If one is not, the book still works — you just bring more help than it expects.</p>
+  <ul>
+    {FOOLISH_ASSUMPTIONS.map(item => <li>{item}</li>)}
+  </ul>
+</section>
+<style>
+  .foolish-assumptions { border: 1px solid var(--accent-line); background: var(--accent-wash); border-radius: .5rem; padding: 1.25rem 1.5rem; margin: 2rem 0; }
+  .foolish-assumptions h2 { margin-top: .25rem; }
+  .foolish-assumptions li { margin: .5rem 0; line-height: 1.65; }
+</style>

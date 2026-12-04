@@ -1,0 +1,31 @@
+---
+import type { Volume } from '../volumes.ts';
+
+interface Props { volume: Volume }
+const { volume } = Astro.props;
+---
+<section class="cheat-sheet" aria-labelledby={`cheat-sheet-${volume.slug}`}>
+  <p class="eyebrow">Inside cover</p>
+  <h2 id={`cheat-sheet-${volume.slug}`}>60-Second Dinkus Cheat Sheet — {volume.name}</h2>
+  <p class="cheat-sheet-status">{volume.statusLine}</p>
+  <h3>What it solves on its own</h3>
+  <p>{volume.solves}</p>
+  <h3>{volume.stepsHeading}</h3>
+  <ol>
+    {volume.steps.map(step => <li>{step}</li>)}
+  </ol>
+  <h3>What unlocks with a second volume</h3>
+  <ul>
+    {volume.unlocks.map(item => <li>{item}</li>)}
+  </ul>
+  <h3>What stays human-gated</h3>
+  <ul>
+    {volume.humanGated.map(item => <li>{item}</li>)}
+  </ul>
+</section>
+<style>
+  .cheat-sheet { border: 2px dashed var(--accent-line); background: var(--surface); border-radius: .5rem; padding: 1.25rem 1.5rem; margin: 2rem 0; }
+  .cheat-sheet h3 { margin: 1.1rem 0 .4rem; font-size: 1rem; }
+  .cheat-sheet li { margin: .4rem 0; line-height: 1.65; }
+  .cheat-sheet-status { font-weight: 650; }
+</style>

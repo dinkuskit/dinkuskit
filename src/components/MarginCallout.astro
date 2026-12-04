@@ -1,0 +1,31 @@
+---
+import { MARGIN_CALLOUTS, type MarginCalloutKind } from '../volumes.ts';
+
+interface Props {
+  kind: MarginCalloutKind;
+  title: string;
+}
+const { kind, title } = Astro.props;
+const callout = MARGIN_CALLOUTS[kind];
+---
+{kind === 'under-the-hood' ? (
+  <details class="margin-callout margin-callout-hood">
+    <summary><span class="margin-callout-marker">{callout.marker}</span> — {title}</summary>
+    <div class="margin-callout-body"><slot /></div>
+  </details>
+) : (
+  <aside class:list={['margin-callout', kind === 'human-gate' ? 'margin-callout-gate' : 'margin-callout-shortcut']} aria-label={callout.label}>
+    <p class="margin-callout-heading"><span class="margin-callout-marker">{callout.marker}</span> — {title}</p>
+    <div class="margin-callout-body"><slot /></div>
+  </aside>
+)}
+<style>
+  .margin-callout { border: 1px solid var(--line); border-left: 4px solid var(--accent-line); background: var(--surface-soft); padding: .9rem 1.1rem; margin: 1.25rem 0; border-radius: .35rem; }
+  .margin-callout-gate { border-left-color: var(--error); }
+  .margin-callout-hood { border-left-color: var(--focus); }
+  .margin-callout-heading, .margin-callout summary { font-family: var(--font-label); font-size: .8rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; margin: 0 0 .5rem; }
+  .margin-callout summary { cursor: pointer; margin: 0; }
+  .margin-callout summary:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+  .margin-callout-marker { color: var(--accent); }
+  .margin-callout-body :global(p) { margin: .4rem 0 0; line-height: 1.65; }
+</style>

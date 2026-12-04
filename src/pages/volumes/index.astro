@@ -1,0 +1,67 @@
+---
+import Site from '../../layouts/Site.astro';
+import FoolishAssumptions from '../../components/FoolishAssumptions.astro';
+import MarginCallout from '../../components/MarginCallout.astro';
+import { MARGIN_CALLOUTS, UMBRELLA_POSITIONING, VOLUMES, volumePath } from '../../volumes.ts';
+
+export const prerender = false;
+---
+<Site
+  title="The DinkusKit volumes: one plugin, one job"
+  description="Single-operator business OS for EmDash: independently readable volumes for commerce, payments, and sandbox shipping practice — available now — with inventory and books planned. Payments and Ship require Commerce installed and connected first."
+>
+  <div class="intro">
+    <p class="eyebrow">{UMBRELLA_POSITIONING.eyebrow}</p>
+    <h1>{UMBRELLA_POSITIONING.headline}</h1>
+    <p class="lead">{UMBRELLA_POSITIONING.subhead}</p>
+    <p>
+      DinkusKit is a shelf of small books, not one giant manual. Each volume can be read
+      independently and covers one EmDash plugin doing one business job on your own site.
+      Read the book you need today — the others wait on the shelf until the business asks
+      for them. Installing has an order, though: Commerce installs and connects first, and
+      Payments and Ship each require Commerce installed and connected first. New here?
+      <a href="/getting-started">How it works</a> shows the whole shelf, and
+      <a href="/start">Start your store</a> walks the first setup.
+    </p>
+  </div>
+
+  <FoolishAssumptions />
+
+  <section aria-labelledby="volumes-shelf">
+    <h2 id="volumes-shelf">The volumes</h2>
+    <p>Available volumes link to their published reference. Planned volumes say so on the cover — there is nothing to install for them yet.</p>
+    <ul class="volume-list">
+      {VOLUMES.map(volume => (
+        <li class="volume-card">
+          <p class="eyebrow">{volume.packageName}</p>
+          <h3><a href={volumePath(volume)}>{volume.name} volume</a></h3>
+          <p>{volume.solves}</p>
+          <p class="volume-status">{volume.statusLine}</p>
+          <p><a href={volumePath(volume)}>Read the {volume.name} volume overview</a></p>
+        </li>
+      ))}
+    </ul>
+  </section>
+
+  <section aria-labelledby="volumes-margins">
+    <h2 id="volumes-margins">How to read the margins</h2>
+    <p>Three marks repeat in every volume and in the docs. Learn these and you can skim any chapter:</p>
+    <ul>
+      {Object.values(MARGIN_CALLOUTS).map(callout => (
+        <li><strong>{callout.marker}</strong> — {callout.purpose}</li>
+      ))}
+    </ul>
+    <MarginCallout kind="shortcut" title="Start with one volume">
+      <p>Pick the pain you have today — selling, getting paid, or practising shipping — and read that volume first. If the pain is payments or shipping, install and connect Commerce first, because Payments and Ship require it; then add the volume you need. A further volume is a later, smaller decision.</p>
+    </MarginCallout>
+    <MarginCallout kind="human-gate" title="Agents stop here">
+      <p>Supervised agents start read-only on every volume. Before money, stock, or a locked period changes, work pauses for your confirmation — that pause is a feature, not a speed bump.</p>
+    </MarginCallout>
+  </section>
+</Site>
+<style>
+  .volume-list { list-style: none; padding: 0; display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); }
+  .volume-card { border: 1px solid var(--line); background: var(--surface); border-radius: .5rem; padding: 1.1rem 1.25rem; }
+  .volume-card h3 { margin: .3rem 0 .5rem; }
+  .volume-status { font-weight: 650; }
+</style>

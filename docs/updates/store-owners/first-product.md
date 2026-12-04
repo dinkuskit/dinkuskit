@@ -1,44 +1,35 @@
 ---
 article: store-owners/first-product
-base: sha256:41c3019e1bbdff8936fc2e9191e505b198702206ccaa65c023430f8e251c783a
+base: sha256:6569bb6d93f8c07a0a68fc552a85b28cdb33fc9456c113405cfbeba7a9892df6
 title: "Add your first product"
 summary: "Create a simple product, save its price and availability, and check what a customer sees."
 audience: "Store owners"
 product: "Commerce"
-version_scope: "Commerce 0.6.0; EmDash 1.2.0; unmanaged product workflow"
+version_scope: "Commerce 0.8.0 (stable Registry), verified on EmDash 1.4.0; manual availability"
 ---
 
 ## What you will finish
 
-One simple, unmanaged product with a saved price and availability, on a published product page that customers can see. These controls match the Commerce 0.6.0 Registry bundle, where **Content \> Products** is the one place to manage a product.
+One simple product with a saved price and manual availability, on a published product page that customers can see. You do not need Inventory for this walkthrough.
 
 ## Before you start
 
-Complete [store setup](/docs/store-owners/setup). Your site needs the **Products** content type with a Commerce product field and a publish check, and your storefront must read Commerce's public catalog. Use a synthetic test product, such as **Sample postcard**, with an unused SKU such as `DOCS-POSTCARD-01`; those values are examples, not required identifiers.
+Start with a store that already has Commerce installed, a **Products** content type, and a storefront that reads Commerce's public catalog. The site also needs a publish check that puts the product on sale when its page is published. If you still need to connect the store, see [store setup](/docs/store-owners/setup). Older setup instructions may describe a Commerce product field on the page; for this walkthrough, Commerce 0.8.0 saves the product-to-page link itself.
 
-For the first product, keep stock unmanaged. Inventory is not required for this path, and the **Manage stock** switch is marked Coming soon.
+## Make the product page and save its price
 
-## Make the product page
+1. In the EmDash sidebar, open **Products**. Create a page titled **Sample postcard** and press the page's **Save** to create a Draft.
+2. Open **Dinkus Commerce** beside the saved draft. On a phone, open the editor's **Settings** first. The panel says “Save makes the product as a Draft.” Enter `12.00` in **Regular** and leave **Sale** blank. Leave **SKU** blank to generate one, or enter an unused SKU such as `DOCS-POSTCARD-01`.
+3. Choose **In stock** for **Stock status** and select **Physical** for this sample. Enter **Weight (oz)** if your shipping setup needs it. With manual availability, the status is a choice, not a quantity count.
+4. Press **Save** inside **Dinkus Commerce**. Check that **Pricing & stock** shows the saved Regular price. You do not need to save the page again to link the product.
 
-1. Open **Content \> Products** and create a page titled **Sample postcard**. Press **Save** so it exists as a Draft.
-2. In the **Dinkus Commerce** panel beside the editor, the page says "Not a product yet. Add price and stock to sell it." Type the SKU in **SKU (optional)**, or leave it blank to have one made from the title, and press **Add price and stock**.
-3. Commerce makes a Draft product named from the page title and links it to the page. EmDash asks you to apply the link; press **Save** on the page to keep it.
-
-To sell an existing product that has no page yet, choose it under **Or one without a page** and press **Sell it here** instead. Keep the permanent product ID separate from its editable SKU.
-
-## Price it and set availability
-
-In the panel, enter `12.00` in **Regular** for this example. Leave **Sale** blank unless you intend a lower sale price. A product without a Regular price is not listed, and it does not become a free product.
-
-For **Stock status**, choose **In stock** for this sample. **Out of stock** and **On backorder** are deliberate merchant choices, not physical quantity counts. Press **Save** in the panel.
-
-For a physical product, enter **Weight (oz)** under **Shipping weight** and press **Save weight** when your shipping setup needs it. Photos, choices such as Color and Size, and GTIN, MPN and Brand are in the same panel; keep choices outside this first simple-product check.
+If Commerce refuses the price, correct it in **Dinkus Commerce** and save again before publishing. A blank Regular price leaves the product off the shop; it does not make it free. For a photo, use the separate **Product image & gallery** panel. Leave variants and identifiers for later.
 
 ## Publish to put it on sale
 
-The product is a Draft, and not buyable, until its page is published. Press **Publish** on the page. The store's publish check then puts the product on sale, and the panel shows it **On sale**. Unpublishing or deleting the page takes it off the shop again.
+The product is a Draft and cannot be bought yet. Close **Settings** if it covers the editor, choose **Publish** or **Publish now** on the page, and confirm with **Publish now**. The store's publish check puts the product on sale, and the panel shows **On sale**. Unpublishing or deleting the page takes it off the shop again.
 
-To retire a product, press **Move to Trash** on its page. That archives the product: it leaves the shop, its old address answers "not found", and past orders keep it. To sell it again, open **Content \> Products**, choose the **Trash** tab, open **Actions** on the page and press **Restore**. The page comes back as a Draft, and publishing it puts the product back on sale.
+To retire a product, press **Move to Trash** on its page. The product leaves the shop, its old address answers "not found", and past orders keep it. To sell it again, open **Products**, choose the **Trash** tab, open **Actions** on the page and press **Restore**. The page comes back as a Draft, and publishing it puts the product back on sale.
 
 ## Check the storefront
 
@@ -48,9 +39,7 @@ A saved admin product is not proof of publication. Confirm the storefront reads 
 
 ## If the product is missing
 
-Check that the page is published, the panel says **On sale** rather than Draft or Archived, the Regular price was saved, and the stock status is listable. If the panel still says Draft after publishing, the site's publish check did not run; ask the site's developer. Confirm the storefront reads the correct installation and follows every catalog page: a filtered page can hold no products while still returning a continuation cursor.
-
-**Commerce settings** lists **Products without a page**, each with **Make a page**, for products made before this screen or whose page was removed.
+Check that the page is published, **Regular** is saved, and the panel says **On sale**. **Published: off the shop** means the price is missing. If the product still says Draft after you publish the page, ask your developer to check that the site's publish check supports the installed Commerce release. If the panel says **On sale** but the product is missing, check that the storefront uses the correct Commerce installation.
 
 ## Next step
 
@@ -58,8 +47,6 @@ Check that the page is published, the panel says **On sale** rather than Draft o
 
 ## Sources
 
-- [Product panel forms and labels](https://github.com/dinkuskit/commerce/blob/7b9923d8dfd3bc83513efe5ac80cff0bd6656e12/src/admin/products.ts).
-- [One product screen and product states](https://github.com/dinkuskit/commerce/blob/7b9923d8dfd3bc83513efe5ac80cff0bd6656e12/docs/implementation/one-product-screen.md).
-- [Public catalog projection](https://github.com/dinkuskit/commerce/blob/7b9923d8dfd3bc83513efe5ac80cff0bd6656e12/src/features/catalog/public.ts).
-- [Price rules](https://github.com/dinkuskit/commerce/blob/7b9923d8dfd3bc83513efe5ac80cff0bd6656e12/src/features/catalog/price.ts).
-- [Template Store publish check](https://github.com/dinkuskit/template-store/blob/bcbfe13629fb972ca4af28e3480bf2da45558b0b/FEATURE_MAP.md).
+- [Commerce 0.8.0 product panel forms and labels](https://github.com/dinkuskit/commerce/blob/v0.8.0/src/admin/products.ts) and [product screen and states](https://github.com/dinkuskit/commerce/blob/v0.8.0/docs/implementation/one-product-screen.md).
+- [Commerce 0.8.0 public catalog](https://github.com/dinkuskit/commerce/blob/v0.8.0/src/features/catalog/public.ts) and [price rules](https://github.com/dinkuskit/commerce/blob/v0.8.0/src/features/catalog/price.ts).
+- [Template Store publish check with Commerce 0.8.0](https://github.com/dinkuskit/template-store/blob/f36abc174e8897100f2286d054b2a49cb3da5b32/FEATURE_MAP.md).

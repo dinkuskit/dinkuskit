@@ -28,7 +28,7 @@ const searchData = JSON.stringify(entries.map(item => searchRecord(site, item)))
   <span class="docs-section-name">{entry.section}</span>
   <button class="docs-menu-button" type="button" aria-controls="docs-drawer" aria-expanded="false" hidden>Browse docs</button>
 </div>
-<div class="docs-grid" data-docs-shell>
+<div class="docs-grid">
   <aside class="docs-sidebar" aria-label="Browse documentation">
     <div id="docs-browser">
       <div class="docs-search" hidden>
@@ -136,8 +136,10 @@ const searchData = JSON.stringify(entries.map(item => searchRecord(site, item)))
   const sidebar = document.querySelector<HTMLElement>('.docs-sidebar');
   const drawerContent = document.querySelector<HTMLElement>('[data-drawer-content]');
   if (menu && drawer && browser && sidebar && drawerContent && typeof drawer.showModal === 'function') {
-    menu.hidden = false;
-    document.querySelector('[data-docs-shell]')?.classList.add('docs-enhanced');
+    const narrow = window.matchMedia('(max-width: 900px)');
+    let sidebarFocus: HTMLElement | null = null;
+    menu.hidden = !narrow.matches;
+    sidebar.hidden = narrow.matches;
     menu.addEventListener('click', () => {
       drawerContent.append(browser);
       drawer.showModal();
@@ -149,7 +151,10 @@ const searchData = JSON.stringify(entries.map(item => searchRecord(site, item)))
       sidebar.append(browser);
       document.body.classList.remove('docs-drawer-open');
       menu.setAttribute('aria-expanded', 'false');
-      menu.focus();
+      // The drawer and sidebar share the same controls. Restore focus after moving them.
+      if (narrow.matches) menu.focus();
+      else (sidebarFocus ?? input)?.focus();
+      sidebarFocus = null;
     });
     drawer.querySelector('[data-close-docs]')?.addEventListener('click', () => drawer.close());
     drawer.addEventListener('click', event => {
@@ -159,8 +164,16 @@ const searchData = JSON.stringify(entries.map(item => searchRecord(site, item)))
     drawer.addEventListener('click', event => {
       if ((event.target as HTMLElement).closest('a')) drawer.close();
     });
-    window.matchMedia('(min-width: 901px)').addEventListener('change', event => {
-      if (event.matches && drawer.open) drawer.close();
+    narrow.addEventListener('change', event => {
+      const active = document.activeElement;
+      menu.hidden = !event.matches;
+      // Hand off focus before hiding the sidebar; CSS alone can blur it first.
+      if (event.matches && !drawer.open && browser.contains(active)) menu.focus();
+      sidebar.hidden = event.matches;
+      if (!event.matches && drawer.open) {
+        sidebarFocus = active instanceof HTMLElement && browser.contains(active) ? active : null;
+        drawer.close();
+      }
     });
   }
 </script>

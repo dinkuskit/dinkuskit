@@ -240,7 +240,89 @@
               "slug": "note",
               "label": "Small note",
               "type": "text"
+            },
+            {
+              "slug": "paths",
+              "label": "Applicable paths",
+              "type": "multiSelect",
+              "validation": {
+                "options": [
+                  "solopreneur",
+                  "dev-starter",
+                  "dev-existing"
+                ]
+              }
+            },
+            {
+              "slug": "badge",
+              "label": "Stage badge",
+              "type": "string"
             }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "start_paths",
+      "label": "Audience path chooser",
+      "category": "Start page",
+      "description": "Two audience paths (For solopreneurs and For developers with starter/existing choices) plus an optional Try the Playground aside.",
+      "currentVersion": 1,
+      "versions": [
+        {
+          "version": 1,
+          "fields": [
+            { "slug": "heading", "label": "Heading", "type": "string", "required": true },
+            { "slug": "solopreneur_heading", "label": "Solopreneur card heading", "type": "string", "required": true },
+            { "slug": "solopreneur_action_label", "label": "Solopreneur action label", "type": "string", "required": true },
+            { "slug": "solopreneur_summary", "label": "Solopreneur summary", "type": "text", "required": true },
+            { "slug": "solopreneur_detail", "label": "Solopreneur details", "type": "text" },
+            { "slug": "solopreneur_pending_note", "label": "Solopreneur pending/approval note", "type": "text" },
+            { "slug": "dev_heading", "label": "Developer card heading", "type": "string", "required": true },
+            { "slug": "dev_action_label", "label": "Developer action label", "type": "string", "required": true },
+            { "slug": "dev_summary", "label": "Developer summary", "type": "text", "required": true },
+            { "slug": "dev_starter_heading", "label": "Starter option heading", "type": "string", "required": true },
+            { "slug": "dev_starter_badge", "label": "Starter availability badge", "type": "string" },
+            { "slug": "dev_starter_body", "label": "Starter option description", "type": "text" },
+            { "slug": "dev_starter_link_label", "label": "Starter quickstart link label", "type": "string" },
+            { "slug": "dev_starter_link_href", "label": "Starter quickstart link URL", "type": "string" },
+            { "slug": "dev_existing_heading", "label": "Existing site option heading", "type": "string", "required": true },
+            { "slug": "dev_existing_body", "label": "Existing site option description", "type": "text" },
+            { "slug": "dev_existing_link_label", "label": "Integration guide link label", "type": "string" },
+            { "slug": "dev_existing_link_href", "label": "Integration guide link URL", "type": "string" },
+            { "slug": "dev_docs_note", "label": "Developer docs note", "type": "text" },
+            { "slug": "dev_docs_link_label", "label": "Developer docs link label", "type": "string" },
+            { "slug": "dev_docs_link_href", "label": "Developer docs link URL", "type": "string" },
+            { "slug": "playground_heading", "label": "Playground aside heading", "type": "string" },
+            { "slug": "playground_body", "label": "Playground aside description", "type": "text" },
+            { "slug": "playground_link_label", "label": "Playground link label", "type": "string" },
+            { "slug": "playground_link_href", "label": "Playground link URL", "type": "string" }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "start_prerequisites",
+      "label": "Before you start prerequisites",
+      "category": "Start page",
+      "description": "Distinguishes local starter preview from connected-store prerequisites before Step 1.",
+      "currentVersion": 1,
+      "versions": [
+        {
+          "version": 1,
+          "fields": [
+            { "slug": "heading", "label": "Heading", "type": "string", "required": true },
+            { "slug": "badge", "label": "Badge", "type": "string" },
+            { "slug": "scope_heading", "label": "Local vs connected heading", "type": "string" },
+            { "slug": "scope_body", "label": "Local vs connected body", "type": "text" },
+            { "slug": "item_1_heading", "label": "Prerequisite 1 heading", "type": "string", "required": true },
+            { "slug": "item_1_body", "label": "Prerequisite 1 body", "type": "text", "required": true },
+            { "slug": "item_2_heading", "label": "Prerequisite 2 heading", "type": "string", "required": true },
+            { "slug": "item_2_body", "label": "Prerequisite 2 body", "type": "text", "required": true },
+            { "slug": "item_3_heading", "label": "Prerequisite 3 heading", "type": "string", "required": true },
+            { "slug": "item_3_body", "label": "Prerequisite 3 body", "type": "text", "required": true },
+            { "slug": "item_4_heading", "label": "Prerequisite 4 heading", "type": "string", "required": true },
+            { "slug": "item_4_body", "label": "Prerequisite 4 body", "type": "text", "required": true }
           ]
         }
       ]
@@ -321,6 +403,16 @@
           "type": "string"
         },
         {
+          "slug": "secondary_action_label",
+          "label": "Secondary button label",
+          "type": "string"
+        },
+        {
+          "slug": "secondary_action_href",
+          "label": "Secondary button link",
+          "type": "string"
+        },
+        {
           "slug": "layout",
           "label": "Layout",
           "type": "blocks",
@@ -329,6 +421,8 @@
               "text_section",
               "start_account",
               "start_checklist",
+              "start_paths",
+              "start_prerequisites",
               "start_step",
               "plugin_row",
               "sandbox_simulator"
@@ -510,6 +604,8 @@
           "description": "Enterprise business tools. Zero enterprise bloat. So easy a Dinkus could do it. Open-source, agentic and composable commerce for your own EmDash ecommerce CMS on Astro: manage products, orders, Stripe payments and USPS shipping labels from the admin, and let the agent you choose help through the same tools, with only the access you give it. You keep your site, your data and your own payment account.",
           "action_label": "Start your store",
           "action_href": "/start",
+          "secondary_action_label": "Try the Playground",
+          "secondary_action_href": "https://playground.dinkuskit.com/",
           "layout": [
             {
               "_type": "text_section",
@@ -552,6 +648,8 @@
         "data": {
           "title": "How DinkusKit fits together.",
           "description": "Composable, headless commerce and business operating system plugins for the EmDash ecommerce CMS and Astro: standalone tools you add one at a time, run by you from the admin, with your own agent helping where you allow it—so easy a Dinkus could do it.",
+          "action_label": "Start your store",
+          "action_href": "/start",
           "layout": [
             {
               "_type": "text_section",
@@ -604,8 +702,8 @@
         "slug": "start",
         "status": "published",
         "data": {
-          "title": "You've tried the playground. Now run your own.",
-          "description": "Your store is an EmDash ecommerce CMS and Astro site you own on Cloudflare. DinkusKit adds open-source ecommerce—so easy a Dinkus could do it: Commerce for products and orders, Payments for Stripe card checkout, and Ship to buy USPS shipping labels. Four steps get you from nothing to a test order.",
+          "title": "Start your DinkusKit store",
+          "description": "DinkusKit runs on your own EmDash site on Cloudflare with Commerce, Payments, and optional Ship. Choose your path below to preview the Store Starter locally, integrate an existing EmDash site, or set up and run a connected test store.",
           "layout": [
             {
               "_type": "plugin_row",
@@ -620,6 +718,36 @@
               ]
             },
             {
+              "_type": "start_paths",
+              "_version": 1,
+              "_key": "start-paths-0",
+              "heading": "Choose your path",
+              "solopreneur_heading": "For solopreneurs",
+              "solopreneur_action_label": "Set up and run your store",
+              "solopreneur_summary": "Confirm your EmDash storefront is ready, connect Commerce and Payments, publish a product, and verify your first Stripe TEST order in admin.",
+              "solopreneur_detail": "Works with Store Starter or an existing EmDash site that already has product pages, cart, checkout, and a publish check.",
+              "solopreneur_pending_note": "No compatible storefront yet? Start with Store Starter or ask a developer to add the integration first. Waiting on business approval? Resume under Your stores once approved.",
+              "dev_heading": "For developers",
+              "dev_action_label": "Build or integrate a storefront",
+              "dev_summary": "Run the seeded Store Starter locally to make a first edit, or wire Commerce into an existing EmDash site.",
+              "dev_starter_heading": "Store Starter",
+              "dev_starter_badge": "Developer preview",
+              "dev_starter_body": "Run a seeded storefront locally, make a visible change, and see which steps stay local versus what a connected store requires. Supported starter and Commerce release pairing is pending.",
+              "dev_starter_link_label": "Store Starter quickstart",
+              "dev_starter_link_href": "https://github.com/dinkuskit/template-store/blob/main/docs/v1-setup.md",
+              "dev_existing_heading": "Integrate an existing EmDash site",
+              "dev_existing_body": "Add the products collection with commerce_item_id, product pages, cart, checkout, and the publish check before attempting a test order.",
+              "dev_existing_link_label": "Developer integration guide",
+              "dev_existing_link_href": "/docs/developers/integrate",
+              "dev_docs_note": "Building add-ons, filing feature requests, or contributing?",
+              "dev_docs_link_label": "Read the developer docs",
+              "dev_docs_link_href": "/docs/start-here",
+              "playground_heading": "Try the Playground",
+              "playground_body": "Open a disposable store with sample data to explore admin and checkout before setting up your own site. Main setup steps work without visiting the Playground first.",
+              "playground_link_label": "Try the Playground",
+              "playground_link_href": "https://playground.dinkuskit.com/"
+            },
+            {
               "_type": "start_account",
               "_version": 1,
               "_key": "start-0",
@@ -632,53 +760,136 @@
               "sandbox_label": "Simulate a Dinkus Run"
             },
             {
+              "_type": "start_prerequisites",
+              "_version": 1,
+              "_key": "start-prereqs-0",
+              "heading": "Before you start",
+              "badge": "Prerequisites",
+              "scope_heading": "Local preview vs. connected test store",
+              "scope_body": "Store Starter (Developer preview) runs locally so you can render a seeded storefront and see a visible edit without hosted services. Completing the connected-store test journey below requires a public https:// site, Registry plugins, and DinkusKit account approval.",
+              "item_1_heading": "Compatible storefront & public https://",
+              "item_1_body": "Installing plugins does not add shop pages to arbitrary themes. You need product pages, cart, checkout, a publish check (included in Store Starter), a public https:// address for Registry Connect, site Administrator access, and business-owner approval.",
+              "item_2_heading": "Stripe TEST mode only",
+              "item_2_body": "The current payment journey runs in Stripe TEST mode only until live payments open after DinkusKit ships real orders. Verify Connected: Stripe test mode in Payments.",
+              "item_3_heading": "Synced checkout settings",
+              "item_3_body": "Connect Commerce first, then Payments. Save test-mode checkout settings under Your stores at DinkusKit.com, then fetch them in Commerce settings and confirm they are up to date.",
+              "item_4_heading": "Organization admission",
+              "item_4_body": "The first organization of each of the first 50 qualifying people receives automatic admission. Later organizations wait for operator approval; once approved, resume under Your stores."
+            },
+            {
               "_type": "start_checklist",
               "_version": 1,
               "_key": "start-1",
-              "heading": "Your four steps",
+              "heading": "Your setup steps",
               "progress_text": "{done} of {total} done",
-              "done_message": "That's a working store in test mode. Live payments open once our own store has shipped real orders on the same plugins."
+              "done_message": "That's a verified store in Stripe TEST mode. Live payments open once our own store has shipped real orders on the same plugins."
+            },
+            {
+              "_type": "start_step",
+              "_version": 1,
+              "_key": "start-dev-starter-1",
+              "heading": "Run Store Starter locally and make a visible edit",
+              "body": "Follow the Store Starter quickstart to start the seeded storefront locally and confirm one visible edit renders. This local preview works without Registry Connect or hosted DinkusKit services.",
+              "link_href": "https://github.com/dinkuskit/template-store/blob/main/docs/v1-setup.md",
+              "link_label": "Open Store Starter quickstart",
+              "note": "Developer preview: the source quickstart is available now while the supported starter and Commerce release pairing is pending.",
+              "paths": [
+                "dev-starter"
+              ],
+              "badge": "Local preview"
+            },
+            {
+              "_type": "start_step",
+              "_version": 1,
+              "_key": "start-dev-starter-2",
+              "heading": "Deploy your storefront to a public https:// address",
+              "body": "To run the connected-store test journey, deploy the storefront on a public https:// origin (for example on Cloudflare Workers) where you have Administrator access and can install Registry plugins.",
+              "note": "Registry Connect refuses local-only or non-HTTPS addresses.",
+              "paths": [
+                "dev-starter"
+              ],
+              "badge": "Connected store"
+            },
+            {
+              "_type": "start_step",
+              "_version": 1,
+              "_key": "start-dev-existing-1",
+              "heading": "Add storefront integration to your existing EmDash site",
+              "body": "Prepare a public https:// test site with a products collection carrying the commerce_item_id field, customer-facing product pages, cart, checkout, and a publish check that puts a product on sale when its page is published.",
+              "link_href": "https://dinkuskit.com/docs/developers/integrate",
+              "link_label": "Open developer integration guide",
+              "note": "Installing Commerce alone does not add shop pages or a publish check to an existing theme.",
+              "paths": [
+                "dev-existing"
+              ],
+              "badge": "Existing site"
             },
             {
               "_type": "start_step",
               "_version": 1,
               "_key": "start-2",
-              "heading": "Have an EmDash site",
-              "body": "DinkusKit runs inside your own EmDash site, so you keep your site, your content and your customers.",
-              "more_label": "Don't have one yet?",
-              "more_body": "Follow the EmDash install guide. It creates a site you can run on Cloudflare in a few minutes. Pick any theme; you can change it later.",
-              "link_href": "https://docs.emdashcms.com/getting-started/",
-              "link_label": "Create your first EmDash site"
+              "heading": "Confirm your EmDash site is ready for commerce",
+              "body": "Use an EmDash site on a public https:// address where you are an Administrator, running Store Starter or a theme with product pages, cart, checkout, and a publish check.",
+              "more_label": "Don't have a compatible storefront yet?",
+              "more_body": "Installing plugins does not add shop pages to an arbitrary theme. Switch to For developers above to preview Store Starter or share the integration guide with a developer before connecting.",
+              "link_href": "https://dinkuskit.com/docs/store-owners/setup",
+              "link_label": "Read store owner setup requirements",
+              "paths": [
+                "solopreneur"
+              ],
+              "badge": "Site ready"
             },
             {
               "_type": "start_step",
               "_version": 1,
               "_key": "start-3",
-              "heading": "Add Commerce, Payments and Ship",
-              "body": "In your store admin, open the plugin Registry and install DinkusKit Commerce, DinkusKit Payments and DinkusKit Ship. Ship is optional: without it, you mark each order shipped by hand with its tracking number."
+              "heading": "Install Commerce, Payments, and optional Ship",
+              "body": "In your EmDash admin, open the stable plugin Registry and install DinkusKit Commerce and DinkusKit Payments. DinkusKit Ship is optional: without it, you mark orders shipped by hand with a tracking number.",
+              "paths": [
+                "solopreneur",
+                "dev-starter",
+                "dev-existing"
+              ],
+              "badge": "Plugins"
             },
             {
               "_type": "start_step",
               "_version": 1,
               "_key": "start-4",
-              "heading": "Press Connect to DinkusKit",
-              "body": "Connect Commerce first; it registers your store with your DinkusKit account. Then press Connect in Payments and in Ship. Each press asks you to sign in here, and the business owner approves the store once."
+              "heading": "Connect Commerce first, then Payments, Stripe TEST, and checkout settings",
+              "body": "Connect Commerce first so it registers your store and the business owner approves it at DinkusKit.com. Then Connect Payments, complete Stripe TEST setup, and press Check connection until it shows Connected: Stripe test mode. Under Your stores, save test-mode checkout settings, then press Get checkout settings in Commerce settings and confirm they are up to date.",
+              "more_label": "Waiting on approval or connection?",
+              "more_body": "The first organization of each of the first 50 qualifying people receives automatic admission. Later organizations wait for operator approval; once approved, open Your stores and press Connect again from your store admin. Approval links expire after 10 minutes.",
+              "link_href": "https://dinkuskit.com/docs/troubleshooting",
+              "link_label": "Troubleshooting setup and connections",
+              "paths": [
+                "solopreneur",
+                "dev-starter",
+                "dev-existing"
+              ],
+              "badge": "Connect & TEST"
             },
             {
               "_type": "start_step",
               "_version": 1,
               "_key": "start-5",
-              "heading": "Add a product and place a test order",
-              "body": "Add a product with a price, open your shop, and check out with the test card 4242 4242 4242 4242, any future date and any three digits. The order shows up in Commerce, ready to ship."
+              "heading": "Publish a product and verify your first test order",
+              "body": "Create a product with a Regular price, publish its page, and check out with the Stripe test card 4242 4242 4242 4242, any future date, and any three digits. Confirm the same order and its receipt appear in Commerce Orders.",
+              "paths": [
+                "solopreneur",
+                "dev-starter",
+                "dev-existing"
+              ],
+              "badge": "Test order"
             },
             {
               "_type": "text_section",
               "_version": 1,
               "_key": "start-6",
-              "heading": "Want to look around first?",
-              "body": "Go back to the playground, or read how DinkusKit fits together.",
+              "heading": "Want to explore first?",
+              "body": "Try a disposable store with sample data in the Playground, or read how DinkusKit fits together.",
               "link_href": "https://playground.dinkuskit.com/",
-              "link_label": "Back to the playground",
+              "link_label": "Try the Playground",
               "second_link_href": "https://dinkuskit.com/getting-started",
               "second_link_label": "How it works"
             }

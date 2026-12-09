@@ -210,6 +210,188 @@ test('start checklist: locks later steps, cascades unticks, and trims out-of-ord
   assert.equal(gapped.localStorage.getItem('dinkuskit-start-steps'), JSON.stringify(['step-1']));
 });
 
+function createPathChooserHarness(initialStorage = {}) {
+  const storage = new Map(Object.entries(initialStorage));
+  const elementsById = new Map();
+  const makeClassList = (initial = []) => {
+    const classes = new Set(initial);
+    return {
+      toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    };
+  };
+  const makeAttributes = initial => {
+    const attrs = new Map(Object.entries(initial));
+    return {
+      attrs,
+      getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+      setAttribute(name, value) {
+        const str = String(value);
+        attrs.set(name, str);
+        if (name === 'id') elementsById.set(str, this);
+        if (name === 'title') this.title = str;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+        if (name === 'title') this.title = '';
+      },
+    };
+  };
+  const makeButton = (dataset) => {
+    const listeners = new Map();
+    return {
+      dataset,
+      ...makeAttributes({}),
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      click() { listeners.get('click')?.(); },
+    };
+  };
+  const audienceCards = ['solopreneur', 'developer'].map(audience => {
+    const trigger = makeButton({ selectAudience: audience });
+    const badge = { hidden: audience !== 'solopreneur' };
+    return {
+      dataset: { audienceCard: audience },
+      classList: makeClassList(audience === 'solopreneur' ? ['is-selected'] : []),
+      trigger,
+      badge,
+      querySelector(selector) {
+        if (selector === '[data-select-audience]') return trigger;
+        if (selector === '[data-selected-badge]') return badge;
+        return null;
+      },
+    };
+  });
+  const pathChoices = ['dev-starter', 'dev-existing'].map(path => {
+    const btn = makeButton({ selectPath: path });
+    return {
+      dataset: { pathChoice: path },
+      classList: makeClassList(path === 'dev-starter' ? ['is-selected'] : []),
+      btn,
+      querySelector(selector) {
+        if (selector === '[data-select-path]') return btn;
+        return null;
+      },
+    };
+  });
+  const chooser = {
+    querySelectorAll(selector) {
+      if (selector === '[data-audience-card]') return audienceCards;
+      if (selector === '[data-path-choice]') return pathChoices;
+      if (selector === '[data-select-audience]') return audienceCards.map(c => c.trigger);
+      if (selector === '[data-select-path]') return pathChoices.map(c => c.btn);
+      return [];
+    },
+  };
+  const progress = { hidden: true, textContent: '', dataset: { startProgress: '{done} of {total} done' } };
+  const pathLabel = { hidden: true, textContent: '' };
+  const done = { hidden: true };
+  const bar = {
+    hidden: true,
+    segments: [],
+    replaceChildren() { bar.segments = []; },
+    appendChild(child) { bar.segments.push(child); return child; },
+  };
+  const stepSpecs = [
+    { key: 'start-dev-starter-1', paths: 'dev-starter' },
+    { key: 'start-dev-starter-2', paths: 'dev-starter' },
+    { key: 'start-dev-existing-1', paths: 'dev-existing' },
+    { key: 'start-2', paths: 'solopreneur' },
+    { key: 'start-3', paths: 'solopreneur,dev-starter,dev-existing' },
+    { key: 'start-4', paths: 'solopreneur,dev-starter,dev-existing' },
+    { key: 'start-5', paths: 'solopreneur,dev-starter,dev-existing' },
+  ];
+  const steps = stepSpecs.map((spec, index) => {
+    const listeners = new Map();
+    const box = {
+      checked: false,
+      disabled: false,
+      title: '',
+      ...makeAttributes({}),
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      change(checked) {
+        box.checked = checked;
+        listeners.get('change')?.();
+      },
+    };
+    const label = { title: '', ...makeAttributes({}) };
+    const hint = { id: `start-step-hint-${index + 1}`, className: 'start-hint', dataset: { startHint: '' }, hidden: true, textContent: '' };
+    elementsById.set(hint.id, hint);
+    return {
+      hidden: false,
+      dataset: { startStep: spec.key, stepPaths: spec.paths },
+      classList: makeClassList(['start-step']),
+      box,
+      label,
+      hint,
+      querySelector(selector) {
+        if (selector === '[data-start-check]') return box;
+        if (selector === 'label') return label;
+        if (selector === '[data-start-hint]') return hint;
+        return null;
+      },
+      append(child) { if (child?.id) elementsById.set(child.id, child); },
+    };
+  });
+  const document = {
+    querySelectorAll(selector) { return selector === '[data-start-step]' ? steps : []; },
+    querySelector(selector) {
+      if (selector === '[data-start-progress]') return progress;
+      if (selector === '[data-start-done]') return done;
+      if (selector === '[data-start-bar]') return bar;
+      if (selector === '[data-start-path-chooser]') return chooser;
+      if (selector === '[data-start-path-label]') return pathLabel;
+      return null;
+    },
+    getElementById(id) { return elementsById.get(id) ?? null; },
+    createElement() {
+      return { id: '', className: '', dataset: {}, hidden: false, textContent: '', classList: makeClassList() };
+    },
+  };
+  const localStorage = {
+    getItem(key) { return storage.has(key) ? storage.get(key) : null; },
+    setItem(key, value) { storage.set(key, String(value)); },
+  };
+  vm.runInNewContext(startStepsScript, { document, localStorage });
+  return { steps, progress, pathLabel, done, bar, audienceCards, pathChoices, storage };
+}
+
+test('start checklist with path chooser: switches paths, keeps per-path progress on reload, and migrates legacy ticks', () => {
+  // Existing visitor with legacy solopreneur ticks keeps their progress after redesign.
+  const migrated = createPathChooserHarness({
+    'dinkuskit-start-steps': JSON.stringify(['start-2', 'start-3']),
+  });
+  assert.equal(migrated.progress.textContent, '2 of 4 done');
+  assert.equal(migrated.bar.segments.length, 4);
+  assert.equal(migrated.steps.filter(s => !s.hidden).length, 4);
+  assert.equal(migrated.pathLabel.textContent, 'For solopreneurs · Set up and run your store');
+
+  // Switch to For developers -> defaults to Store Starter (5 steps, 0 of 5 done).
+  migrated.audienceCards[1].trigger.click();
+  assert.equal(migrated.progress.textContent, '0 of 5 done');
+  assert.equal(migrated.bar.segments.length, 5);
+  assert.equal(migrated.steps.filter(s => !s.hidden).length, 5);
+  assert.equal(migrated.storage.get('dinkuskit-start-path'), 'dev-starter');
+  assert.equal(migrated.audienceCards[1].trigger.getAttribute('aria-pressed'), 'true');
+  assert.equal(migrated.audienceCards[0].trigger.getAttribute('aria-pressed'), 'false');
+
+  // Tick Step 1 of Store Starter and switch to Integrate an existing EmDash site (4 steps).
+  migrated.steps[0].box.change(true);
+  assert.equal(migrated.progress.textContent, '1 of 5 done');
+  migrated.pathChoices[1].btn.click();
+  assert.equal(migrated.progress.textContent, '0 of 4 done');
+  assert.equal(migrated.bar.segments.length, 4);
+  assert.equal(migrated.storage.get('dinkuskit-start-path'), 'dev-existing');
+
+  // Reloading restores the active path (dev-existing) and preserves progress on other paths.
+  const reloaded = createPathChooserHarness(Object.fromEntries(migrated.storage.entries()));
+  assert.equal(reloaded.progress.textContent, '0 of 4 done');
+  assert.equal(reloaded.pathLabel.textContent, 'For developers · Integrate an existing EmDash site');
+  reloaded.pathChoices[0].btn.click();
+  assert.equal(reloaded.progress.textContent, '1 of 5 done');
+  reloaded.audienceCards[0].trigger.click();
+  assert.equal(reloaded.progress.textContent, '2 of 4 done');
+});
+
 // The page's words come from the CMS (pages entry "start"), which this Worker
 // harness does not load; scripts/test-pages-import.mjs draws them. Here: the
 // Worker's own part, the signed-in check, never breaks the page or its caching.

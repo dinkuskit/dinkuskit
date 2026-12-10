@@ -246,21 +246,9 @@ function createPathChooserHarness(initialStorage = {}) {
       click() { listeners.get('click')?.(); },
     };
   };
-  const audienceCards = ['solopreneur', 'developer'].map(audience => {
-    const trigger = makeButton({ selectAudience: audience });
-    const badge = { hidden: audience !== 'solopreneur' };
-    return {
-      dataset: { audienceCard: audience },
-      classList: makeClassList(audience === 'solopreneur' ? ['is-selected'] : []),
-      trigger,
-      badge,
-      querySelector(selector) {
-        if (selector === '[data-select-audience]') return trigger;
-        if (selector === '[data-selected-badge]') return badge;
-        return null;
-      },
-    };
-  });
+  const audiences = ['solopreneur', 'developer'];
+  const audienceButtons = audiences.map(selectAudience => makeButton({ selectAudience }));
+  const audiencePanels = audiences.map(audiencePanel => ({ dataset: { audiencePanel }, hidden: false }));
   const pathChoices = ['dev-starter', 'dev-existing'].map(path => {
     const btn = makeButton({ selectPath: path });
     return {
@@ -275,9 +263,9 @@ function createPathChooserHarness(initialStorage = {}) {
   });
   const chooser = {
     querySelectorAll(selector) {
-      if (selector === '[data-audience-card]') return audienceCards;
       if (selector === '[data-path-choice]') return pathChoices;
-      if (selector === '[data-select-audience]') return audienceCards.map(c => c.trigger);
+      if (selector === '[data-select-audience]') return audienceButtons;
+      if (selector === '[data-audience-panel]') return audiencePanels;
       if (selector === '[data-select-path]') return pathChoices.map(c => c.btn);
       return [];
     },
@@ -352,7 +340,7 @@ function createPathChooserHarness(initialStorage = {}) {
     setItem(key, value) { storage.set(key, String(value)); },
   };
   vm.runInNewContext(startStepsScript, { document, localStorage });
-  return { steps, progress, pathLabel, done, bar, audienceCards, pathChoices, storage };
+  return { steps, progress, pathLabel, done, bar, audienceButtons, audiencePanels, pathChoices, storage };
 }
 
 test('start checklist with path chooser: switches paths, keeps per-path progress on reload, and migrates legacy ticks', () => {
@@ -364,15 +352,17 @@ test('start checklist with path chooser: switches paths, keeps per-path progress
   assert.equal(migrated.bar.segments.length, 4);
   assert.equal(migrated.steps.filter(s => !s.hidden).length, 4);
   assert.equal(migrated.pathLabel.textContent, 'For solopreneurs · Set up and run your store');
+  assert.deepEqual(migrated.audiencePanels.map(panel => panel.hidden), [false, true]);
 
   // Switch to For developers -> defaults to Store Starter (5 steps, 0 of 5 done).
-  migrated.audienceCards[1].trigger.click();
+  migrated.audienceButtons[1].click();
   assert.equal(migrated.progress.textContent, '0 of 5 done');
   assert.equal(migrated.bar.segments.length, 5);
   assert.equal(migrated.steps.filter(s => !s.hidden).length, 5);
   assert.equal(migrated.storage.get('dinkuskit-start-path'), 'dev-starter');
-  assert.equal(migrated.audienceCards[1].trigger.getAttribute('aria-pressed'), 'true');
-  assert.equal(migrated.audienceCards[0].trigger.getAttribute('aria-pressed'), 'false');
+  assert.equal(migrated.audienceButtons[1].getAttribute('aria-pressed'), 'true');
+  assert.equal(migrated.audienceButtons[0].getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(migrated.audiencePanels.map(panel => panel.hidden), [true, false]);
 
   // Tick Step 1 of Store Starter and switch to Integrate an existing EmDash site (4 steps).
   migrated.steps[0].box.change(true);
@@ -386,10 +376,12 @@ test('start checklist with path chooser: switches paths, keeps per-path progress
   const reloaded = createPathChooserHarness(Object.fromEntries(migrated.storage.entries()));
   assert.equal(reloaded.progress.textContent, '0 of 4 done');
   assert.equal(reloaded.pathLabel.textContent, 'For developers · Integrate an existing EmDash site');
+  assert.deepEqual(reloaded.audiencePanels.map(panel => panel.hidden), [true, false]);
   reloaded.pathChoices[0].btn.click();
   assert.equal(reloaded.progress.textContent, '1 of 5 done');
-  reloaded.audienceCards[0].trigger.click();
+  reloaded.audienceButtons[0].click();
   assert.equal(reloaded.progress.textContent, '2 of 4 done');
+  assert.deepEqual(reloaded.audiencePanels.map(panel => panel.hidden), [false, true]);
 });
 
 // The page's words come from the CMS (pages entry "start"), which this Worker

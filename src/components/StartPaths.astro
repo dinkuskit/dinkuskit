@@ -39,123 +39,115 @@ const playgroundHref = safeSiteOrHttpUrl(value.playground_link_href);
 ---
 <section class="start-paths" data-start-path-chooser aria-labelledby="start-paths-heading">
   {value.heading && <h2 id="start-paths-heading" class="start-paths-heading">{value.heading}</h2>}
-  <div class="start-paths-layout">
-    <div class="start-paths-cards">
-      <div class="start-path-card is-selected" data-audience-card="solopreneur">
-        <button
-          type="button"
-          class="start-path-trigger"
-          data-select-audience="solopreneur"
-          aria-pressed="true"
-        >
-          <span class="start-path-card-head">
-            <span class="start-path-title">{value.solopreneur_heading ?? 'For solopreneurs'}</span>
-            <span class="start-path-badge" data-selected-badge>Selected</span>
-          </span>
-          {value.solopreneur_action_label && (
-            <span class="start-path-action">{value.solopreneur_action_label}</span>
-          )}
-          {value.solopreneur_summary && (
-            <span class="start-path-summary">{value.solopreneur_summary}</span>
-          )}
-        </button>
-        <div class="start-path-body" data-audience-panel="solopreneur">
-          {value.solopreneur_detail && <p>{value.solopreneur_detail}</p>}
-          {value.solopreneur_pending_note && (
-            <p class="start-path-note">{value.solopreneur_pending_note}</p>
-          )}
-          <p class="start-path-jump">
-            <a href="#start-checklist" data-jump-checklist>Go to guided checklist &rarr;</a>
-          </p>
-        </div>
-      </div>
+  <div class="start-paths-cards" role="group" aria-label="Setup paths">
+    <button
+      id="start-choose-solopreneur"
+      type="button"
+      class="start-path-trigger"
+      data-select-audience="solopreneur"
+      aria-controls="start-path-solopreneur"
+      aria-pressed="true"
+    >
+      <span class="start-path-title">{value.solopreneur_heading ?? 'For solopreneurs'}</span>
+      {value.solopreneur_action_label && (
+        <span class="start-path-action">{value.solopreneur_action_label}</span>
+      )}
+    </button>
+    <button
+      id="start-choose-developer"
+      type="button"
+      class="start-path-trigger"
+      data-select-audience="developer"
+      aria-controls="start-path-developer"
+      aria-pressed="false"
+    >
+      <span class="start-path-title">{value.dev_heading ?? 'For developers'}</span>
+      {value.dev_action_label && (
+        <span class="start-path-action">{value.dev_action_label}</span>
+      )}
+    </button>
+  </div>
 
-      <div class="start-path-card" data-audience-card="developer">
+  <section
+    id="start-path-solopreneur"
+    class="start-path-body start-path-guided"
+    data-audience-panel="solopreneur"
+    aria-labelledby="start-choose-solopreneur"
+  >
+    <h3>Guided store setup</h3>
+    {value.solopreneur_summary && <p>{value.solopreneur_summary}</p>}
+    {value.solopreneur_detail && <p>{value.solopreneur_detail}</p>}
+    <p class="start-path-jump">
+      <a href="#start-checklist" data-jump-checklist>Go to guided checklist &rarr;</a>
+    </p>
+    {value.solopreneur_pending_note && <p class="start-path-note">{value.solopreneur_pending_note}</p>}
+  </section>
+
+  <section
+    id="start-path-developer"
+    class="start-path-body"
+    data-audience-panel="developer"
+    aria-labelledby="start-choose-developer"
+    aria-description={value.dev_summary}
+  >
+    <div class="start-dev-choices" role="group" aria-label="Developer storefront options">
+      <div class="start-dev-choice" data-path-choice="dev-starter">
         <button
           type="button"
-          class="start-path-trigger"
-          data-select-audience="developer"
+          class="start-dev-choice-btn"
+          data-select-path="dev-starter"
           aria-pressed="false"
         >
-          <span class="start-path-card-head">
-            <span class="start-path-title">{value.dev_heading ?? 'For developers'}</span>
-            <span class="start-path-badge" data-selected-badge hidden>Selected</span>
+          <span class="start-dev-choice-head">
+            <span class="start-dev-choice-title">{value.dev_starter_heading ?? 'Store Starter'}</span>
+            {value.dev_starter_badge && (
+              <span class="start-dev-preview-badge">{value.dev_starter_badge}</span>
+            )}
           </span>
-          {value.dev_action_label && (
-            <span class="start-path-action">{value.dev_action_label}</span>
-          )}
-          {value.dev_summary && (
-            <span class="start-path-summary">{value.dev_summary}</span>
+          {value.dev_starter_body && (
+            <span class="start-dev-choice-body">{value.dev_starter_body}</span>
           )}
         </button>
-        <div class="start-path-body" data-audience-panel="developer">
-          <div class="start-dev-choices" role="group" aria-label="Developer storefront options">
-            <div class="start-dev-choice is-selected" data-path-choice="dev-starter">
-              <button
-                type="button"
-                class="start-dev-choice-btn"
-                data-select-path="dev-starter"
-                aria-pressed="false"
-              >
-                <span class="start-dev-choice-head">
-                  <span class="start-dev-choice-title">{value.dev_starter_heading ?? 'Store Starter'}</span>
-                  {value.dev_starter_badge && (
-                    <span class="start-dev-preview-badge">{value.dev_starter_badge}</span>
-                  )}
-                </span>
-                {value.dev_starter_body && (
-                  <span class="start-dev-choice-body">{value.dev_starter_body}</span>
-                )}
-              </button>
-              {devStarterHref && value.dev_starter_link_label && (
-                <p class="start-dev-choice-link">
-                  <a href={devStarterHref}>{value.dev_starter_link_label} &rarr;</a>
-                </p>
-              )}
-            </div>
+        {devStarterHref && value.dev_starter_link_label && (
+          <p class="start-dev-choice-link">
+            <a href={devStarterHref}>{value.dev_starter_link_label} &rarr;</a>
+          </p>
+        )}
+      </div>
 
-            <div class="start-dev-choice" data-path-choice="dev-existing">
-              <button
-                type="button"
-                class="start-dev-choice-btn"
-                data-select-path="dev-existing"
-                aria-pressed="false"
-              >
-                <span class="start-dev-choice-head">
-                  <span class="start-dev-choice-title">{value.dev_existing_heading ?? 'Integrate an existing EmDash site'}</span>
-                </span>
-                {value.dev_existing_body && (
-                  <span class="start-dev-choice-body">{value.dev_existing_body}</span>
-                )}
-              </button>
-              {devExistingHref && value.dev_existing_link_label && (
-                <p class="start-dev-choice-link">
-                  <a href={devExistingHref}>{value.dev_existing_link_label} &rarr;</a>
-                </p>
-              )}
-            </div>
-          </div>
-          {(value.dev_docs_note || (devDocsHref && value.dev_docs_link_label)) && (
-            <p class="start-path-note">
-              {value.dev_docs_note}{' '}
-              {devDocsHref && value.dev_docs_link_label && (
-                <a href={devDocsHref}>{value.dev_docs_link_label}</a>
-              )}
-            </p>
+      <div class="start-dev-choice" data-path-choice="dev-existing">
+        <button
+          type="button"
+          class="start-dev-choice-btn"
+          data-select-path="dev-existing"
+          aria-pressed="false"
+        >
+          <span class="start-dev-choice-title">{value.dev_existing_heading ?? 'Integrate an existing EmDash site'}</span>
+          {value.dev_existing_body && (
+            <span class="start-dev-choice-body">{value.dev_existing_body}</span>
           )}
-        </div>
+        </button>
+        {devExistingHref && value.dev_existing_link_label && (
+          <p class="start-dev-choice-link">
+            <a href={devExistingHref}>{value.dev_existing_link_label} &rarr;</a>
+          </p>
+        )}
       </div>
     </div>
-
-    {playgroundHref && value.playground_link_label && (
-      <aside class="start-playground-aside" aria-label={value.playground_heading ?? 'Playground'}>
-        <div class="start-playground-copy">
-          <p class="start-playground-eyebrow">Optional demo</p>
-          <h3>{value.playground_heading ?? 'Exploring first?'}</h3>
-          {value.playground_body && <p>{value.playground_body}</p>}
-        </div>
-        <a class="start-playground-link" href={playgroundHref}>{value.playground_link_label}</a>
-      </aside>
+    {(value.dev_docs_note || (devDocsHref && value.dev_docs_link_label)) && (
+      <p class="start-path-note start-dev-docs">
+        {value.dev_docs_note}{' '}
+        {devDocsHref && value.dev_docs_link_label && (
+          <a href={devDocsHref}>{value.dev_docs_link_label} &rarr;</a>
+        )}
+      </p>
     )}
-  </div>
+  </section>
+
+  {playgroundHref && value.playground_link_label && (
+    <aside class="start-playground-aside" aria-label={value.playground_heading ?? 'Playground'}>
+      {value.playground_body && <p>{value.playground_body}</p>}
+      <a class="start-playground-link" href={playgroundHref}>{value.playground_link_label}</a>
+    </aside>
+  )}
 </section>

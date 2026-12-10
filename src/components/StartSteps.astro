@@ -151,14 +151,11 @@ const steps = Astro.props.steps.map(step => ({
   const syncChooserUi = () => {
     if (!chooser) return;
     const activeAudience = activePath === 'solopreneur' ? 'solopreneur' : 'developer';
-    chooser.querySelectorAll<HTMLElement>('[data-audience-card]').forEach(card => {
-      const audience = card.dataset.audienceCard;
-      const isSelected = audience === activeAudience;
-      card.classList.toggle('is-selected', isSelected);
-      const trigger = card.querySelector<HTMLButtonElement>('[data-select-audience]');
-      if (trigger) trigger.setAttribute('aria-pressed', String(isSelected));
-      const badge = card.querySelector<HTMLElement>('[data-selected-badge]');
-      if (badge) badge.hidden = !isSelected;
+    chooser.querySelectorAll<HTMLButtonElement>('[data-select-audience]').forEach(trigger => {
+      trigger.setAttribute('aria-pressed', String(trigger.dataset.selectAudience === activeAudience));
+    });
+    chooser.querySelectorAll<HTMLElement>('[data-audience-panel]').forEach(panel => {
+      panel.hidden = panel.dataset.audiencePanel !== activeAudience;
     });
     chooser.querySelectorAll<HTMLElement>('[data-path-choice]').forEach(choice => {
       const isSelected = choice.dataset.pathChoice === activePath;
@@ -278,8 +275,8 @@ const steps = Astro.props.steps.map(step => ({
     box.addEventListener('change', () => render(true));
   });
 
+  syncChooserUi();
   if (allSteps.length) {
-    syncChooserUi();
     hydrateCheckboxesForActivePath();
     render(false);
   }

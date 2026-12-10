@@ -601,7 +601,7 @@ test('pre-change CMS data still loads: old start_account, missing sandbox page, 
 
   const start = readStoredPage({ data: legacy.content.pages.find((page) => page.slug === 'start').data });
   assert.deepEqual(start.segments.map((segment) => segment.kind), ['blocks', 'account', 'blocks', 'steps', 'blocks']);
-  assert.equal(start.segments.find((segment) => segment.kind === 'steps').blocks.length, 4);
+  assert.equal(start.segments.find((segment) => segment.kind === 'steps').blocks.length, 7);
   const storedAccount = start.segments.find((segment) => segment.kind === 'account').block;
   assert.equal(storedAccount, account, 'the reader keeps the stored block object');
 

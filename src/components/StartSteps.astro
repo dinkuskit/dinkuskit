@@ -1,6 +1,6 @@
 ---
 import type { BlockValue } from 'emdash/ui';
-import { safeHttpUrl } from '../../scripts/lib/safe-http-url.mjs';
+import { safeSiteOrHttpUrl } from '../sandbox/stored-content.ts';
 
 type StartStepValue = BlockValue & {
   heading?: string;
@@ -10,16 +10,24 @@ type StartStepValue = BlockValue & {
   link_href?: string;
   link_label?: string;
   note?: string;
+  paths?: string[];
+  badge?: string;
 };
 
 interface Props { steps: StartStepValue[] }
-const steps = Astro.props.steps.map(step => ({ ...step, href: safeHttpUrl(step.link_href), linkLabel: step.link_label?.trim() }));
+const steps = Astro.props.steps.map(step => ({
+  ...step,
+  href: safeSiteOrHttpUrl(step.link_href),
+  linkLabel: step.link_label?.trim(),
+  stepPaths: Array.isArray(step.paths) && step.paths.length > 0 ? step.paths.join(',') : undefined,
+  badge: step.badge?.trim(),
+}));
 ---
 <ol class="start-steps">
   {steps.map((step, index) => {
     const link = step.href && step.linkLabel ? <p><a href={step.href}>{step.linkLabel}</a></p> : null;
     return (
-      <li class="start-step" data-start-step={step._key}>
+      <li class="start-step" data-start-step={step._key} data-step-paths={step.stepPaths}>
         <label>
           <span class="start-step-check-wrap">
             <input type="checkbox" data-start-check />
@@ -37,6 +45,7 @@ const steps = Astro.props.steps.map(step => ({ ...step, href: safeHttpUrl(step.l
               <path class="rough-pass-2" d="M 6 12 Q 124 14 234 8" />
             </svg>
           </span>
+          {step.badge && <span class="start-step-badge">{step.badge}</span>}
         </label>
         <p id={`start-step-hint-${index + 1}`} class="start-hint" data-start-hint hidden></p>
         {step.body && <p>{step.body}</p>}
@@ -55,16 +64,128 @@ const steps = Astro.props.steps.map(step => ({ ...step, href: safeHttpUrl(step.l
 <script>
   // Ticks are a convenience kept in this browser only; the page works without them.
   const KEY = 'dinkuskit-start-steps';
-  const steps = Array.from(document.querySelectorAll<HTMLElement>('[data-start-step]'));
+  const PATH_KEY = 'dinkuskit-start-path';
+  const VALID_PATHS = ['solopreneur', 'dev-starter', 'dev-existing'] as const;
+  type StartPath = (typeof VALID_PATHS)[number];
+  const PATH_LABELS: Record<StartPath, string> = {
+    solopreneur: 'For solopreneurs · Set up and run your store',
+    'dev-starter': 'For developers · Store Starter (Developer preview)',
+    'dev-existing': 'For developers · Integrate an existing EmDash site',
+  };
+
+  const allSteps = Array.from(document.querySelectorAll<HTMLElement>('[data-start-step]'));
   const progress = document.querySelector<HTMLElement>('[data-start-progress]');
   const done = document.querySelector<HTMLElement>('[data-start-done]');
-  // One bar segment per step, filled as that step is ticked.
   const bar = document.querySelector<HTMLElement>('[data-start-bar]');
-  const segments = steps.map(() => bar?.appendChild(document.createElement('span')));
-  let saved: unknown = [];
-  try { saved = JSON.parse(localStorage.getItem(KEY) ?? '[]'); } catch { saved = []; }
-  const ticked = new Set(Array.isArray(saved) ? saved.filter(item => typeof item === 'string') : []);
-  const render = () => {
+  const chooser = document.querySelector<HTMLElement>('[data-start-path-chooser]');
+  const pathLabel = document.querySelector<HTMLElement>('[data-start-path-label]');
+
+  const readSavedList = (storageKey: string): string[] | null => {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw === null) return null;
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const writeSavedList = (storageKey: string, items: string[]) => {
+    try { localStorage.setItem(storageKey, JSON.stringify(items)); } catch { /* not saved */ }
+  };
+
+  const isStartPath = (value: string | null): value is StartPath =>
+    value !== null && (VALID_PATHS as readonly string[]).includes(value);
+
+  let activePath: StartPath = 'solopreneur';
+  let lastDevPath: 'dev-starter' | 'dev-existing' = 'dev-starter';
+  if (chooser) {
+    try {
+      const savedPath = localStorage.getItem(PATH_KEY);
+      if (isStartPath(savedPath)) {
+        activePath = savedPath;
+        if (savedPath !== 'solopreneur') lastDevPath = savedPath;
+      }
+    } catch { /* ignore */ }
+  }
+
+  const storageKeyForPath = (path: StartPath) => (chooser ? `${KEY}:${path}` : KEY);
+  const pathTicks = new Map<StartPath, Set<string>>();
+  const loadTicksForPath = (path: StartPath): Set<string> => {
+    const cached = pathTicks.get(path);
+    if (cached) return cached;
+    let saved = readSavedList(storageKeyForPath(path));
+    if (chooser && saved === null && path === 'solopreneur') {
+      // Preserve existing browser progress from before path chooser existed.
+      saved = readSavedList(KEY);
+    }
+    const set = new Set(saved ?? []);
+    pathTicks.set(path, set);
+    return set;
+  };
+
+  const visibleSteps = (): HTMLElement[] => {
+    if (!chooser) return allSteps;
+    return allSteps.filter(step => {
+      const raw = step.dataset.stepPaths;
+      if (!raw) return true;
+      return raw.split(',').includes(activePath);
+    });
+  };
+
+  let segments: Array<HTMLElement | undefined> = [];
+  const syncSegments = (count: number) => {
+    if (!bar) { segments = []; return; }
+    if (!chooser) {
+      if (segments.length === 0) {
+        segments = allSteps.map(() => bar.appendChild(document.createElement('span')));
+      }
+      return;
+    }
+    if (typeof bar.replaceChildren === 'function') bar.replaceChildren();
+    else bar.textContent = '';
+    segments = Array.from({ length: count }, () => bar.appendChild(document.createElement('span')));
+  };
+
+  const syncChooserUi = () => {
+    if (!chooser) return;
+    const activeAudience = activePath === 'solopreneur' ? 'solopreneur' : 'developer';
+    chooser.querySelectorAll<HTMLButtonElement>('[data-select-audience]').forEach(trigger => {
+      trigger.setAttribute('aria-pressed', String(trigger.dataset.selectAudience === activeAudience));
+    });
+    chooser.querySelectorAll<HTMLElement>('[data-audience-panel]').forEach(panel => {
+      panel.hidden = panel.dataset.audiencePanel !== activeAudience;
+    });
+    chooser.querySelectorAll<HTMLElement>('[data-path-choice]').forEach(choice => {
+      const isSelected = choice.dataset.pathChoice === activePath;
+      choice.classList.toggle('is-selected', isSelected);
+      const btn = choice.querySelector<HTMLButtonElement>('[data-select-path]');
+      if (btn) btn.setAttribute('aria-pressed', String(isSelected));
+    });
+    if (pathLabel) {
+      pathLabel.hidden = false;
+      pathLabel.textContent = PATH_LABELS[activePath];
+    }
+  };
+
+  const hydrateCheckboxesForActivePath = () => {
+    const ticked = loadTicksForPath(activePath);
+    const steps = visibleSteps();
+    const activeSet = new Set(steps);
+    allSteps.forEach(step => {
+      const show = activeSet.has(step);
+      step.hidden = !show;
+      const box = step.querySelector<HTMLInputElement>('[data-start-check]');
+      if (box && show) {
+        box.checked = ticked.has(step.dataset.startStep ?? '');
+      }
+    });
+  };
+
+  const render = (allowBump = true) => {
+    const steps = visibleSteps();
+    syncSegments(steps.length);
     const firstUnticked = steps.findIndex(step => !step.querySelector<HTMLInputElement>('[data-start-check]')?.checked);
     const doneCount = firstUnticked === -1 ? steps.length : firstUnticked;
     const doneSteps = steps.slice(0, doneCount);
@@ -109,7 +230,7 @@ const steps = Astro.props.steps.map(step => ({ ...step, href: safeHttpUrl(step.l
     const template = progress?.dataset.startProgress;
     if (progress && template) {
       const nextText = template.replace('{done}', String(doneSteps.length)).replace('{total}', String(steps.length));
-      const changed = !progress.hidden && progress.textContent !== nextText;
+      const changed = allowBump && !progress.hidden && progress.textContent !== nextText;
       progress.hidden = false;
       progress.textContent = nextText;
       if (changed) {
@@ -117,14 +238,46 @@ const steps = Astro.props.steps.map(step => ({ ...step, href: safeHttpUrl(step.l
         if (typeof setTimeout === 'function') setTimeout(() => { delete progress.dataset.bump; }, 220);
       }
     }
-    if (done) done.hidden = doneSteps.length !== steps.length;
-    try { localStorage.setItem(KEY, JSON.stringify(doneSteps.map(step => step.dataset.startStep))); } catch { /* not saved */ }
+    if (done) done.hidden = steps.length === 0 || doneSteps.length !== steps.length;
+    const doneKeys = doneSteps.map(step => step.dataset.startStep ?? '');
+    pathTicks.set(activePath, new Set(doneKeys));
+    writeSavedList(storageKeyForPath(activePath), doneKeys);
   };
-  steps.forEach(step => {
+
+  const selectPath = (nextPath: StartPath) => {
+    activePath = nextPath;
+    if (nextPath !== 'solopreneur') lastDevPath = nextPath;
+    try { localStorage.setItem(PATH_KEY, activePath); } catch { /* not saved */ }
+    syncChooserUi();
+    hydrateCheckboxesForActivePath();
+    render(false);
+  };
+
+  if (chooser) {
+    chooser.querySelectorAll<HTMLButtonElement>('[data-select-audience]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const audience = btn.dataset.selectAudience;
+        if (audience === 'solopreneur') selectPath('solopreneur');
+        else if (audience === 'developer') selectPath(lastDevPath);
+      });
+    });
+    chooser.querySelectorAll<HTMLButtonElement>('[data-select-path]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.selectPath ?? null;
+        if (isStartPath(target)) selectPath(target);
+      });
+    });
+  }
+
+  allSteps.forEach(step => {
     const box = step.querySelector<HTMLInputElement>('[data-start-check]');
     if (!box) return;
-    box.checked = ticked.has(step.dataset.startStep ?? '');
-    box.addEventListener('change', render);
+    box.addEventListener('change', () => render(true));
   });
-  if (steps.length) render();
+
+  syncChooserUi();
+  if (allSteps.length) {
+    hydrateCheckboxesForActivePath();
+    render(false);
+  }
 </script>

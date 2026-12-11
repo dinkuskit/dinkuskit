@@ -42,13 +42,16 @@ header { border-bottom: 1px solid var(--line); }
 nav { font-size: .95rem; gap: .4rem 1.6rem; }
 nav a { text-decoration: none; }
 nav a:hover, nav a[aria-current] { text-decoration: underline; }
-.theme-switch { display: inline-grid; place-items: center; width: 2.25rem; height: 2.25rem; padding: 0; border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer; }
-.theme-switch[hidden] { display: none; }
-.theme-switch:hover { border-color: var(--accent-line); color: var(--accent); }
-.theme-switch:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
-.theme-switch svg { width: 1.15rem; height: 1.15rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-/* The icon shows the mode a press switches to. */
+.header-switches { display: inline-flex; align-items: center; gap: .5rem; }
+.theme-switch, .motion-switch { display: inline-grid; place-items: center; width: 2.25rem; height: 2.25rem; padding: 0; border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer; }
+.theme-switch[hidden], .motion-switch[hidden] { display: none; }
+.theme-switch:hover, .motion-switch:hover { border-color: var(--accent-line); color: var(--accent); }
+.theme-switch:focus-visible, .motion-switch:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+.theme-switch svg, .motion-switch svg { width: 1.15rem; height: 1.15rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+/* The icon shows the mode or action a press switches to. */
 .theme-switch[aria-pressed="true"] .theme-switch-moon, .theme-switch[aria-pressed="false"] .theme-switch-sun { display: none; }
+.motion-switch[aria-pressed="true"] .motion-switch-pause, .motion-switch[aria-pressed="false"] .motion-switch-play { display: none; }
+.motion-switch[aria-pressed="true"] { border-color: var(--accent-line); color: var(--accent); }
 /* Discord and GitHub as logos (SocialLinks.astro), in the header and the footer. 44px touch targets. */
 .social-links { display: flex; align-items: center; gap: .25rem; margin: 0; padding: 0; list-style: none; }
 .social-link { display: inline-grid; place-items: center; width: 2.75rem; height: 2.75rem; color: var(--ink); }
@@ -231,6 +234,8 @@ h1 { font-family: var(--font-display); font-weight: 700; font-size: clamp(2.5rem
 .start-step.is-next .start-step-rough-focus .rough-pass-1 { stroke-dashoffset: 0; transition: stroke-dashoffset .55s cubic-bezier(.22, 1, .36, 1); }
 .start-step.is-next .start-step-rough-focus .rough-pass-2 { stroke-dashoffset: 0; transition: stroke-dashoffset .52s cubic-bezier(.22, 1, .36, 1) .22s; }
 @media (prefers-reduced-motion: reduce) { .start-progress, .start-step-check-svg, .start-step-strike-svg path, .start-step.is-next .start-step-rough-focus .rough-pass-1, .start-step.is-next .start-step-rough-focus .rough-pass-2 { transition: none; } }
+:root[data-motion="paused"] *, :root[data-motion="paused"] *::before, :root[data-motion="paused"] *::after { animation-play-state: paused !important; transition: none !important; scroll-behavior: auto !important; }
+@media (prefers-reduced-motion: reduce) { :root:not([data-motion="running"]) *, :root:not([data-motion="running"]) *::before, :root:not([data-motion="running"]) *::after { animation-play-state: paused !important; scroll-behavior: auto !important; } }
 .start-step > :not(label) { margin-left: 2.35rem; }
 .start-step p { color: var(--muted); margin-block: .45rem 0; max-width: 68ch; font-size: .95rem; }
 .start-step .start-hint { font-size: .85rem; margin-top: .25rem; }

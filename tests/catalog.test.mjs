@@ -591,6 +591,57 @@ const pictureFetcher = (feeds) => async (address) => {
   return fetcher(feeds)(address);
 };
 
+test('an unchanged feed gains photo search after a temporary picture refusal', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const photo = `${ALPHA}/media/guide.jpg`, notAPhoto = `${ALPHA}/media/guide.pdf`;
+  const guide = { id: 'guide', title: 'Winter guide', canonicalUrl: `${ALPHA}/products/guide`,
+    imageUrls: [photo], price: usd(600), availability: { sellable: true } };
+  const other = { ...guide, id: 'leaflet', title: 'Winter leaflet', canonicalUrl: `${ALPHA}/products/leaflet`, imageUrls: [notAPhoto] };
+  const feeds = fetcher({ [ALPHA]: feedFor(ALPHA, 'Alpha Outfitters', [guide, other]) });
+  let photoReads = 0, nonPhotoReads = 0, photoReady = false;
+  const read = async (address) => {
+    if (address === photo) {
+      photoReads++;
+      return photoReady
+        ? new Response('HATPHOTO', { headers: { 'content-type': 'image/jpeg' } })
+        : new Response(null, { status: 503 });
+    }
+    if (address === notAPhoto) {
+      nonPhotoReads++;
+      return new Response('a leaflet', { headers: { 'content-type': 'application/pdf' } });
+    }
+    return feeds(address);
+  };
+  const tick = async seconds => {
+    clock = seconds;
+    return (await refreshCatalog(db, [stores[0]], read, clock, meaning))[0].outcome;
+  };
+  const pictureInput = { like: [{ image: { content_type: 'image/jpeg', data: btoa('HATPHOTO') } }] };
+  const photoMatches = async () => (await call(db, 'search_catalog', pictureInput, meaning)).products.map(product => product.title);
+  const refresh = async seconds => {
+    const before = meaning.calls.embedded;
+    const outcome = await tick(seconds);
+    return { outcome, photoReads, nonPhotoReads, embedded: meaning.calls.embedded - before, photoMatches: await photoMatches() };
+  };
+
+  const first = await refresh(1000);
+  const byWords = await call(db, 'search_catalog', { query: 'winter' });
+  assert.deepEqual(byWords.products.map(product => product.title).sort(), ['Winter guide', 'Winter leaflet']);
+  const product = byWords.products.find(product => product.title === 'Winter guide');
+  const retry = await refresh(1300);
+  photoReady = true;
+  const recovered = await refresh(1600);
+  const steady = await refresh(1900);
+  const byId = await call(db, 'lookup_catalog', { ids: [product.id] });
+  assert.deepEqual(byId.products.map(product => [product.url, product.variants[0].price.amount]), [[guide.canonicalUrl, 600]]);
+  assert.deepEqual({ first, retry, recovered, steady }, {
+    first: { outcome: 'updated', photoReads: 1, nonPhotoReads: 1, embedded: 2, photoMatches: [] },
+    retry: { outcome: 'unchanged', photoReads: 2, nonPhotoReads: 1, embedded: 0, photoMatches: [] },
+    recovered: { outcome: 'unchanged', photoReads: 3, nonPhotoReads: 1, embedded: 1, photoMatches: ['Winter guide'] },
+    steady: { outcome: 'unchanged', photoReads: 3, nonPhotoReads: 1, embedded: 0, photoMatches: ['Winter guide'] },
+  });
+});
+
 test('search by meaning, by photo and by "similar to this", with categories worked out by the catalog', async () => {
   const db = await catalogDb(), meaning = fakeMeaning();
   clock = 1000;

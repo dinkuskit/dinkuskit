@@ -35,8 +35,8 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
-      # Only test:checkout-settings-browser opens a browser, and it runs in the accounts part.
-      - if: matrix.part == 'accounts'
+      # Checkout settings (accounts) and docs routes (site) use Chromium.
+      - if: matrix.part != 'merchant'
         uses: ./.github/actions/setup-chromium
       - run: node scripts/verify-ci.mjs ${{ matrix.part }}
 

@@ -230,8 +230,8 @@ test('MotionSwitch mounts next to ThemeSwitch with accessible toggle semantics a
   assert.match(switchSource, /data-motion-switch/);
   assert.match(switchSource, /aria-label="Pause animations"/);
   assert.match(switchSource, /aria-pressed="false"/);
-  assert.match(css, /\.theme-switch, \.motion-switch \{[^}]*width: 2\.25rem; height: 2\.25rem;/);
-  assert.match(css, /\.theme-switch:focus-visible, \.motion-switch:focus-visible \{ outline: 3px solid var\(--focus\);/);
+  assert.match(css, /\.motion-switch, \.theme-switch \{[^}]*width: 2\.25rem; height: 2\.25rem;[^}]*border: 1px solid var\(--control-border\);/);
+  assert.match(css, /:is\(button, input, select, textarea, summary\):focus-visible \{ outline: 3px solid var\(--focus\);/);
   assert.match(css, /:root\[data-motion="paused"\] \*,/);
   assert.match(css, /animation-play-state: paused !important;/);
 

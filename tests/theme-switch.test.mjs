@@ -101,7 +101,7 @@ test('a browser that refuses storage still switches for the open page', () => {
 
 test('every palette color has a light and a dark value, and the switch sets the scheme', () => {
   const tokens = css.match(/:root \{\n  --paper[\s\S]*?\n\}/)?.[0] ?? '';
-  for (const name of ['paper', 'ink', 'muted', 'line', 'line-soft', 'surface', 'surface-soft', 'accent', 'accent-wash', 'accent-line', 'button', 'button-ink', 'button-hover', 'error']) {
+  for (const name of ['paper', 'ink', 'muted', 'line', 'line-soft', 'control-border', 'surface', 'surface-soft', 'accent', 'focus', 'accent-wash', 'accent-line', 'button', 'button-ink', 'button-hover', 'error']) {
     assert.match(tokens, new RegExp(`--${name}: light-dark\\(#[0-9a-f]{6}, #[0-9a-f]{6}\\);`), `--${name} has both halves`);
   }
   assert.match(css, /:root\[data-theme="light"\] \{ color-scheme: light; \}/);

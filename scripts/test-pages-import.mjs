@@ -210,6 +210,13 @@ try {
   assert.match(html, /data-start-path-chooser/);
   assert.match(html, /For solopreneurs/);
   assert.match(html, /For developers/);
+  // Show the guide links in the server HTML, but do not offer path controls until the script initializes.
+  assert.match(html, /class="start-paths-cards"[^>]*\bhidden\b/);
+  assert.equal(html.match(/<button\b[^>]*data-select-path="[^"]+"[^>]*\bhidden\b/g)?.length, 2);
+  assert.match(html, /<h4\b[^>]*>\s*Store Starter/);
+  assert.match(html, /<h4\b[^>]*>\s*Integrate an existing EmDash site/);
+  assert.match(html, /<a href="https:\/\/github\.com\/dinkuskit\/template-store\/blob\/main\/docs\/v1-setup\.md"[^>]*>Store Starter quickstart/);
+  assert.match(html, /<a href="\/docs\/developers\/integrate"[^>]*>Developer integration guide/);
   assert.match(html, /Before you start/);
   assert.match(html, /data-start-bar aria-hidden="true" hidden/);
   assert.equal(html.match(/data-start-hint[^>]*hidden/g)?.length, 7, 'seven hidden step hints for disabled checkboxes');

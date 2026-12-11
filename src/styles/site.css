@@ -52,6 +52,10 @@ nav a:hover, nav a[aria-current] { text-decoration: underline; }
 .theme-switch[aria-pressed="true"] .theme-switch-moon, .theme-switch[aria-pressed="false"] .theme-switch-sun { display: none; }
 .motion-switch[aria-pressed="true"] .motion-switch-pause, .motion-switch[aria-pressed="false"] .motion-switch-play { display: none; }
 .motion-switch[aria-pressed="true"] { border-color: var(--accent-line); color: var(--accent); }
+/* Match the social links' touch size without changing the desktop controls. */
+@media (max-width: 600px), (pointer: coarse) {
+  .motion-switch, .theme-switch { min-width: 2.75rem; min-height: 2.75rem; }
+}
 /* Discord and GitHub as logos (SocialLinks.astro), in the header and the footer. 44px touch targets. */
 .social-links { display: flex; align-items: center; gap: .25rem; margin: 0; padding: 0; list-style: none; }
 .social-link { display: inline-grid; place-items: center; width: 2.75rem; height: 2.75rem; color: var(--ink); }

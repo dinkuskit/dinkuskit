@@ -1,0 +1,17 @@
+---
+// Motion pause/resume switch in the header (WCAG 2.2 SC 2.2.2). Until a
+// visitor presses it the site follows prefers-reduced-motion; a press pauses
+// or resumes continuous animations and this browser keeps the choice.
+// Site.astro's head script applies a kept choice before first paint so a
+// reload never flashes motion. Without scripts the switch stays hidden and
+// the system preference rules.
+---
+<button type="button" class="motion-switch" data-motion-switch aria-label="Pause animations" aria-pressed="false" hidden>
+  <svg class="motion-switch-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></svg>
+  <svg class="motion-switch-play" viewBox="0 0 24 24" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4" /></svg>
+</button>
+<script>
+  import { mountMotionSwitch } from '../fx/motion-preference.ts';
+  const button = document.querySelector<HTMLButtonElement>('[data-motion-switch]');
+  if (button) mountMotionSwitch(button);
+</script>

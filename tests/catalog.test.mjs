@@ -717,6 +717,28 @@ test("a store's own category wins over the catalog's guess, which fills in only 
   assert.deepEqual(mug.products[0].metadata.category, { id: 'hg-11', name: 'Home & Garden > Kitchen & Dining', inferred: true }, 'no store pick: the guess, marked as one');
 });
 
+test('search keeps a saved category filter without an inference service', async () => {
+  const db = await catalogDb(); clock = 1000;
+  const alpha = alphaFeed();
+  alpha.products[1].category = { taxonomy: 'shopify', id: 'aa-1-13-8', name: 'T-Shirts' };
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: alpha, [BETA]: betaFeed() }), clock);
+  const filters = { categories: [{ id: 'gid://shopify/TaxonomyCategory/aa-1' }] };
+  const browse = await call(db, 'search_catalog', { filters, pagination: { limit: 1 } });
+  assert.deepEqual(browse.products.map(product => product.title), ['Trail Tee']);
+  assert.deepEqual(browse.pagination, { has_next_page: false, total_count: 1 });
+  assert.deepEqual(browse.products[0].metadata.category, { id: 'aa-1-13-8', name: 'T-Shirts', inferred: false });
+  assert.equal(browse.messages, undefined);
+
+  const byWords = await call(db, 'search_catalog', { query: 'hat tee', filters });
+  assert.deepEqual(byWords.products, browse.products);
+  assert.deepEqual(byWords.messages, [WORDS_ONLY]);
+  const tooExpensive = await call(db, 'search_catalog', { filters: { ...filters, price: { max: 1700 } } });
+  assert.deepEqual(tooExpensive.products, []);
+  const missing = await call(db, 'search_catalog', { filters: { categories: ['zz-9'] } });
+  assert.deepEqual(missing.products, []);
+  assert.deepEqual(missing.pagination, { has_next_page: false, total_count: 0 });
+});
+
 test('the category door finds Shopify categories by meaning for a search or a suggestion', async () => {
   const meaning = fakeMeaning();
   const ai = { async run(_model, { messages }) { return { data: (await meaning.embed(messages.map(([message]) => ({ text: String(message.content) })))).map(embedding => ({ embedding: [...embedding, ...Array(VECTOR_DIMENSIONS - embedding.length).fill(0)] })) }; } };

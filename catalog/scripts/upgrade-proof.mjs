@@ -182,11 +182,15 @@ try {
   check('lookup_catalog by the product id and a variant id an agent kept', await now.lookup([hatId, redTee]), answersBefore.lookup);
   check('get_product by product page address', await now.detail(`${ALPHA}/products/hat`), answersBefore.page);
   check('get_product by a kept variant id', await now.detail(redTee), answersBefore.variant);
-  // The category filter runs only where the category index is bound (tests/catalog.test.mjs covers it with a
-  // stand-in index); on this machine both Workers pass it over and say so, the same way.
+  const categoryResults = answer => ({
+    titles: answer.products.map(product => product.title).sort(), total: answer.pagination.total_count,
+    next: answer.pagination.has_next_page, warnings: (answer.messages ?? []).map(message => message.code),
+  });
+  check('old Worker: without a category index, the filter was skipped', categoryResults(answersBefore.category),
+    { titles: ['Northpeak Wool Hat', 'Trail Tee'], total: 2, next: false, warnings: ['unsupported_filter'] });
   const filtered = await now.tool('search_catalog', { filters: { categories: ['aa-2'] } });
-  check('a category filter, with no category index here, gets the same answer and warning as before', filtered, answersBefore.category);
-  check('and the warning names the filter it passed over', filtered.messages.map(entry => `${entry.code}:${entry.content}`), ['unsupported_filter:categories']);
+  check('the saved inferred category still filters the migrated rows with no index bound', categoryResults(filtered),
+    { titles: ['Northpeak Wool Hat'], total: 1, next: false, warnings: [] });
 
   console.log('\n== 4. The new Worker reads the stores: a store pick wins, the rest keep the guess ==');
   feeds[ALPHA].products[1].category = { taxonomy: 'shopify', id: `gid://shopify/TaxonomyCategory/${TEES.id}`, name: TEES.name };
@@ -204,6 +208,14 @@ try {
   check('the hats, with no store pick, keep the catalog\'s guess marked inferred', category(hatAfter), { ...HATS, inferred: true });
   check('and keep the same product id and sellers', { id: hatAfter.id, sellers: sellers(hatAfter) }, { id: hatId, sellers: ['Beta Goods 2300', 'Alpha Outfitters 2500'] });
   check('the agent-facing category list carries the store\'s pick', teeAfter.categories, [{ value: TEES.id, taxonomy: 'shopify' }]);
+  const browse = await now.tool('search_catalog', { filters: { categories: ['aa-1-13-8'] }, pagination: { limit: 1 } });
+  check('the saved store category filters results and pagination without AI or Vectorize', categoryResults(browse),
+    { titles: ['Trail Tee'], total: 1, next: false, warnings: [] });
+  check('the result keeps the same product id and store category', { id: browse.products[0]?.id, category: category(browse.products[0]) },
+    { id: teeBefore.id, category: { ...TEES, inferred: false } });
+  const byWords = await now.tool('search_catalog', { query: 'wool tee', filters: { categories: ['aa-1'] } });
+  check('word-only fallback keeps the category filter and explains only the missing meaning search', categoryResults(byWords),
+    { titles: ['Trail Tee'], total: 1, next: false, warnings: ['meaning_search_unavailable'] });
 
   console.log('\n== 5. The category door on the built Worker ==');
   const door = async (query, init) => { const answer = await after.fetch(`https://catalog.dinkuskit.com/api/categories${query}`, init); return { status: answer.status, body: await answer.json() }; };

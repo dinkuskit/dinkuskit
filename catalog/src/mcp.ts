@@ -115,7 +115,6 @@ async function searchTool(db: D1Database, catalog: Json, meaning?: Meaning) {
   }
   const messages = [...filters.messages];
   if (catalog.like !== undefined && !like) messages.push(message('warning', 'invalid_like', 'catalog.like takes one product id, or one image as { image: { content_type, data } } in base64.'));
-  if (filters.categories.length && !meaning?.categories) messages.push(message('warning', 'unsupported_filter', 'categories'));
   // Meaning, photo and "similar to this" search; when it is unavailable the catalog still answers by words.
   let nearest: string[] | undefined, exclude: string[] | undefined;
   if (meaning && (query || like)) {
@@ -146,7 +145,8 @@ async function searchTool(db: D1Database, catalog: Json, meaning?: Meaning) {
     // there is, so they are kept.
     query: like?.picture && nearest?.length ? undefined : query || undefined,
     available: filters.available, priceMin: filters.priceMin, priceMax: filters.priceMax,
-    shops: filters.shops, categories: meaning?.categories ? filters.categories : undefined, exclude,
+    // Filter the categories already stored in D1, even if new categories cannot be inferred.
+    shops: filters.shops, categories: filters.categories, exclude,
     limit, offset: readCursor(pagination.cursor),
   }, nearest);
   return {

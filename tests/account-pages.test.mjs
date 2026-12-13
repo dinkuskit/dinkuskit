@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import test from 'node:test';
+import { resolveLogin } from '../src/account/session.ts';
 import { accountForm, request, signup, startMerchantTestRuntime, stopRuntime } from './helpers/merchant-harness.mjs';
 
 // Browser forms send Accept: text/html and come back to the account page with a message.
@@ -89,6 +90,196 @@ test('account page: next step, business name, staff list and plain messages', as
   }
 });
 
+test('account pages send the rolling session cookie before the browser expiry', async t => {
+  const runtime = await startMerchantTestRuntime();
+  try {
+    const email = 'rolling-session@example.test';
+    const { jar } = await signup(runtime, email);
+    const expiryFor = async (targetEmail, method = 'GET', accountState) => {
+      const qs = new URLSearchParams({ email: targetEmail });
+      if (accountState) qs.set('account', accountState);
+      const response = await request(runtime, new Map(), `/__proof/session-expiry?${qs}`, { method });
+      assert.equal(response.status, 200);
+      return (await response.json()).expiresAt;
+    };
+    const expiry = (method = 'GET', accountState) => expiryFor(email, method, accountState);
+    // Report cookie attributes, not signed cookie values, even on failure.
+    const sessionCookies = response => response.headers.getSetCookie()
+      .filter(cookie => /^[^=]*\.session_token=/.test(cookie))
+      .map(cookie => ({ maxAge: Number(/;\s*Max-Age=(\d+)/i.exec(cookie)?.[1]), httpOnly: /;\s*HttpOnly\b/i.test(cookie) }));
+    const expectRotation = (response, expiresBefore, expiresAfter, lane) => {
+      const cookies = sessionCookies(response);
+      t.diagnostic(`${lane}: HTTP ${response.status}; D1 expiry ${expiresBefore} → ${expiresAfter}; session Set-Cookie ${JSON.stringify(cookies)}`);
+      assert.equal(response.status, 200);
+      assert.ok(Date.parse(expiresAfter) - Date.parse(expiresBefore) > 86_400_000, 'D1 expiry rolls forward');
+      assert.deepEqual(cookies, [{ maxAge: 604800, httpOnly: true }], 'browser receives one renewed session cookie');
+    };
+
+    await page(runtime, jar, '/account/sites');
+    const before = await expiry('POST');
+    const sites = await request(runtime, jar, '/account/sites');
+    expectRotation(sites, before, await expiry(), 'Your stores SSR');
+    assert.match(sites.headers.get('cache-control') ?? '', /private.*no-store/);
+    assert.equal(sites.headers.get('x-robots-tag'), 'noindex, nofollow');
+    assert.match(await sites.text(), /Your stores/);
+    assert.deepEqual(sessionCookies(await request(runtime, jar, '/account/sites')), [], 'no cookie churn before update age');
+
+    const headBefore = await expiry('POST');
+    const sitesHead = await request(runtime, jar, '/account/sites', { method: 'HEAD' });
+    expectRotation(sitesHead, headBefore, await expiry(), 'Your stores HEAD');
+    assert.match(sitesHead.headers.get('cache-control') ?? '', /private.*no-store/);
+    assert.equal(sitesHead.headers.get('x-robots-tag'), 'noindex, nofollow');
+    await sitesHead.body?.cancel();
+
+    const apiBefore = await expiry('POST');
+    // Non-GET/HEAD requests on account routes must not extend D1 expiry or forward a renewed cookie.
+    const postAccount = await apiForm(runtime, jar, '/account', { ignored: '1' });
+    assert.equal(postAccount.status, 303);
+    assert.deepEqual(sessionCookies(postAccount), [], 'POST /account emits no session cookie');
+    assert.equal(await expiry(), apiBefore, 'POST /account leaves D1 expiry intact');
+    // An account-aware public page must not silently extend the D1 session.
+    const start = await request(runtime, jar, '/start');
+    assert.deepEqual(sessionCookies(start), []);
+    assert.equal(await expiry(), apiBefore, '/start leaves D1 expiry intact');
+    const jwks = await request(runtime, jar, '/account/.well-known/jwks.json');
+    assert.equal(jwks.status, 200);
+    assert.equal(jwks.headers.get('cache-control'), 'public, max-age=60');
+    assert.equal(jwks.headers.has('set-cookie'), false);
+    assert.equal(await expiry(), apiBefore, 'public JWKS leaves D1 expiry intact');
+
+    const api = await request(runtime, jar, '/api/auth/get-session');
+    expectRotation(api, apiBefore, await expiry(), 'Better Auth HTTP');
+    await api.body?.cancel();
+
+    await expiry('POST');
+    const logout = await request(runtime, jar, '/account/logout', { method: 'POST' });
+    assert.equal(logout.status, 303);
+    assert.deepEqual(sessionCookies(logout), [{ maxAge: 0, httpOnly: true }], 'logout only clears the session cookie');
+    assert.equal(await expiry(), null, 'logout still revokes the D1 session');
+    const anonymous = await request(runtime, jar, '/account/sites');
+    assert.equal(anonymous.status, 303);
+    assert.deepEqual(sessionCookies(anonymous), []);
+
+    for (const [label, accountState] of [['disabled', 'disabled'], ['missing', 'missing']]) {
+      const blockedEmail = `${label}-session@example.test`;
+      const blocked = await signup(runtime, blockedEmail);
+      const blockedBefore = await expiryFor(blockedEmail, 'POST', accountState);
+      assert.ok(blockedBefore, `${label} fixture keeps a D1 session row before the request`);
+      const denied = await request(runtime, blocked.jar, '/account/sites');
+      assert.equal(denied.status, 303, `${label} merchant is redirected to sign-in`);
+      assert.equal(denied.headers.get('location'), '/account/sign-in?callbackURL=%2Faccount%2Fsites');
+      assert.deepEqual(denied.headers.getSetCookie(), [], `${label} merchant emits no Set-Cookie`);
+      assert.equal(await expiryFor(blockedEmail), blockedBefore, `${label} merchant does not refresh D1 session expiry`);
+    }
+  } finally {
+    await stopRuntime(runtime);
+  }
+});
+
+test('resolveLogin checks active merchant status before refreshing or forwarding cookies', async () => {
+  const makeDb = row => ({
+    prepare: () => ({
+      bind: () => ({
+        first: async () => row,
+      }),
+    }),
+  });
+  const sessionResult = {
+    user: { id: 'user-1', email: 'merchant@example.test' },
+    session: { id: 'sess-1' },
+  };
+  const req = new Request('https://dinkuskit.com/account/sites', { headers: { cookie: 'dk-merchant.session_token=tok' } });
+
+  // Disabled and missing merchant accounts: disableRefresh: false is never called and no cookie is forwarded.
+  for (const [label, row] of [
+    ['disabled', { user_id: 'user-1', subject: 'sub-1', disabled: 1 }],
+    ['missing', null],
+  ]) {
+    const calls = [];
+    const forwarded = [];
+    const auth = {
+      api: {
+        getSession: async opts => {
+          calls.push(opts);
+          if (opts.returnHeaders) throw new Error(`${label}: refreshing getSession must not be called`);
+          return sessionResult;
+        },
+      },
+    };
+    const result = await resolveLogin(auth, makeDb(row), req, cookies => forwarded.push(...cookies));
+    assert.equal(result, null, `${label} account resolves to null`);
+    assert.equal(calls.length, 1, `${label} account performs only the non-refreshing read`);
+    assert.equal(calls[0].query?.disableRefresh, true, `${label} account passes disableRefresh: true`);
+    assert.equal(calls[0].returnHeaders, undefined);
+    assert.deepEqual(forwarded, [], `${label} account forwards no cookies`);
+  }
+
+  // Internal read without forwardCookies: single disableRefresh: true call only.
+  {
+    const calls = [];
+    const auth = {
+      api: {
+        getSession: async opts => {
+          calls.push(opts);
+          return sessionResult;
+        },
+      },
+    };
+    const result = await resolveLogin(auth, makeDb({ user_id: 'user-1', subject: 'sub-1', disabled: 0 }), req);
+    assert.deepEqual(result, { userId: 'user-1', email: 'merchant@example.test', sessionId: 'sess-1' });
+    assert.equal(calls.length, 1, 'internal resolveLogin makes only one getSession call');
+    assert.equal(calls[0].query?.disableRefresh, true);
+    assert.equal(calls[0].returnHeaders, undefined);
+  }
+
+  // Active account with forwardCookies: verifies first with disableRefresh: true, then refreshes and forwards cookies.
+  {
+    const calls = [];
+    const forwarded = [];
+    const auth = {
+      api: {
+        getSession: async opts => {
+          calls.push(opts);
+          if (opts.returnHeaders) {
+            const headers = new Headers();
+            headers.append('Set-Cookie', 'dk-merchant.session_token=renewed; Max-Age=604800; Path=/; HttpOnly');
+            return { headers, response: sessionResult };
+          }
+          return sessionResult;
+        },
+      },
+    };
+    const result = await resolveLogin(auth, makeDb({ user_id: 'user-1', subject: 'sub-1', disabled: 0 }), req, cookies => forwarded.push(...cookies));
+    assert.deepEqual(result, { userId: 'user-1', email: 'merchant@example.test', sessionId: 'sess-1' });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].query?.disableRefresh, true);
+    assert.equal(calls[0].returnHeaders, undefined);
+    assert.equal(calls[1].query?.disableRefresh, false);
+    assert.equal(calls[1].returnHeaders, true);
+    assert.deepEqual(forwarded, ['dk-merchant.session_token=renewed; Max-Age=604800; Path=/; HttpOnly']);
+  }
+
+  // Defensive re-verification: if the refreshing read returns a mismatched user or null, do not forward cookies.
+  for (const refreshedResponse of [null, { user: { id: 'user-2', email: 'other@example.test' }, session: { id: 'sess-2' } }]) {
+    const forwarded = [];
+    const auth = {
+      api: {
+        getSession: async opts => {
+          if (opts.returnHeaders) {
+            const headers = new Headers();
+            headers.append('Set-Cookie', 'dk-merchant.session_token=bad; Max-Age=604800; Path=/; HttpOnly');
+            return { headers, response: refreshedResponse };
+          }
+          return sessionResult;
+        },
+      },
+    };
+    const result = await resolveLogin(auth, makeDb({ user_id: 'user-1', subject: 'sub-1', disabled: 0 }), req, cookies => forwarded.push(...cookies));
+    assert.equal(result, null);
+    assert.deepEqual(forwarded, []);
+  }
+});
+
 test('a store with nothing left on leaves Your stores for the archive', async () => {
   const runtime = await startMerchantTestRuntime();
   const owner = new Map();
@@ -129,6 +320,21 @@ test('a store with nothing left on leaves Your stores for the archive', async ()
     assert.match(before, /kept\.stores\.example/);
     assert.match(before, /retired\.stores\.example/);
     assert.match(before, /Revoke inventory/);
+    // Dashboard layout: wide store cards with structured rows, never the narrow account form.
+    assert.doesNotMatch(before, /account-form store-setup/, 'store cards are not squeezed into .account-form');
+    assert.match(before, /class="account-panel store-dashboard-panel/);
+    assert.match(before, /<article class="store-card[^"]*" id="store-/);
+    assert.match(before, /class="store-card-head[^"]*"[^>]*>\s*<h3[^>]*>https:\/\/\w+\.stores\.example<\/h3>\s*<p class="store-id[^"]*"[^>]*>Store ID: <code[^>]*>/);
+    assert.match(before, /<ul aria-label="Connected plugins" class="store-rows/);
+    assert.match(before, /<ul aria-label="Services" class="store-rows/);
+    assert.match(before, /<li class="store-row/);
+    assert.match(before, /class="store-rows binding-rows/);
+    const shipping = await page(runtime, owner, `/account/sites?store=${encodeURIComponent(kept.siteId)}&tab=shipping`);
+    assert.match(shipping, /<fieldset class="checkout-fieldset[^"]*"[^>]*>\s*<legend[^>]*>Shipping charge<\/legend>/);
+    assert.match(shipping, /class="checkout-help[^"]*"[^>]*>Needs Commerce 0\.7\.0 or later; an older Commerce charges the flat amount\.<\/p>/);
+    assert.match(shipping, /aria-label="Flat charge in dollars"/);
+    const payments = await page(runtime, owner, `/account/sites?store=${encodeURIComponent(kept.siteId)}&tab=payments`);
+    assert.match(payments, /<fieldset class="checkout-fieldset[^"]*"[^>]*>\s*<legend[^>]*>Payments<\/legend>/);
     assert.doesNotMatch(before, /press Connect in the store to connect again/);
     const revoke = await request(runtime, owner, '/account/sites', {
       method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },

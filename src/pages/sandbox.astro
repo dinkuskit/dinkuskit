@@ -1,0 +1,16 @@
+---
+import ContentPage from '../components/ContentPage.astro';
+import { parseScenario, simulateScenario } from '../sandbox/dinkus-run.ts';
+
+// Its words live in the CMS (pages entry "sandbox"): the title, introduction
+// and scenario details are the sandbox_simulator native block, and this page
+// only runs the disposable in-memory simulation the block draws around. It
+// always renders on demand so no build step ever needs live stores or
+// credentials.
+export const prerender = false;
+Astro.response.headers.set('cache-control', 'private, no-store');
+
+const scenario = parseScenario(Astro.url.searchParams.get('scenario'));
+const simulation = simulateScenario(scenario);
+---
+<ContentPage slug="sandbox" sandbox={{ scenario, simulation }} />

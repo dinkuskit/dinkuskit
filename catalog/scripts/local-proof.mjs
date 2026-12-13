@@ -2,8 +2,8 @@
 /**
  * Runs the catalog Worker as it is built for Cloudflare, inside the Workers runtime on
  * this machine, and walks through what an agent sees: a listed store reaching search,
- * then each way a store leaves (owner's switch, operator cut-off, Payments disconnect,
- * a store that stops answering) and the same product ids asked for again.
+ * then each way a store leaves (owner's switch, operator cut-off, checkout back in test
+ * mode, Payments disconnect, a store that stops answering) and the same product ids asked for again.
  *
  * Real here: the bundled Worker, its HTTP address, its timer, both D1 databases with
  * the repository's own migrations, and the rate limits. Stand-ins: the two stores (their
@@ -75,6 +75,7 @@ const check = (label, actual, expected) => {
 };
 try {
   execFileSync(join(root, 'node_modules/.bin/wrangler'), ['deploy', '--dry-run', '--outdir', outDir, '-c', join(root, 'catalog/wrangler.jsonc')], { cwd: root, stdio: 'pipe' });
+  let alphaGate = null;
   mf = new Miniflare(convertV4MiniflareOptions({
     workers: [{
       name: 'dinkuskit-catalog', modules: true, modulesRoot: outDir, scriptPath: join(outDir, 'worker.js'), compatibilityDate: '2026-09-29',
@@ -87,6 +88,11 @@ try {
       outboundService(request) {
         const url = new URL(request.url), body = feeds[url.origin];
         if (url.pathname !== '/feeds/agent-catalog.json' || !body) return new Response('unavailable', { status: 503 });
+        if (url.origin === ALPHA && alphaGate && !alphaGate.entered) {
+          alphaGate.entered = true;
+          const captured = body;
+          return alphaGate.promise.then(() => Response.json(captured));
+        }
         return Response.json(body);
       },
     }],
@@ -102,6 +108,7 @@ try {
     await insert(merchantDb, 'dinkuskit_store_identity', { site_id: `site-${name}`, site_origin: origin, account_subject: `sub-${name}` });
     await insert(merchantDb, 'dinkuskit_plugin_key', { site_id: `site-${name}`, plugin: 'payments' });
     await insert(merchantDb, 'dinkuskit_service_grant', { site_id: `site-${name}`, service: 'ship', revoked: 0 });
+    await insert(merchantDb, 'dinkuskit_commerce_settings', { site_id: `site-${name}`, shipping_mode: 'free', live: 1 });
   };
   for (const [name, origin] of [['alpha', ALPHA], ['beta', BETA], ['playground', PLAYGROUND]]) await connect(name, origin);
 
@@ -131,6 +138,13 @@ try {
   check('search: one product, both stores, lowest price first; the playground store is never listed', sellers(product), ['Beta Goods 2300', 'Alpha Outfitters 2500']);
   check('with no model bound the answer says it matched words only', first.messages.map(entry => entry.code), ['meaning_search_unavailable']);
   check('lookup_catalog by product id', await lookup(productId), ['Beta Goods 2300', 'Alpha Outfitters 2500']);
+  const withinBudget = await tool('lookup_catalog', { ids: [productId, alphaVariant], filters: { price: { max: 2300 } } });
+  check('lookup price keeps the product and seller in budget', sellers(withinBudget.products[0]), ['Beta Goods 2300']);
+  check('lookup price does not substitute a cheaper seller for an exact id', withinBudget.messages, [{ type: 'info', code: 'not_found', content: alphaVariant }]);
+  const overMinimum = (await tool('lookup_catalog', { ids: [productId], filters: { price: { min: 2400 } } })).products[0];
+  check('lookup price uses the matching seller for the link and count',
+    { sellers: sellers(overMinimum), url: overMinimum.url, sellerCount: overMinimum.metadata.seller_count },
+    { sellers: ['Alpha Outfitters 2500'], url: `${ALPHA}/products/hat`, sellerCount: 1 });
   check('get_product by product page address', await detail(`${ALPHA}/products/hat`), ['Beta Goods 2300', 'Alpha Outfitters 2500']);
 
   const teeProduct = (await tool('search_catalog', { query: 'tee' })).products[0];
@@ -141,6 +155,24 @@ try {
   check('and switching to the other colour from there works', blue.variants.map(variant => variant.title), ['Blue / S', 'Blue / M']);
   const photo = await tool('search_catalog', { query: 'wool hat', like: [{ image: { content_type: 'image/jpeg', data: 'AAAA' } }] });
   check('a photo with words, when looks cannot be matched, still matches the words only', { titles: photo.products.map(entry => entry.title), said: photo.messages.map(entry => entry.code) }, { titles: ['Northpeak Wool Hat'], said: ['similarity_search_unavailable'] });
+
+  console.log('\n== 1b. A shop list past the database parameter limit still searches ==');
+  const ghostShops = count => Array.from({ length: count }, (_, index) => `site-ghost-${index}`);
+  const searched = async catalog => {
+    const response = await post({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_catalog', arguments: { catalog } } });
+    return { status: response.status, answer: (await response.json()).result.structuredContent };
+  };
+  const brief = ({ status, answer }) => ({ status, titles: answer.products.map(entry => entry.title).sort(), total: answer.pagination.total_count });
+  check('101 shop ids, none of them selling the tee', brief(await searched({ query: 'tee', filters: { shops: [...ghostShops(100), 'site-beta'] } })), { status: 200, titles: [], total: 0 });
+  check('1,000 shop ids, the matching seller last', brief(await searched({ query: 'tee', filters: { shops: [...ghostShops(999), 'site-alpha'] } })), { status: 200, titles: ['Trail Tee'], total: 1 });
+  check('1,000 shop ids, none of them a seller', brief(await searched({ query: 'hat', filters: { shops: ghostShops(1000) } })), { status: 200, titles: [], total: 0 });
+  const bothShops = [...ghostShops(998), 'site-alpha', 'site-beta'];
+  check('1,000 shop ids and no words: every buyable product', brief(await searched({ filters: { shops: bothShops } })), { status: 200, titles: ['Northpeak Wool Hat', 'Trail Tee'], total: 2 });
+  check('the long shop list beside a price bound', brief(await searched({ filters: { shops: bothShops, price: { max: 1900 } } })), { status: 200, titles: ['Trail Tee'], total: 1 });
+  const pageOne = (await searched({ filters: { shops: bothShops }, pagination: { limit: 1 } })).answer;
+  const pageTwo = (await searched({ filters: { shops: bothShops }, pagination: { limit: 1, cursor: pageOne.pagination.cursor } })).answer;
+  check('paging through the long shop list', { first: [pageOne.products.length, pageOne.pagination.has_next_page, pageOne.pagination.total_count], second: [pageTwo.products.length, pageTwo.pagination.has_next_page, pageTwo.pagination.total_count], different: pageOne.products[0].id !== pageTwo.products[0].id },
+    { first: [1, true, 2], second: [1, false, 2], different: true });
 
   console.log('\n== Exact variant lookup with an availability filter ==');
   const unavailableTee = teeProduct.variants.find(variant => variant.title === 'Blue / M').id;
@@ -193,6 +225,17 @@ try {
   await merchantDb.prepare("UPDATE dinkuskit_service_grant SET revoked = 0, revoked_by = NULL WHERE site_id = 'site-beta'").run();
   await timer();
   check('restored, the store returns', sellers((await search())[0]), ['Beta Goods 1999', 'Alpha Outfitters 2500']);
+
+  console.log('\n== 4b. The owner switches checkout back to test payments on dinkuskit.com ==');
+  await merchantDb.prepare("UPDATE dinkuskit_commerce_settings SET live = 0 WHERE site_id = 'site-beta'").run();
+  await catalogDb.prepare('UPDATE catalog_store SET validated_at = validated_at - 60').run();
+  check('get_product, before any timed read, already leaves the test-mode store out', await detail(productId), ['Alpha Outfitters 2500']);
+  await timer();
+  check('search', sellers((await search())[0]), ['Alpha Outfitters 2500']);
+  check('the Beta variant id an agent kept', await lookup(betaVariant), []);
+  await merchantDb.prepare("UPDATE dinkuskit_commerce_settings SET live = 1 WHERE site_id = 'site-beta'").run();
+  await timer();
+  check('back on live payments, the store returns', sellers((await search())[0]), ['Beta Goods 1999', 'Alpha Outfitters 2500']);
 
   console.log('\n== 5. Payments is disconnected ==');
   await merchantDb.prepare("DELETE FROM dinkuskit_plugin_key WHERE site_id = 'site-alpha' AND plugin = 'payments'").run();
@@ -253,6 +296,49 @@ try {
   const unnamed = [];
   for (let number = 1; number <= 70; number += 1) unnamed.push((await post({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, '198.51.100.8')).status);
   check('70 requests from an agent that does not name itself, against 30 a minute', tally(unnamed), { sent: 70, answered_within_two_windows: true, refused_at_least_ten: true });
+
+  console.log('\n== 11. A held detail read cannot commit over a later lifetime ==');
+  const alphaSeq = async () => (await catalogDb.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first());
+  const alphaStore = async () => (await catalogDb.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first());
+  const alphaOffers = async () => (await catalogDb.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first()).n;
+  const beforeSeq = await alphaSeq();
+  check('durable ordering is tracked for site-alpha', beforeSeq !== null, true);
+  feeds[ALPHA] = feed(ALPHA, 'Alpha Outfitters', [hat(ALPHA, 'Wool Trail Hat', 2500)]);
+  await catalogDb.prepare('UPDATE catalog_store SET validated_at = validated_at - 61 WHERE site_id = ?').bind('site-alpha').run();
+  let heldResolve;
+  const heldGatePromise = new Promise((resolve) => { heldResolve = resolve; });
+  alphaGate = { promise: heldGatePromise, entered: false };
+  const held = tool('get_product', { id: productId });
+  for (let attempt = 0; attempt < 50 && !alphaGate.entered; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  check('held detail read claimed its token and holds its feed', alphaGate.entered, true);
+  const heldClaim = await alphaSeq();
+  check('held claim advanced refresh_seq', heldClaim.refresh_seq > beforeSeq.refresh_seq, true);
+  await catalogDb.prepare('UPDATE catalog_store SET validated_at = validated_at - 540 WHERE site_id = ?').bind('site-alpha').run();
+  await search();
+  check('expiration deleted the store row while the detail read holds', await alphaStore(), null);
+  const expiredSeq = await alphaSeq();
+  check('deletion kept the high-water and advanced the generation', { refresh_seq: expiredSeq.refresh_seq, generation: expiredSeq.generation }, { refresh_seq: heldClaim.refresh_seq, generation: heldClaim.generation + 1 });
+  feeds[ALPHA] = feed(ALPHA, 'Alpha Outfitters', []);
+  await timer();
+  check('recreated row holds the empty feed', await alphaOffers(), 0);
+  const emptyStore = await alphaStore();
+  const emptySeq = await alphaSeq();
+  check('recreation continued the token instead of restarting', emptySeq.refresh_seq > expiredSeq.refresh_seq, true);
+  check('accepted_seq follows refresh_seq on the recreated row', [emptySeq.accepted_seq, emptySeq.refresh_seq], [emptySeq.refresh_seq, emptySeq.refresh_seq]);
+  check('recreated validated_at is present', typeof emptyStore.validated_at, 'number');
+  const emptyValidated = emptyStore.validated_at;
+  heldResolve();
+  const heldAnswer = await held;
+  check('held populated response did not restore products', await alphaOffers(), 0);
+  check('held answer leaves the emptied store out', (heldAnswer.product?.variants ?? []).some(variant => variant.seller.name === 'Alpha Outfitters'), false);
+  const afterHeld = await alphaStore();
+  check('validated_at did not move backward', afterHeld.validated_at, emptyValidated);
+  check('refresh_seq and accepted_seq stay in step', [afterHeld.refresh_seq, emptySeq.refresh_seq], [emptySeq.refresh_seq, emptySeq.refresh_seq]);
+  alphaGate = null;
+  feeds[ALPHA] = feed(ALPHA, 'Alpha Outfitters', [hat(ALPHA, 'Wool Trail Hat', 2500)]);
+  await timer();
+  check('a later populated refresh repopulates and is not blocked', await alphaOffers(), 1);
+  check('search shows alpha again', sellers((await search())[0]).includes('Alpha Outfitters 2500'), true);
 } finally {
   await mf?.dispose();
   await rm(outDir, { recursive: true, force: true });

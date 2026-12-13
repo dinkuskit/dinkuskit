@@ -6,9 +6,9 @@ import { parseAgentCatalogFeed, FEED_SCHEMA } from '../catalog/src/feed.ts';
 import { universalProductId } from '../catalog/src/ids.ts';
 import { listListedStores } from '../catalog/src/listing.ts';
 import { handleRpc } from '../catalog/src/mcp.ts';
-import { VECTOR_DIMENSIONS, fuseRanks, workersAiEmbedder } from '../catalog/src/meaning.ts';
-import { matchExpression } from '../catalog/src/search.ts';
-import { recheckStores, refreshCatalog } from '../catalog/src/sync.ts';
+import { VECTOR_DIMENSIONS, fuseRanks, nearestProducts, workersAiEmbedder } from '../catalog/src/meaning.ts';
+import { matchExpression, searchCatalog } from '../catalog/src/search.ts';
+import { expireStale, recheckStores, refreshCatalog, refreshStore, removeStore, storeFeed } from '../catalog/src/sync.ts';
 import { handleRequest } from '../catalog/src/worker.ts';
 import { categoryText, parseCategories } from '../catalog/scripts/seed-categories.mjs';
 
@@ -31,10 +31,38 @@ function d1(sqlite) {
   return { prepare: statement, async batch(statements) { return sqlite.transaction(() => statements.map(s => s.execute()))(); } };
 }
 
+/** Counts the values bound to each statement, and refuses more than the 100 D1 allows, as D1 itself does. */
+function counted(db, sink) {
+  return {
+    prepare(sql) {
+      const stmt = db.prepare(sql), placeholders = (sql.match(/\?/g) ?? []).length;
+      sink.queries.push({ sql, placeholders });
+      const wrapped = {
+        bind(...values) {
+          sink.max = Math.max(sink.max, values.length);
+          if (values.length > 100 || placeholders > 100) throw new Error('D1_ERROR: too many SQL variables');
+          stmt.bind(...values);
+          return wrapped;
+        },
+        first: () => stmt.first(), all: () => stmt.all(), run: () => stmt.run(), execute: () => stmt.execute(),
+      };
+      return wrapped;
+    },
+    batch: statements => db.batch(statements),
+  };
+}
+
 async function catalogDb() {
   const sqlite = new Database(':memory:');
-  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
+  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql', '0004_refresh_order.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
   return d1(sqlite);
+}
+
+/** A catalog database as it stands before migration 0004: migrations 0001-0003 only. */
+async function catalogDbPre0004() {
+  const sqlite = new Database(':memory:');
+  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
+  return { db: d1(sqlite), sqlite };
 }
 
 const usd = (minor) => ({ currency: 'USD', minor: String(minor), formatted: `$${(minor / 100).toFixed(2)} USD` });
@@ -134,6 +162,29 @@ test('search groups one product across stores, hides what cannot be bought, and 
   assert.notEqual(next.products[0].id, paged.products[0].id);
 });
 
+test('one variant must satisfy the entire search price range and any availability requirement', async () => {
+  const db = await catalogDb(); clock = 1000;
+  const alpha = alphaFeed();
+  const [, soldOut, backorder] = alpha.products[1].variants.members;
+  soldOut.price = usd(1600);
+  backorder.availability = { status: 'available-on-backorder', sellable: true };
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: alpha, [BETA]: betaFeed() }), clock);
+
+  for (const query of [undefined, 'tee']) {
+    const search = filters => call(db, 'search_catalog', { query, filters });
+    const tooCheap = await search({ price: { min: 1500, max: 1700 } });
+    assert.deepEqual(tooCheap.products, [], 'a sold-out member cannot qualify its buyable siblings');
+    assert.equal(tooCheap.pagination.total_count, 0);
+    const gap = await search({ available: false, price: { min: 1810, max: 1990 } });
+    assert.deepEqual(gap.products, [], 'min and max must match the same member');
+    assert.equal(gap.pagination.total_count, 0);
+    const backordered = await search({ price: { min: 2000, max: 2000 } });
+    assert.deepEqual(backordered.products.map(product => product.title), ['Trail Tee']);
+    const includingUnavailable = await search({ available: false, price: { min: 1600, max: 1600 } });
+    assert.deepEqual(includingUnavailable.products.map(product => product.title), ['Trail Tee']);
+  }
+});
+
 test('lookup and get_product answer by product id, variant id and page address', async () => {
   const db = await catalogDb(); clock = 1000;
   await refreshCatalog(db, stores, fetcher({ [ALPHA]: alphaFeed(), [BETA]: betaFeed() }), 1000);
@@ -201,6 +252,106 @@ test('availability-filtered lookup accounts for each exact variant, not its buya
   const otherSeller = await call(db, 'lookup_catalog', { ids: [betaHat.id], filters: { available: true } });
   assert.deepEqual(otherSeller.products, [], 'another seller of the same GTIN cannot satisfy the exact variant either');
   assert.deepEqual(otherSeller.messages, [{ type: 'info', code: 'not_found', content: betaHat.id }]);
+});
+
+test('lookup applies inclusive price bounds to each returned variant', async () => {
+  const db = await catalogDb(); clock = 1000;
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: alphaFeed(), [BETA]: betaFeed() }), clock);
+  const lookup = (ids, price, available) => call(db, 'lookup_catalog', { ids, filters: { price, available } });
+  const tee = (await lookup([`${ALPHA}/products/tee`], undefined, false)).products[0];
+  const expensive = tee.variants.find(variant => variant.title === 'Red / M');
+
+  const atPrice = await lookup([tee.id, expensive.id], { min: 1800, max: 1800 });
+  assert.deepEqual(atPrice.products[0].variants.map(variant => [variant.title, variant.price.amount, variant.inputs]), [
+    ['Blue / S', 1800, [{ id: tee.id, match: 'featured' }]],
+  ]);
+  assert.deepEqual(atPrice.messages, [{ type: 'info', code: 'not_found', content: expensive.id }]);
+  assert.deepEqual(atPrice.products[0].price_range, { min: { amount: 1800, currency: 'USD' }, max: { amount: 1800, currency: 'USD' } });
+  assert.deepEqual((await lookup([expensive.id], { max: 1999 })).products, []);
+  assert.deepEqual((await lookup([tee.id], { min: 1801, max: 1999 })).products, []);
+  assert.deepEqual((await lookup([tee.id], { max: 1800 }, false)).products[0].variants.map(variant => variant.availability.available), [true, false]);
+
+  const hat = (await lookup([`${ALPHA}/products/hat`], { min: 2400 })).products[0];
+  assert.equal(hat.url, `${ALPHA}/products/hat`, 'an excluded seller must not supply the primary product link');
+  assert.equal(hat.metadata.seller_count, 1);
+  assert.deepEqual(hat.variants.map(variant => [variant.seller.id, variant.price.amount]), [['site-alpha', 2500]]);
+});
+
+test('a buyable result links to the seller actually shown when a cheaper seller is sold out', async () => {
+  const db = await catalogDb(); clock = 1000;
+  const OUTLET = 'https://outlet.example', SHOP = 'https://shop.example';
+  const mug = (origin, price, sellable, description, highlight) => ({
+    id: 'creekside-camp-mug', sku: 'MUG-1', title: 'Creekside Camp Mug', mpn: 'MUG-1', brand: 'Creekside',
+    canonicalUrl: `${origin}/products/creekside-camp-mug`, description,
+    imageUrls: [`${origin}/media/creekside-camp-mug.jpg`], price: usd(price),
+    availability: { status: sellable ? 'in_stock' : 'out_of_stock', sellable },
+    aiProjection: { highlights: [highlight] },
+  });
+  const feeds = {
+    [OUTLET]: feedFor(OUTLET, 'Fixture Outlet', [mug(OUTLET, 1600, false, 'Listed by the outlet.', 'Outlet shelf')]),
+    [SHOP]: feedFor(SHOP, 'Backroad Bum', [mug(SHOP, 1800, true, 'Listed by the shop.', 'Shop shelf')]),
+  };
+  const pair = [{ siteId: 'site-outlet', siteOrigin: OUTLET }, { siteId: 'site-shop', siteOrigin: SHOP }];
+  await refreshCatalog(db, pair, fetcher(feeds), clock);
+  const outletPage = `${OUTLET}/products/creekside-camp-mug`, shopPage = `${SHOP}/products/creekside-camp-mug`;
+  const face = (product) => ({
+    url: product.url,
+    description: product.description.plain,
+    image: product.media.map(item => item.url),
+    highlights: product.metadata.highlights,
+    price: [product.price_range.min.amount, product.price_range.min.currency, product.price_range.max.amount, product.price_range.max.currency],
+    variants: product.variants.map(variant => [variant.seller.name, variant.availability.available, variant.price.amount, variant.url]),
+  });
+  const shopFace = {
+    url: shopPage, description: 'Listed by the shop.', image: [`${SHOP}/media/creekside-camp-mug.jpg`], highlights: ['Shop shelf'],
+    price: [1800, 'USD', 1800, 'USD'], variants: [['Backroad Bum', true, 1800, shopPage]],
+  };
+  const outletFace = {
+    url: outletPage, description: 'Listed by the outlet.', image: [`${OUTLET}/media/creekside-camp-mug.jpg`], highlights: ['Outlet shelf'],
+    price: [1600, 'USD', 1800, 'USD'],
+    variants: [['Fixture Outlet', false, 1600, outletPage], ['Backroad Bum', true, 1800, shopPage]],
+  };
+
+  const searched = (await call(db, 'search_catalog', { query: 'Creekside' })).products[0];
+  const looked = (await call(db, 'lookup_catalog', { ids: [searched.id] })).products[0];
+  assert.deepEqual(face(searched), shopFace, 'default search links to the in-stock seller, matching its price');
+  assert.deepEqual(face(looked), shopFace, 'default product-id lookup does the same');
+  assert.deepEqual(looked.variants.map(variant => variant.id), searched.variants.map(variant => variant.id));
+  const inBudget = (await call(db, 'lookup_catalog', { ids: [searched.id], filters: { price: { max: 1800 } } })).products[0];
+  assert.deepEqual(face(inBudget), shopFace, 'with a price filter, a sold-out seller in budget still cannot lead');
+  assert.equal(inBudget.metadata.seller_count, 1);
+  const noBuyableMatch = await call(db, 'lookup_catalog', { ids: [searched.id], filters: { price: { max: 1600 } } });
+  assert.deepEqual(noBuyableMatch.products, []);
+  assert.deepEqual(noBuyableMatch.messages, [{ type: 'info', code: 'not_found', content: searched.id }]);
+
+  const open = (await call(db, 'lookup_catalog', { ids: [searched.id], filters: { available: false } })).products[0];
+  const searchedOpen = (await call(db, 'search_catalog', { query: 'Creekside', filters: { available: false } })).products[0];
+  assert.deepEqual(face(open), outletFace, 'asking for unavailable offers still lets the cheaper sold-out seller lead');
+  assert.deepEqual(face(searchedOpen), outletFace);
+  assert.deepEqual(searchedOpen.variants.map(variant => variant.id), open.variants.map(variant => variant.id));
+  const [soldOutId, shopId] = open.variants.map(variant => variant.id);
+  assert.equal(searched.variants[0].id, shopId, 'the buyable variant is the in-stock seller');
+  const detail = await call(db, 'get_product', { id: searched.id });
+  assert.equal(detail.product.url, outletPage, 'full detail still leads with the cheaper seller');
+  assert.deepEqual(detail.product.variants.map(variant => [variant.id, variant.availability.available]), [[soldOutId, false], [shopId, true]]);
+
+  const exact = await call(db, 'lookup_catalog', { ids: [soldOutId] });
+  assert.deepEqual(exact.products, [], 'an exact sold-out variant stays not_found with the default filters');
+  assert.deepEqual(exact.messages, [{ type: 'info', code: 'not_found', content: soldOutId }]);
+
+  feeds[OUTLET].products[0].availability = { status: 'in_stock', sellable: true };
+  await refreshCatalog(db, pair, fetcher(feeds), clock);
+  const restocked = {
+    ...outletFace,
+    variants: [['Fixture Outlet', true, 1600, outletPage], ['Backroad Bum', true, 1800, shopPage]],
+  };
+  for (const name of ['search_catalog', 'lookup_catalog']) {
+    const args = name === 'search_catalog' ? { query: 'Creekside' } : { ids: [searched.id] };
+    const again = (await call(db, name, args)).products[0];
+    assert.equal(again.id, searched.id, `${name} keeps the same product id after restock`);
+    assert.deepEqual(again.variants.map(variant => variant.id), [soldOutId, shopId], `${name} keeps the same variant ids`);
+    assert.deepEqual(face(again), restocked, `${name} links to the restocked cheaper seller again`);
+  }
 });
 
 test('a store that changes, fails or leaves the list is kept right', async () => {
@@ -355,7 +506,7 @@ test('the agent address speaks MCP and publishes the UCP profile', async () => {
   assert.equal(profile.ucp.services['dev.ucp.shopping'][0].endpoint, 'https://catalog.dinkuskit.com/api/ucp/mcp');
 });
 
-test('only connected, approved, payment-ready stores the owner left on are listed', async () => {
+test('only connected, approved, payment-ready, live stores the owner left on are listed', async () => {
   const sqlite = new Database(':memory:');
   sqlite.exec(`
     CREATE TABLE dinkuskit_store_identity (site_id TEXT PRIMARY KEY, site_origin TEXT, account_subject TEXT, created_at INTEGER);
@@ -364,19 +515,26 @@ test('only connected, approved, payment-ready stores the owner left on are liste
     CREATE TABLE dinkuskit_membership (organization_id TEXT, user_id TEXT, role TEXT, status TEXT);
     CREATE TABLE dinkuskit_plugin_key (site_id TEXT, plugin TEXT);
     CREATE TABLE dinkuskit_service_grant (site_id TEXT, service TEXT, revoked INTEGER, revoked_by TEXT);
+    CREATE TABLE dinkuskit_commerce_settings (site_id TEXT PRIMARY KEY, live INTEGER NOT NULL DEFAULT 0);
   `);
   const business = (name, admission = 'admitted') => {
     sqlite.prepare('INSERT INTO dinkuskit_organization VALUES (?, ?, ?, ?, ?)').run(`org-${name}`, 'active', admission, `user-${name}`, `sub-${name}`);
     sqlite.prepare('INSERT INTO dinkuskit_account VALUES (?, 0)').run(`user-${name}`);
     sqlite.prepare("INSERT INTO dinkuskit_membership VALUES (?, ?, 'owner', 'active')").run(`org-${name}`, `user-${name}`);
   };
-  const store = (name, { origin = `https://${name}.example`, payments = true } = {}) => {
+  const store = (name, { origin = `https://${name}.example`, payments = true, live = 1 } = {}) => {
     sqlite.prepare('INSERT INTO dinkuskit_store_identity VALUES (?, ?, ?, 1)').run(`site-${name}`, origin, `sub-${name}`);
     if (payments) sqlite.prepare("INSERT INTO dinkuskit_plugin_key VALUES (?, 'payments')").run(`site-${name}`);
+    if (live !== null) sqlite.prepare('INSERT INTO dinkuskit_commerce_settings VALUES (?, ?)').run(`site-${name}`, live);
   };
-  for (const name of ['listed', 'off', 'cutoff', 'nopay', 'test', 'local']) business(name);
+  for (const name of ['listed', 'off', 'cutoff', 'nopay', 'test', 'local', 'testmode', 'unsaved', 'excluded']) business(name);
   business('pending', 'pending_operator');
-  store('listed'); store('off'); store('cutoff'); store('pending'); store('test');
+  store('listed'); store('off'); store('cutoff'); store('pending'); store('excluded', { origin: 'https://test.example' });
+  // A store taking test payments is never listed, whether it saved test mode or never saved Commerce settings.
+  store('testmode', { live: 0 }); store('unsaved', { live: null });
+  // ...unless the operator names it to try the catalog; an excluded address stays out even when also named.
+  for (const name of ['tried', 'triedexcluded']) business(name);
+  store('tried', { live: 0 }); store('triedexcluded', { origin: 'https://test.example', live: 0 });
   store('nopay', { payments: false });
   store('local', { origin: 'http://localhost:4321' });
   // An owner turning Ship off is not a catalog choice: that switch lives in the store admin and empties the store's feed.
@@ -384,6 +542,9 @@ test('only connected, approved, payment-ready stores the owner left on are liste
   sqlite.prepare("INSERT INTO dinkuskit_service_grant VALUES ('site-cutoff', 'ship', 1, 'operator')").run();
   assert.deepEqual(await listListedStores(d1(sqlite), ['https://test.example']), [
     { siteId: 'site-listed', siteOrigin: 'https://listed.example' }, { siteId: 'site-off', siteOrigin: 'https://off.example' }]);
+  assert.deepEqual(await listListedStores(d1(sqlite), ['https://test.example'], ['https://tried.example', 'https://test.example']), [
+    { siteId: 'site-listed', siteOrigin: 'https://listed.example' }, { siteId: 'site-off', siteOrigin: 'https://off.example' },
+    { siteId: 'site-tried', siteOrigin: 'https://tried.example' }]);
 });
 
 /** A stand-in for the model: each idea is one direction, so "beanie" lands beside "hat" and a hat photo beside hats. */
@@ -429,6 +590,57 @@ const pictureFetcher = (feeds) => async (address) => {
   if (/\/media\//.test(address)) return new Response(address.includes('hat') ? 'HATPHOTO' : 'plain', { status: 200, headers: { 'content-type': 'image/jpeg' } });
   return fetcher(feeds)(address);
 };
+
+test('an unchanged feed gains photo search after a temporary picture refusal', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const photo = `${ALPHA}/media/guide.jpg`, notAPhoto = `${ALPHA}/media/guide.pdf`;
+  const guide = { id: 'guide', title: 'Winter guide', canonicalUrl: `${ALPHA}/products/guide`,
+    imageUrls: [photo], price: usd(600), availability: { sellable: true } };
+  const other = { ...guide, id: 'leaflet', title: 'Winter leaflet', canonicalUrl: `${ALPHA}/products/leaflet`, imageUrls: [notAPhoto] };
+  const feeds = fetcher({ [ALPHA]: feedFor(ALPHA, 'Alpha Outfitters', [guide, other]) });
+  let photoReads = 0, nonPhotoReads = 0, photoReady = false;
+  const read = async (address) => {
+    if (address === photo) {
+      photoReads++;
+      return photoReady
+        ? new Response('HATPHOTO', { headers: { 'content-type': 'image/jpeg' } })
+        : new Response(null, { status: 503 });
+    }
+    if (address === notAPhoto) {
+      nonPhotoReads++;
+      return new Response('a leaflet', { headers: { 'content-type': 'application/pdf' } });
+    }
+    return feeds(address);
+  };
+  const tick = async seconds => {
+    clock = seconds;
+    return (await refreshCatalog(db, [stores[0]], read, clock, meaning))[0].outcome;
+  };
+  const pictureInput = { like: [{ image: { content_type: 'image/jpeg', data: btoa('HATPHOTO') } }] };
+  const photoMatches = async () => (await call(db, 'search_catalog', pictureInput, meaning)).products.map(product => product.title);
+  const refresh = async seconds => {
+    const before = meaning.calls.embedded;
+    const outcome = await tick(seconds);
+    return { outcome, photoReads, nonPhotoReads, embedded: meaning.calls.embedded - before, photoMatches: await photoMatches() };
+  };
+
+  const first = await refresh(1000);
+  const byWords = await call(db, 'search_catalog', { query: 'winter' });
+  assert.deepEqual(byWords.products.map(product => product.title).sort(), ['Winter guide', 'Winter leaflet']);
+  const product = byWords.products.find(product => product.title === 'Winter guide');
+  const retry = await refresh(1300);
+  photoReady = true;
+  const recovered = await refresh(1600);
+  const steady = await refresh(1900);
+  const byId = await call(db, 'lookup_catalog', { ids: [product.id] });
+  assert.deepEqual(byId.products.map(product => [product.url, product.variants[0].price.amount]), [[guide.canonicalUrl, 600]]);
+  assert.deepEqual({ first, retry, recovered, steady }, {
+    first: { outcome: 'updated', photoReads: 1, nonPhotoReads: 1, embedded: 2, photoMatches: [] },
+    retry: { outcome: 'unchanged', photoReads: 2, nonPhotoReads: 1, embedded: 0, photoMatches: [] },
+    recovered: { outcome: 'unchanged', photoReads: 3, nonPhotoReads: 1, embedded: 1, photoMatches: ['Winter guide'] },
+    steady: { outcome: 'unchanged', photoReads: 3, nonPhotoReads: 1, embedded: 0, photoMatches: ['Winter guide'] },
+  });
+});
 
 test('search by meaning, by photo and by "similar to this", with categories worked out by the catalog', async () => {
   const db = await catalogDb(), meaning = fakeMeaning();
@@ -486,6 +698,59 @@ test('search by meaning, by photo and by "similar to this", with categories work
   assert.equal(noModel.messages[0].code, 'similarity_search_unavailable');
 });
 
+test("a store's own category wins over the catalog's guess, which fills in only when the store sends none", async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  clock = 1000;
+  const alpha = alphaFeed();
+  alpha.products[1].category = { taxonomy: 'shopify', id: 'gid://shopify/TaxonomyCategory/aa-1-13-8', name: 'Apparel & Accessories > Clothing > Clothing Tops > T-Shirts' };
+  alpha.products[2].category = { taxonomy: 'google', id: '2169' };
+  const parsed = parseAgentCatalogFeed(alpha, ALPHA);
+  assert.deepEqual(parsed.offers.map(offer => offer.category), [null, { id: 'aa-1-13-8', name: 'Apparel & Accessories > Clothing > Clothing Tops > T-Shirts' }, null],
+    'only a Shopify id counts, bare or as a gid');
+  await refreshCatalog(db, stores, pictureFetcher({ [ALPHA]: alpha, [BETA]: betaFeed() }), 1000, meaning);
+  const tees = await call(db, 'search_catalog', { filters: { categories: ['aa-1-13-8'] } }, meaning);
+  assert.equal(tees.products.length, 1);
+  assert.deepEqual(tees.products[0].categories, [{ value: 'aa-1-13-8', taxonomy: 'shopify' }]);
+  assert.deepEqual(tees.products[0].metadata.category, { id: 'aa-1-13-8', name: 'Apparel & Accessories > Clothing > Clothing Tops > T-Shirts', inferred: false });
+  assert.equal((await call(db, 'search_catalog', { filters: { categories: ['aa-1'] } }, meaning)).products.length, 1, "the store's pick still sits under its parents");
+  const mug = await call(db, 'search_catalog', { query: 'mug', filters: { available: false } }, meaning);
+  assert.deepEqual(mug.products[0].metadata.category, { id: 'hg-11', name: 'Home & Garden > Kitchen & Dining', inferred: true }, 'no store pick: the guess, marked as one');
+});
+
+test('the category door finds Shopify categories by meaning for a search or a suggestion', async () => {
+  const meaning = fakeMeaning();
+  const ai = { async run(_model, { messages }) { return { data: (await meaning.embed(messages.map(([message]) => ({ text: String(message.content) })))).map(embedding => ({ embedding: [...embedding, ...Array(VECTOR_DIMENSIONS - embedding.length).fill(0)] })) }; } };
+  const pad = (row) => ({ ...row, values: [...row.values, ...Array(VECTOR_DIMENSIONS - row.values.length).fill(0)] });
+  const categories = memoryIndex([...meaning.categories.held.values(), { id: 'aa', values: ideaVector(''), metadata: { name: 'Apparel & Accessories' } }].map(pad));
+  const env = { CATALOG_DB: null, MERCHANT_DB: null, AI: ai, PRODUCT_INDEX: memoryIndex(), CATEGORY_INDEX: categories,
+    UNNAMED_AGENT_LIMIT: { limit: async ({ key }) => ({ success: key !== '203.0.113.9' }) } };
+  const ask = (query, init = {}) => handleRequest(new Request(`https://catalog.dinkuskit.com/api/categories${query}`, init), env);
+  const found = await (await ask('?q=' + encodeURIComponent('Wool beanie, a warm hat'))).json();
+  assert.equal(found.taxonomy, 'shopify');
+  assert.equal(found.version, '2026-11');
+  assert.deepEqual(found.categories[0], { id: 'aa-2-17', name: 'Apparel & Accessories > Clothing Accessories > Hats' });
+  assert.ok(found.categories.length <= 8);
+  const embeds = meaning.calls.embedded;
+  assert.deepEqual((await (await ask('?q=aa-2-17')).json()).categories, [{ id: 'aa-2-17', name: 'Apparel & Accessories > Clothing Accessories > Hats' }], 'a saved id names its category');
+  assert.equal(meaning.calls.embedded, embeds, 'an id is looked up, not embedded');
+  const short = await (await ask('?q=tv')).json();
+  assert.equal(meaning.calls.embedded, embeds + 1, 'a two-letter word is searched by meaning, not taken for an id');
+  assert.ok(Array.isArray(short.categories));
+  assert.deepEqual((await (await ask('?q=aa')).json()).categories, [{ id: 'aa', name: 'Apparel & Accessories' }], 'a top-level id names its category');
+  assert.equal(meaning.calls.embedded, embeds + 1, 'and is looked up, not embedded');
+  assert.ok(Array.isArray((await (await ask('?q=zz')).json()).categories));
+  assert.equal(meaning.calls.embedded, embeds + 2, 'two letters with no top-level category are searched by meaning');
+  assert.deepEqual((await (await ask('?q=zz-9')).json()).categories, [], 'an id not on the list answers none');
+  assert.equal(meaning.calls.embedded, embeds + 2, 'and is not embedded either');
+  assert.equal((await ask('?q=%20')).status, 400);
+  assert.equal((await ask('?q=' + 'a'.repeat(2001))).status, 413);
+  assert.equal((await ask('?q=hat', { method: 'POST' })).status, 405);
+  assert.equal((await ask('?q=hat', { headers: { 'cf-connecting-ip': '203.0.113.9' } })).status, 429);
+  assert.equal((await handleRequest(new Request('https://catalog.dinkuskit.com/api/categories?q=hat'), { ...env, CATEGORY_INDEX: undefined })).status, 503);
+  meaning.calls.down = true;
+  assert.equal((await ask('?q=hat')).status, 503, 'a model that is down answers 503, not an empty list');
+});
+
 test('ranks by words and by meaning are joined, and a short or missing answer from the model is refused', async () => {
   assert.deepEqual(fuseRanks([['a', 'b', 'c'], ['c', 'a', 'd']]), ['a', 'c', 'b', 'd']);
   await assert.rejects(workersAiEmbedder({ async run() { return { data: [{ embedding: Array(VECTOR_DIMENSIONS - 1).fill(0) }] }; } })([{ text: 'x' }]), /embedding_failed/);
@@ -502,4 +767,865 @@ not a category line
 `);
   assert.deepEqual(rows, [{ id: 'aa', name: 'Apparel & Accessories' }, { id: 'aa-1-13', name: 'Apparel & Accessories > Clothing > Clothing Tops' }]);
   assert.equal(categoryText(rows[1].name), 'title: Clothing Tops | text: Apparel & Accessories > Clothing > Clothing Tops');
+});
+
+test('a delayed refresh cannot relist a catalog the merchant turned off, and a later re-enable does', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  clock = 1000;
+  const beforeValidate = (await snapshot()).validated_at;
+  assert.equal(beforeValidate, 1000);
+
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slowPopulated = async () => { await gate; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const fastEmpty = async () => new Response(JSON.stringify(empty), { status: 200 });
+
+  const stale = refreshStore(db, stores[0], slowPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = await refreshStore(db, stores[0], fastEmpty, 1200);
+  assert.equal(newer.outcome, 'updated', 'newer empty feed is accepted');
+  assert.equal(newer.products, 0);
+  assert.equal(await count(), 0, 'empty feed clears the offers');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1200);
+
+  release();
+  const staleResult = await stale;
+  assert.equal(staleResult.outcome, 'unchanged', 'older populated response is ignored as stale');
+  assert.equal(await count(), 0, 'stale populated response does not relist products');
+  const afterSnap = await snapshot();
+  assert.equal(afterSnap.validated_at, 1200, 'validated_at does not move backward');
+  assert.deepEqual(afterSnap.feed_hash, emptySnap.feed_hash, 'newer empty hash stays');
+
+  clock = 1200;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search still shows nothing');
+  const looked = await call(db, 'lookup_catalog', { ids: [`${ALPHA}/products/hat`] });
+  assert.deepEqual(looked.products, []);
+  assert.deepEqual(looked.messages, [{ type: 'info', code: 'not_found', content: `${ALPHA}/products/hat` }]);
+  assert.equal((await call(db, 'get_product', { id: `${ALPHA}/products/hat` })).ucp.status, 'error', 'get_product refuses the turned-off store');
+
+  await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1300);
+  assert.equal(await count(), 3, 'a genuine later re-enable repopulates');
+  clock = 1300;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat' })).products.length, 1);
+
+  // Normal unchanged/changed controls through the same guarded path.
+  const unchanged = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1400);
+  assert.equal(unchanged.outcome, 'unchanged');
+  assert.equal((await snapshot()).validated_at, 1400);
+});
+
+test('a newer empty refresh still clears offers after an older unchanged refresh finishes first', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.equal((await snapshot()).validated_at, 1000);
+  assert.equal(await count(), 3);
+
+  // Both refreshes read the 1000 baseline before either feed replies.
+  let releaseA, releaseB;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const gatedPopulated = async () => { await gateA; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateB; return new Response(JSON.stringify(empty), { status: 200 }); };
+
+  const older = refreshStore(db, stores[0], gatedPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = refreshStore(db, stores[0], gatedEmpty, 1101);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  releaseA();
+  const olderResult = await older;
+  assert.equal(olderResult.outcome, 'unchanged', 'older populated refresh sees no feed change');
+  assert.equal((await snapshot()).validated_at, 1100, 'older unchanged refresh advances validated_at first');
+  assert.equal(await count(), 3);
+
+  releaseB();
+  const newerResult = await newer;
+  assert.equal(newerResult.outcome, 'updated', 'newer empty refresh is not blocked by the older completion');
+  assert.equal(newerResult.products, 0);
+  assert.equal(await count(), 0, 'newer empty feed deletes the offers');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1101);
+  clock = 1101;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search shows nothing after the newer empty refresh');
+});
+
+test('a same-timestamp stall still cannot resurrect a turned-off store', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: populated, [BETA]: betaFeed() }), 1000);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slowPopulated = async () => { await gate; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const fastEmpty = async () => new Response(JSON.stringify(empty), { status: 200 });
+  const stale = refreshStore(db, stores[0], slowPopulated, 1000);
+  await new Promise((resolve) => setImmediate(resolve));
+  await refreshStore(db, stores[0], fastEmpty, 1000);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  assert.equal(await count(), 0);
+  release();
+  const staleResult = await stale;
+  assert.equal(staleResult.outcome, 'unchanged', 'same-second stale completion loses to the first commit');
+  assert.equal(await count(), 0, 'the turned-off store stays off on a clock tie');
+  const snap = await db.prepare('SELECT validated_at FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  assert.equal(snap.validated_at, 1000);
+});
+
+test('same-second refreshes keep start order when the older unchanged read finishes first', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seq = async () => db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.equal((await snapshot()).validated_at, 1000);
+  assert.equal(await count(), 3);
+
+  // Both refreshes start at now=1100 on the 1000 baseline; only start order
+  // tells them apart. The populated read starts first, the empty read second.
+  let releaseA, releaseB;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const gatedPopulated = async () => { await gateA; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateB; return new Response(JSON.stringify(empty), { status: 200 }); };
+
+  const older = refreshStore(db, stores[0], gatedPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = refreshStore(db, stores[0], gatedEmpty, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const claimed = await seq();
+  assert.equal(claimed.refresh_seq, claimed.accepted_seq + 2, 'each same-second start claimed its own increasing token');
+
+  releaseA();
+  const olderResult = await older;
+  assert.equal(olderResult.outcome, 'unchanged', 'older same-second populated refresh sees no feed change');
+  const afterOlder = await snapshot();
+  assert.equal(afterOlder.validated_at, 1100, 'older unchanged refresh advances validated_at first');
+  assert.equal(afterOlder.accepted_seq, claimed.refresh_seq - 1, 'the first-started token is the one accepted first');
+  assert.equal(await count(), 3);
+
+  releaseB();
+  const newerResult = await newer;
+  assert.equal(newerResult.outcome, 'updated', 'later-started empty refresh in the same second is not blocked');
+  assert.equal(newerResult.products, 0);
+  assert.equal(await count(), 0, 'the same-second empty feed deletes every offer');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1100, 'validated_at tied, so the token alone ordered the two refreshes');
+  assert.equal(emptySnap.accepted_seq, afterOlder.accepted_seq + 1, 'the later-started token wins last');
+  clock = 1100;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search shows nothing after the same-second empty refresh');
+  assert.equal((await call(db, 'get_product', { id: `${ALPHA}/products/hat` })).ucp.status, 'error', 'get_product does not reuse the products the older read kept fresh');
+});
+
+test('same-second refreshes keep start order when the newer empty read finishes first', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.equal(await count(), 3);
+
+  // Same start order as above, reverse completion order: the later-started
+  // empty read finishes first, then the older populated read lands.
+  let releaseA, releaseB;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const gatedPopulated = async () => { await gateA; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateB; return new Response(JSON.stringify(empty), { status: 200 }); };
+
+  const older = refreshStore(db, stores[0], gatedPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = refreshStore(db, stores[0], gatedEmpty, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  releaseB();
+  const newerResult = await newer;
+  assert.equal(newerResult.outcome, 'updated');
+  assert.equal(newerResult.products, 0);
+  assert.equal(await count(), 0, 'the empty feed clears the offers first');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1100);
+
+  releaseA();
+  const olderResult = await older;
+  assert.equal(olderResult.outcome, 'unchanged', 'older same-second populated response is ignored as stale');
+  assert.equal(await count(), 0, 'the older same-second response does not resurrect products');
+  const afterSnap = await snapshot();
+  assert.equal(afterSnap.validated_at, 1100, 'validated_at tied at the same second throughout');
+  assert.equal(afterSnap.feed_hash, emptySnap.feed_hash, 'the empty hash stays');
+  assert.equal(afterSnap.accepted_seq, emptySnap.accepted_seq, 'the later-started token stays accepted');
+  clock = 1100;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search still shows nothing');
+});
+
+test('an unchanged refresh that loses its hash race retries through storeFeed', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seq = async () => db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: empty }), 1000);
+  assert.equal((await snapshot()).validated_at, 1000);
+  assert.equal(await count(), 0);
+  const initialSeq = await seq();
+  const initialToken = initialSeq.accepted_seq;
+  // Deterministic window: A claims the next token (populated) and B claims the
+  // one after (empty, whose hash still matches the stored empty feed). Hold
+  // B's unchanged batch, let A commit the populated snapshot, then release B
+  // so its guarded storeUpdate affects zero rows and it must fall through to
+  // storeFeed instead of returning unchanged with a stranded populated row.
+  const realBatch = db.batch.bind(db);
+  let batchCalls = 0;
+  let releaseHeldBatch;
+  let heldBatchStarted;
+  const heldBatchStartedPromise = new Promise((resolve) => { heldBatchStarted = resolve; });
+  const heldBatchHold = new Promise((resolve) => { releaseHeldBatch = resolve; });
+  db.batch = async (statements) => {
+    batchCalls += 1;
+    if (batchCalls === 1) {
+      heldBatchStarted();
+      await heldBatchHold;
+    }
+    return realBatch(statements);
+  };
+  let releaseA, releaseB;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const gatedPopulated = async () => { await gateA; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateB; return new Response(JSON.stringify(empty), { status: 200 }); };
+  const older = refreshStore(db, stores[0], gatedPopulated, 1100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = refreshStore(db, stores[0], gatedEmpty, 1101);
+  await new Promise((resolve) => setImmediate(resolve));
+  const claimed = await seq();
+  assert.equal(claimed.refresh_seq, claimed.accepted_seq + 2, 'A and B each claimed a later token over the accepted empty feed');
+  assert.equal(initialToken + 2, claimed.refresh_seq, 'two claims advanced the durable high-water by two');
+  releaseB();
+  await heldBatchStartedPromise;
+  releaseA();
+  const olderResult = await older;
+  assert.equal(olderResult.outcome, 'updated', 'older populated refresh commits first');
+  assert.equal(olderResult.products, 3);
+  assert.equal(await count(), 3, 'populated snapshot is visible before the newer empty batch runs');
+  const mid = await snapshot();
+  assert.equal(mid.accepted_seq, initialToken + 1, 'A accepted its claimed token');
+  releaseHeldBatch();
+  const newerResult = await newer;
+  assert.equal(newerResult.outcome, 'updated', 'B falls through to storeFeed after its unchanged update loses the hash match');
+  assert.equal(newerResult.products, 0, 'B empty feed clears the offers');
+  assert.equal(await count(), 0, 'the newer empty feed replaces the populated snapshot');
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1101, 'the newer empty validated_at wins');
+  assert.notEqual(emptySnap.feed_hash, mid.feed_hash, 'the hash follows the newer empty feed');
+  const finalSeq = await seq();
+  assert.equal(emptySnap.accepted_seq, initialToken + 2, 'the durable accepted token follows the later empty refresh');
+  assert.equal(finalSeq.accepted_seq, emptySnap.accepted_seq, 'the sequence table mirrors the store row');
+  clock = 1101;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search shows nothing after the retried empty refresh');
+});
+
+test('a store row stored before the refresh-order columns upgrades in place', async () => {
+  // Fill the database exactly as the pre-0004 schema held it: no order
+  // columns exist yet, and the stored row was written without them.
+  const sqlite = new Database(':memory:');
+  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
+  sqlite.prepare('INSERT INTO catalog_store (site_id, site_origin, store_name, policies, feed_hash, read_at, validated_at, changed_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)')
+    .run('site-alpha', ALPHA, 'Alpha Outfitters', '[]', 'pre-change-hash', 1000, 1000, 1000);
+  sqlite.prepare(`INSERT INTO catalog_offer (offer_id, upid, upid_basis, site_id, store_product_id, title, url, variants, price_min, price_max, currency, sellable, updated_at)
+    VALUES ('pre-change-offer', 'pre-change-upid', 'store', 'site-alpha', 'hat', 'Old Hat', ?, '[]', 100, 100, 'USD', 1, 1000)`).run(`${ALPHA}/products/hat`);
+  sqlite.exec(await readFile(new URL('../catalog/migrations/0004_refresh_order.sql', import.meta.url), 'utf8'));
+  const db = d1(sqlite);
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const migrated = await snapshot();
+  assert.deepEqual([migrated.refresh_seq, migrated.accepted_seq], [0, 0], 'the pre-change row reads back with the default token values');
+  const seededSeq = await db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.deepEqual([seededSeq.refresh_seq, seededSeq.accepted_seq, seededSeq.generation], [0, 0, 0], 'migration 0004 seeds the durable ordering row from the pre-change row');
+  assert.equal(await count(), 1, 'the pre-change offer is still stored');
+
+  const populated = alphaFeed();
+  const first = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1100);
+  assert.equal(first.outcome, 'updated', 'the first post-upgrade refresh is accepted over the pre-change row');
+  assert.equal(first.products, 3);
+  assert.equal(await count(), 3, 'the pre-change offer is replaced by the fresh feed');
+  const afterFirst = await snapshot();
+  assert.equal(afterFirst.validated_at, 1100);
+  assert.equal(afterFirst.accepted_seq, 1, 'the first claimed token sits above the pre-change default');
+
+  const unchanged = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1200);
+  assert.equal(unchanged.outcome, 'unchanged');
+  assert.equal((await snapshot()).validated_at, 1200);
+  const cleared = await refreshStore(db, stores[0], fetcher({ [ALPHA]: feedFor(ALPHA, 'Alpha Outfitters', []) }), 1300);
+  assert.deepEqual([cleared.outcome, cleared.products], ['updated', 0]);
+  assert.equal(await count(), 0, 'a later empty feed still clears an upgraded store');
+  const upgradedSeq = await db.prepare('SELECT refresh_seq, accepted_seq FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.equal(upgradedSeq.refresh_seq, 3, 'the durable counter advanced with every post-upgrade refresh');
+  assert.equal(upgradedSeq.accepted_seq, 3, 'the durable accepted token followed the store row');
+});
+test('a database holding only migrations 0001-0003 still refreshes, answers, clears and rechecks', async () => {
+  const { db, sqlite } = await catalogDbPre0004();
+  const storeColumns = () => sqlite.prepare('PRAGMA table_info(catalog_store)').all().map(column => column.name);
+  const seqTables = () => sqlite.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_store_seq'`).all();
+  assert.deepEqual(storeColumns().includes('refresh_seq'), false, 'the pre-0004 store row has no ordering columns');
+  assert.deepEqual(storeColumns().includes('accepted_seq'), false);
+  assert.deepEqual(seqTables(), [], 'the pre-0004 database has no ordering table');
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, last_error FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const populated = alphaFeed();
+
+  // The timer path on a first read: no store row exists yet.
+  const first = await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.deepEqual(first.map(result => [result.outcome, result.products]), [['updated', 3]], 'the first timed refresh lands without the ordering schema');
+  assert.equal(await count(), 3);
+  assert.equal((await snapshot()).validated_at, 1000);
+  clock = 1000;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat' })).products.length, 1, 'search reads the stored snapshot and offers');
+
+  // The unchanged path advances the read time on pre-0004 columns only.
+  const unchanged = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1100);
+  assert.equal(unchanged.outcome, 'unchanged');
+  assert.equal((await snapshot()).validated_at, 1100);
+
+  // A failed read records why and keeps the last good products.
+  const failed = await refreshStore(db, stores[0], fetcher({}), 1200);
+  assert.deepEqual([failed.outcome, failed.error], ['failed', 'feed_status_503']);
+  assert.equal((await snapshot()).last_error, 'feed_status_503');
+  assert.equal((await snapshot()).validated_at, 1100, 'the failed read does not count as fresh');
+  assert.equal(await count(), 3);
+
+  // The product-detail recheck reads the store again once it is due.
+  const changed = alphaFeed();
+  changed.products[0].price = usd(2600);
+  await recheckStores(db, [stores[0]], ['site-alpha'], fetcher({ [ALPHA]: changed }), 1300);
+  assert.equal((await snapshot()).validated_at, 1300, 'the due detail recheck refreshed the store');
+  assert.equal(await count(), 3);
+  clock = 1300;
+  const hats = await call(db, 'search_catalog', { query: 'wool hat' });
+  assert.deepEqual(hats.products[0].variants.map(variant => variant.price.amount), [2600], 'the rechecked price is the one answered with');
+
+  // An empty feed clears the store, and a later populated feed restores it.
+  const cleared = await refreshStore(db, stores[0], fetcher({ [ALPHA]: feedFor(ALPHA, 'Alpha Outfitters', []) }), 1400);
+  assert.deepEqual([cleared.outcome, cleared.products], ['updated', 0]);
+  assert.equal(await count(), 0, 'the empty feed cleared the offers');
+  assert.equal((await snapshot()).validated_at, 1400);
+  clock = 1400;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0);
+  const restored = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1500);
+  assert.deepEqual([restored.outcome, restored.products], ['updated', 3]);
+  assert.equal(await count(), 3);
+
+  // Expiry and removal run without the ordering table, and the store returns.
+  assert.deepEqual(await expireStale(db, 1500 + 601), ['site-alpha']);
+  assert.equal(await snapshot(), null);
+  assert.equal(await count(), 0);
+  const back = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 2200);
+  assert.deepEqual([back.outcome, back.products], ['updated', 3], 'a refresh after deletion rebuilds the store');
+
+  // A baseline carrying ordering fields still writes with pre-0004 SQL only.
+  const held = await snapshot();
+  const parsed = parseAgentCatalogFeed(alphaFeed(), ALPHA);
+  const direct = await storeFeed(db, stores[0], parsed, 'direct-pre-0004-hash', 2300, {
+    feed_hash: held.feed_hash, validated_at: held.validated_at, refresh_seq: 99, accepted_seq: 99, row_generation: 3,
+  });
+  assert.equal(direct, 3, 'a token-carrying baseline degrades to the pre-0004 gate instead of naming missing columns');
+  assert.equal((await snapshot()).feed_hash, 'direct-pre-0004-hash');
+  assert.equal(await count(), 3);
+
+  assert.deepEqual(storeColumns().includes('refresh_seq'), false, 'the schema stayed pre-0004 through every path');
+  assert.deepEqual(seqTables(), [], 'no ordering table was created or needed');
+});
+test('a held refresh from a deleted store row never commits over the recreated row', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seq = async () => db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.equal((await snapshot()).validated_at, 1000);
+  assert.equal(await count(), 3);
+  // The finding's starting point: validated_at=1000, refresh_seq=9.
+  await db.prepare('UPDATE catalog_store SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  await db.prepare('UPDATE catalog_store_seq SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slowPopulated = async () => { await gate; return new Response(JSON.stringify(populated), { status: 200 }); };
+  // get_product refresh at 1600 claims token 10 and holds the populated response.
+  const held = refreshStore(db, stores[0], slowPopulated, 1600);
+  await new Promise((resolve) => setImmediate(resolve));
+  const claimed = await snapshot();
+  assert.equal(claimed.accepted_seq, 9, 'claiming a token does not accept it');
+  assert.equal(claimed.refresh_seq, 9, 'claiming a token does not rewrite the accepted snapshot');
+  assert.equal(claimed.validated_at, 1000);
+  assert.equal((await seq()).refresh_seq, 10, 'the 1600 refresh claimed token 10 on the ordering table');
+  assert.equal((await seq()).generation, 0);
+  // Search at 1601 expires and deletes the store row.
+  const gone = await expireStale(db, 1601);
+  assert.deepEqual(gone, ['site-alpha']);
+  assert.equal(await snapshot(), null, 'the store row is gone');
+  assert.equal(await count(), 0);
+  const afterDelete = await seq();
+  assert.deepEqual([afterDelete.refresh_seq, afterDelete.accepted_seq, afterDelete.generation], [10, 9, 1], 'deletion keeps the high-water and advances the generation');
+  // Scheduled refresh at 1602 recreates the row and commits the empty feed.
+  const scheduled = await refreshStore(db, stores[0], fetcher({ [ALPHA]: empty }), 1602);
+  assert.deepEqual([scheduled.outcome, scheduled.products], ['updated', 0]);
+  assert.equal(await count(), 0);
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1602);
+  assert.deepEqual([emptySnap.refresh_seq, emptySnap.accepted_seq], [11, 11], 'recreation continues the counter instead of restarting at 1');
+  const emptySeq = await seq();
+  assert.deepEqual([emptySeq.refresh_seq, emptySeq.accepted_seq, emptySeq.generation], [11, 11, 1]);
+  release();
+  const heldResult = await held;
+  assert.equal(heldResult.outcome, 'unchanged', 'the held populated response from the deleted lifetime is rejected');
+  assert.equal(await count(), 0, 'rejected response does not restore products');
+  const afterHeld = await snapshot();
+  assert.equal(afterHeld.validated_at, 1602, 'validated_at does not move backward');
+  assert.equal(afterHeld.feed_hash, emptySnap.feed_hash, 'the newer empty hash stays');
+  assert.deepEqual([afterHeld.refresh_seq, afterHeld.accepted_seq], [11, 11], 'refresh_seq and accepted_seq stay in step');
+  clock = 1602;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search still shows nothing');
+  const later = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1700);
+  assert.deepEqual([later.outcome, later.products], ['updated', 3], 'the next legitimate refresh is not blocked');
+  assert.equal(await count(), 3);
+  assert.equal((await snapshot()).validated_at, 1700);
+  const laterSeq = await seq();
+  assert.deepEqual([laterSeq.refresh_seq, laterSeq.accepted_seq], [12, 12]);
+});
+test('a held refresh from a deleted lifetime loses even when it finishes before the recreated row commits', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seq = async () => db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  await db.prepare('UPDATE catalog_store SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  await db.prepare('UPDATE catalog_store_seq SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  let releaseHeld, releaseScheduled;
+  const gateHeld = new Promise((resolve) => { releaseHeld = resolve; });
+  const gateScheduled = new Promise((resolve) => { releaseScheduled = resolve; });
+  const gatedPopulated = async () => { await gateHeld; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { await gateScheduled; return new Response(JSON.stringify(empty), { status: 200 }); };
+  const held = refreshStore(db, stores[0], gatedPopulated, 1600);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await seq()).refresh_seq, 10, 'the held refresh claimed token 10 on the ordering table');
+  assert.equal((await snapshot()).refresh_seq, 9, 'the accepted snapshot is not rewritten at claim time');
+  assert.deepEqual(await expireStale(db, 1601), ['site-alpha']);
+  const scheduled = refreshStore(db, stores[0], gatedEmpty, 1602);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await snapshot(), null, 'the next claim does not insert a snapshot before the feed replies');
+  assert.equal((await seq()).refresh_seq, 11, 'the next claim took token 11 on the ordering table');
+  releaseHeld();
+  const heldResult = await held;
+  assert.equal(heldResult.outcome, 'unchanged', 'older lifetime completion is rejected before the newer commit');
+  assert.equal(await count(), 0, 'rejected response restores no products');
+  releaseScheduled();
+  const scheduledResult = await scheduled;
+  assert.deepEqual([scheduledResult.outcome, scheduledResult.products], ['updated', 0]);
+  assert.equal(await count(), 0);
+  const emptySnap = await snapshot();
+  assert.equal(emptySnap.validated_at, 1602);
+  assert.deepEqual([emptySnap.refresh_seq, emptySnap.accepted_seq], [11, 11]);
+  const later = await refreshStore(db, stores[0], fetcher({ [ALPHA]: populated }), 1700);
+  assert.deepEqual([later.outcome, later.products], ['updated', 3], 'later legitimate refresh still lands');
+});
+
+test('overlapping claims keep the token each one allocated when the earlier populated read finishes first', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seq = async () => db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  await refreshStore(db, stores[0], fetcher({ [ALPHA]: empty }), 1000);
+  await db.prepare('UPDATE catalog_store SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  await db.prepare('UPDATE catalog_store_seq SET refresh_seq = 9, accepted_seq = 9, generation = 0 WHERE site_id = ?').bind('site-alpha').run();
+  assert.equal(await count(), 0);
+
+  // Pause A after its ordering-table allocation and before it returns that token,
+  // so B can allocate the next token in the same window the shared row counter used to be read.
+  const state = { holdNext: true, holding: false, release: () => {} };
+  const wrapped = {
+    prepare(sql) {
+      const stmt = db.prepare(sql);
+      if (sql.includes('ON CONFLICT(site_id) DO UPDATE SET refresh_seq')) {
+        const read = stmt.first.bind(stmt);
+        stmt.first = async () => {
+          const row = await read();
+          if (state.holdNext) {
+            state.holdNext = false;
+            state.holding = true;
+            await new Promise((resolve) => { state.release = resolve; });
+          }
+          return row;
+        };
+      }
+      return stmt;
+    },
+    batch: (statements) => db.batch(statements),
+  };
+  let releaseFeedA, releaseFeedB;
+  const feedA = new Promise((resolve) => { releaseFeedA = resolve; });
+  const feedB = new Promise((resolve) => { releaseFeedB = resolve; });
+  let bFetching = false;
+  const gatedPopulated = async () => { await feedA; return new Response(JSON.stringify(populated), { status: 200 }); };
+  const gatedEmpty = async () => { bFetching = true; await feedB; return new Response(JSON.stringify(empty), { status: 200 }); };
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  const older = refreshStore(wrapped, stores[0], gatedPopulated, 1100);
+  for (let attempt = 0; attempt < 20 && !state.holding; attempt += 1) await tick();
+  assert.equal(state.holding, true, 'A is paused after allocating its token');
+  assert.equal((await seq()).refresh_seq, 10, 'A allocated token 10');
+  const newer = refreshStore(wrapped, stores[0], gatedEmpty, 1100);
+  for (let attempt = 0; attempt < 20 && !bFetching; attempt += 1) await tick();
+  assert.equal(bFetching, true, 'B is waiting on its feed');
+  assert.equal((await seq()).refresh_seq, 11, 'B allocated token 11 before A returned');
+  assert.equal((await snapshot()).accepted_seq, 9, 'neither claim is accepted yet');
+  assert.equal((await snapshot()).refresh_seq, 9, 'the shared snapshot counter stayed on the accepted token');
+
+  state.release();
+  releaseFeedA();
+  const olderResult = await older;
+  assert.deepEqual([olderResult.outcome, olderResult.products], ['updated', 3], 'A commits the populated feed');
+  const afterA = await snapshot();
+  assert.equal(afterA.accepted_seq, 10, 'A accepts its own token 10');
+  assert.equal(afterA.refresh_seq, 10, 'A does not adopt B token 11');
+  assert.equal((await seq()).refresh_seq, 11, 'B token stays the high water while A is the accepted snapshot');
+  assert.equal(await count(), 3);
+
+  releaseFeedB();
+  const newerResult = await newer;
+  assert.deepEqual([newerResult.outcome, newerResult.products], ['updated', 0], 'B empty feed is accepted after A');
+  assert.equal(await count(), 0, 'B clears the offers A had written');
+  const afterB = await snapshot();
+  assert.deepEqual([afterB.refresh_seq, afterB.accepted_seq, afterB.validated_at], [11, 11, 1100]);
+  clock = 1100;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat', filters: { available: false } })).products.length, 0, 'search shows the empty snapshot');
+});
+
+test('a deletion after the generation check and before the snapshot batch does not recreate a populated feed', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const changed = alphaFeed();
+  changed.products[0].price = usd(2600);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seq = async () => db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: populated }), 1000);
+  assert.equal(await count(), 3);
+  const before = await seq();
+  // storeFeed checks the generation, then hashes product ids, then batches.
+  // Removing the store as that batch begins is the window after the check.
+  let batches = 0;
+  const hooked = {
+    prepare: (sql) => db.prepare(sql),
+    async batch(statements) {
+      batches += 1;
+      if (batches === 1) await removeStore(db, 'site-alpha');
+      return db.batch(statements);
+    },
+  };
+  const rejected = await refreshStore(hooked, stores[0], fetcher({ [ALPHA]: changed }), 1100);
+  assert.equal(batches, 1, 'the snapshot statements ran after the deletion');
+  assert.equal(rejected.outcome, 'unchanged', 'the in-flight refresh is rejected');
+  assert.equal(await snapshot(), null, 'the gated insert does not recreate a populated feed_hash');
+  assert.equal(await count(), 0, 'the deleted offers stay gone');
+  const mid = await seq();
+  assert.equal(mid.generation, before.generation + 1, 'deletion advanced the generation');
+  assert.equal(mid.refresh_seq, before.refresh_seq + 1, 'the rejected refresh consumed its token');
+  assert.ok(mid.accepted_seq < mid.refresh_seq, 'the rejected token was not accepted');
+
+  const recovered = await refreshStore(db, stores[0], fetcher({ [ALPHA]: changed }), 1200);
+  assert.deepEqual([recovered.outcome, recovered.products], ['updated', 3], 'the next legitimate refresh rebuilds the offers');
+  assert.equal(await count(), 3);
+  const restored = await snapshot();
+  assert.equal(restored.validated_at, 1200);
+  assert.equal(restored.feed_hash === null, false);
+  assert.equal(restored.accepted_seq, (await seq()).refresh_seq);
+  assert.equal((await seq()).generation, mid.generation, 'recovery stays on the lifetime the deletion opened');
+  clock = 1200;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat' })).products.length, 1, 'search shows the rebuilt offer');
+});
+
+test('an in-flight first refresh is not expired, and a real stale snapshot still is', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT site_id, feed_hash, validated_at FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seq = async () => db.prepare('SELECT refresh_seq, accepted_seq, generation FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  let releaseFirst;
+  const gateFirst = new Promise((resolve) => { releaseFirst = resolve; });
+  const first = refreshStore(db, stores[0], async () => { await gateFirst; return new Response(JSON.stringify(populated), { status: 200 }); }, 1000);
+  await tick();
+  assert.equal(await snapshot(), null, 'a newly listed store has no snapshot while the first feed is in flight');
+  assert.deepEqual([(await seq()).refresh_seq, (await seq()).generation], [1, 0]);
+  clock = 1000;
+  assert.equal((await call(db, 'search_catalog', { query: 'wool hat' })).products.length, 0, 'a catalog read runs expiry and still finds nothing');
+  assert.deepEqual(await expireStale(db, 1000), [], 'expiry does not invent a stale row for the in-flight claim');
+  assert.equal((await seq()).generation, 0, 'the first read keeps the generation it claimed');
+  releaseFirst();
+  const firstResult = await first;
+  assert.deepEqual([firstResult.outcome, firstResult.products], ['updated', 3]);
+  assert.equal(await count(), 3);
+  assert.equal((await snapshot()).validated_at, 1000);
+
+  assert.deepEqual(await expireStale(db, 1601), ['site-alpha'], 'a snapshot older than the fresh window still expires');
+  assert.equal(await snapshot(), null);
+  assert.equal(await count(), 0);
+  const expiredGeneration = (await seq()).generation;
+  assert.equal(expiredGeneration, 1);
+
+  let releaseSecond;
+  const gateSecond = new Promise((resolve) => { releaseSecond = resolve; });
+  const second = refreshStore(db, stores[0], async () => { await gateSecond; return new Response(JSON.stringify(populated), { status: 200 }); }, 1700);
+  await tick();
+  assert.equal(await snapshot(), null, 'a previously expired store grows no placeholder during the next read');
+  clock = 1700;
+  assert.deepEqual(await expireStale(db, 1700), []);
+  assert.equal((await seq()).generation, expiredGeneration, 'expiry does not advance the generation under the in-flight read');
+  releaseSecond();
+  const secondResult = await second;
+  assert.deepEqual([secondResult.outcome, secondResult.products], ['updated', 3], 'the in-flight read commits on the generation it claimed');
+  assert.equal(await count(), 3);
+  assert.equal((await snapshot()).validated_at, 1700);
+  assert.deepEqual(await expireStale(db, 1700), [], 'the snapshot just accepted is inside the fresh window');
+  assert.deepEqual(await expireStale(db, 1700 + 601), ['site-alpha'], 'that same snapshot expires once it is actually stale');
+  assert.equal(await count(), 0);
+});
+
+test('a transient DB error during the refresh-order probe bubbles cleanly instead of falling back to un-sequenced writes', async () => {
+  const db = await catalogDb();
+  const populated = alphaFeed();
+  const empty = feedFor(ALPHA, 'Alpha Outfitters', []);
+  const count = async () => {
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ?').bind('site-alpha').first();
+    return row?.n ?? 0;
+  };
+  const snapshot = async () => db.prepare('SELECT feed_hash, validated_at, refresh_seq, accepted_seq FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+
+  await refreshCatalog(db, [stores[0]], fetcher({ [ALPHA]: empty }), 1000);
+  const before = await snapshot();
+  assert.equal(await count(), 0);
+
+  // 1. Transient D1 failure on sqlite_master at claim time propagates without fetching or writing.
+  let fetched = false;
+  const failOnMaster = {
+    prepare(sql) {
+      if (sql.includes('sqlite_master')) {
+        return {
+          bind() { return this; },
+          async first() { throw new Error('D1_ERROR: transient sqlite_master timeout'); },
+          async all() { throw new Error('D1_ERROR: transient sqlite_master timeout'); },
+          async run() { throw new Error('D1_ERROR: transient sqlite_master timeout'); },
+        };
+      }
+      return db.prepare(sql);
+    },
+    batch: (statements) => db.batch(statements),
+  };
+  await assert.rejects(
+    () => refreshStore(failOnMaster, stores[0], async () => { fetched = true; return new Response(JSON.stringify(populated), { status: 200 }); }, 1100),
+    /D1_ERROR: transient sqlite_master timeout/,
+    'transient sqlite_master error propagates out of refreshStore',
+  );
+  assert.equal(fetched, false, 'a failed order probe aborts before fetching or writing');
+  assert.deepEqual(await snapshot(), before, 'accepted snapshot is untouched');
+  assert.equal(await count(), 0);
+
+  // 2. Transient D1 failure on PRAGMA table_info inside storeFeed after a newer refresh committed
+  // must propagate rather than degrading an older refresh to the un-sequenced pre-0004 write path.
+  let releaseSlow;
+  const gateSlow = new Promise((resolve) => { releaseSlow = resolve; });
+  let pragmaCalls = 0;
+  const failOnStoreFeedProbe = {
+    prepare(sql) {
+      if (sql.includes('PRAGMA table_info(catalog_store)')) {
+        pragmaCalls += 1;
+        // Calls 1 (claimRefreshStart) and 2 (refreshStore) succeed; call 3 (inside storeFeed) throws.
+        if (pragmaCalls === 3) {
+          return {
+            bind() { return this; },
+            async first() { throw new Error('D1_ERROR: transient pragma failure'); },
+            async all() { throw new Error('D1_ERROR: transient pragma failure'); },
+            async run() { throw new Error('D1_ERROR: transient pragma failure'); },
+          };
+        }
+      }
+      return db.prepare(sql);
+    },
+    batch: (statements) => db.batch(statements),
+  };
+  const slow = refreshStore(failOnStoreFeedProbe, stores[0], async () => {
+    await gateSlow;
+    return new Response(JSON.stringify(populated), { status: 200 });
+  }, 1200);
+  await new Promise((resolve) => setImmediate(resolve));
+  const newer = await refreshStore(db, stores[0], fetcher({ [ALPHA]: empty }), 1150);
+  assert.equal(newer.outcome, 'unchanged');
+  const afterNewer = await snapshot();
+  assert.equal(afterNewer.validated_at, 1150);
+
+  releaseSlow();
+  await assert.rejects(
+    () => slow,
+    /D1_ERROR: transient pragma failure/,
+    'transient PRAGMA error inside storeFeed propagates instead of writing un-sequenced',
+  );
+  assert.deepEqual(await snapshot(), afterNewer, 'stale refresh did not overwrite the newer snapshot');
+  assert.equal(await count(), 0, 'stale populated offers were not relisted');
+});
+
+const ghosts = (count, prefix) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
+
+test('a shop list past the D1 parameter limit still searches, groups sellers and pages', async () => {
+  const db = await catalogDb(); clock = 1000;
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: alphaFeed(), [BETA]: betaFeed() }), 1000);
+  const sink = { max: 0, queries: [] }, limited = counted(db, sink);
+  const sellers = answer => answer.products[0].variants.map(variant => variant.seller.name);
+
+  const betaShops = [...ghosts(100, 'site-ghost'), 'site-beta'];
+  assert.equal((await call(limited, 'search_catalog', { query: 'hat', filters: { shops: betaShops } })).pagination.total_count, 1, '101 shop ids, a seller of the hat among them');
+  assert.deepEqual((await call(limited, 'search_catalog', { query: 'tee', filters: { shops: betaShops } })).products, [], 'the tee is sold by no shop in those 101');
+  const onlyAlpha = await call(limited, 'search_catalog', { query: 'tee', filters: { shops: [...ghosts(999, 'site-ghost'), 'site-alpha'] } });
+  assert.deepEqual(sellers(onlyAlpha), ['Alpha Outfitters', 'Alpha Outfitters'], '1,000 shop ids, the matching seller last');
+  assert.equal(onlyAlpha.pagination.total_count, 1);
+  const nobody = await call(limited, 'search_catalog', { query: 'hat', filters: { shops: ghosts(1000, 'site-ghost') } });
+  assert.deepEqual([nobody.products, nobody.pagination.total_count], [[], 0], '1,000 shop ids, none of them a seller');
+
+  const both = [...ghosts(998, 'site-ghost'), 'site-alpha', 'site-beta'];
+  const all = await call(limited, 'search_catalog', { filters: { shops: both } });
+  assert.equal(all.pagination.total_count, 2);
+  assert.deepEqual(all.products.map(product => product.title).sort(), ['Northpeak Wool Hat', 'Trail Tee']);
+  const hat = all.products.find(product => product.title.includes('Hat'));
+  assert.deepEqual(hat.variants.map(variant => variant.seller.name), ['Beta Goods', 'Alpha Outfitters'], 'one product keeps every seller in the list');
+  const firstPage = await call(limited, 'search_catalog', { filters: { shops: both }, pagination: { limit: 1 } });
+  assert.deepEqual([firstPage.products.length, firstPage.pagination.has_next_page, firstPage.pagination.total_count], [1, true, 2]);
+  const secondPage = await call(limited, 'search_catalog', { filters: { shops: both }, pagination: { limit: 1, cursor: firstPage.pagination.cursor } });
+  assert.deepEqual([secondPage.products.length, secondPage.pagination.has_next_page, secondPage.pagination.total_count], [1, false, 2]);
+  assert.notEqual(secondPage.products[0].id, firstPage.products[0].id);
+  const cheap = await call(limited, 'search_catalog', { filters: { shops: both, price: { max: 1900 } } });
+  assert.deepEqual([cheap.products.map(product => product.title), cheap.pagination.total_count], [['Trail Tee'], 1], 'a price bound still applies beside the long shop list');
+  assert.equal((await call(limited, 'search_catalog', { query: 'hat', filters: { shops: [] } })).products.length, 1, 'an empty shop list is no shop filter');
+  assert.ok(sink.max < 100, `most values bound to one statement: ${sink.max}`);
+  assert.ok(sink.queries.every(query => query.placeholders < 100), 'no statement carries 100 placeholders');
+});
+
+test('search_catalog over HTTP answers 200 for a 1,000-shop list', async () => {
+  const db = await catalogDb(), now = Math.floor(Date.now() / 1000);
+  await refreshCatalog(db, stores, fetcher({ [ALPHA]: alphaFeed(), [BETA]: betaFeed() }), now);
+  const sink = { max: 0, queries: [] }, limited = counted(db, sink);
+  const env = { CATALOG_DB: limited, MERCHANT_DB: limited, UNNAMED_AGENT_LIMIT: { limit: async () => ({ success: true }) } };
+  const post = shops => handleRequest(new Request('https://catalog.dinkuskit.com/api/ucp/mcp', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_catalog', arguments: { catalog: { query: 'tee', filters: { shops } } } } }),
+  }), env);
+  const found = await post([...ghosts(999, 'site-ghost'), 'site-alpha']);
+  assert.equal(found.status, 200);
+  const answer = (await found.json()).result.structuredContent;
+  assert.equal(answer.pagination.total_count, 1);
+  assert.ok(answer.products[0].variants.every(variant => variant.seller.name === 'Alpha Outfitters'));
+  const empty = await post(ghosts(1000, 'site-ghost'));
+  assert.equal(empty.status, 200);
+  assert.deepEqual((await empty.json()).result.structuredContent.products, []);
+  assert.ok(sink.max < 100, `most values bound to one statement: ${sink.max}`);
+});
+
+test('large shop, category and meaning-candidate lists together keep every statement under the D1 limit', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning(); clock = 1000;
+  const alpha = alphaFeed();
+  alpha.products[1].category = { taxonomy: 'shopify', id: 'gid://shopify/TaxonomyCategory/aa-1-13-8', name: 'Apparel & Accessories > Clothing > Clothing Tops > T-Shirts' };
+  await refreshCatalog(db, stores, pictureFetcher({ [ALPHA]: alpha, [BETA]: betaFeed() }), 1000, meaning);
+  const hat = (await call(db, 'search_catalog', { query: 'hat' }, meaning)).products[0];
+  const tee = (await call(db, 'search_catalog', { query: 'tee' }, meaning)).products[0];
+  const mug = (await call(db, 'search_catalog', { query: 'mug', filters: { available: false } }, meaning)).products[0];
+  const sink = { max: 0, queries: [] }, limited = counted(db, sink);
+  const shops = [...ghosts(998, 'site-ghost'), 'site-alpha', 'site-beta'];
+  const ghostCategories = Array.from({ length: 49 }, (_, index) => `zz-${index + 1}`);
+  const candidates = [...ghosts(298, 'dkp_ghost'), tee.id, hat.id];
+  const base = { available: true, shops, priceMin: 1000, priceMax: 3000, limit: 10, offset: 0 };
+
+  const exact = await searchCatalog(limited, { ...base, categories: [...ghostCategories, 'aa-2-17'] }, candidates);
+  assert.deepEqual([exact.products.map(product => product.id), exact.totalCount], [[hat.id], 1], 'an exact category among fifty, with 300 meaning candidates');
+  assert.deepEqual(exact.products[0].variants.map(variant => variant.seller.name), ['Beta Goods', 'Alpha Outfitters']);
+  const descendant = await searchCatalog(limited, { ...base, categories: [...ghostCategories, 'aa-1'] }, candidates);
+  assert.deepEqual([descendant.products.map(product => product.id), descendant.totalCount], [[tee.id], 1], 'a category still matches everything beneath it');
+  const fused = { query: 'hat tee', available: true, shops, categories: ['aa-1', 'aa-2-17'], limit: 1 };
+  const pageOne = await searchCatalog(limited, { ...fused, offset: 0 }, candidates);
+  const pageTwo = await searchCatalog(limited, { ...fused, offset: 1 }, candidates);
+  assert.deepEqual([pageOne.totalCount, pageOne.hasNextPage, pageTwo.totalCount, pageTwo.hasNextPage], [2, true, 2, false]);
+  assert.deepEqual([pageOne.products[0].id, pageTwo.products[0].id].sort(), [hat.id, tee.id].sort(), 'words and meaning are still ranked together across pages');
+
+  assert.equal((await searchCatalog(limited, { available: true, shops, categories: ['aa-11', 'aa_1', 'aa%'], limit: 10, offset: 0 })).totalCount, 0,
+    'a look-alike prefix is no ancestor, and the wildcard characters in a category stay plain characters');
+  assert.deepEqual((await searchCatalog(limited, { available: true, shops, categories: ['AA-1'], limit: 10, offset: 0 })).products.map(product => product.id), [tee.id],
+    'descendant matching keeps the case-insensitive reading it had');
+  const withoutHat = await searchCatalog(limited, { available: true, shops, exclude: [...ghosts(299, 'dkp_ghost'), hat.id], limit: 10, offset: 0 });
+  assert.deepEqual([withoutHat.products.map(product => product.id), withoutHat.totalCount], [[tee.id], 1], 'a long list of products to leave out');
+  assert.equal((await searchCatalog(limited, { available: true, shops: [], categories: [], exclude: [], limit: 10, offset: 0 })).totalCount, 2, 'empty lists stay no filter at all');
+
+  const byRpc = await call(limited, 'search_catalog', { query: 'hat', filters: { shops, categories: [...ghostCategories, 'aa-2-17'], price: { min: 1000, max: 3000 } } }, meaning);
+  assert.deepEqual([byRpc.products.map(product => product.id), byRpc.pagination.total_count], [[hat.id], 1], 'the same through the agent address, meaning included');
+  const wide = { products: { async query() { return { matches: [...ghosts(250, 'dko_ghost'), ...meaning.products.held.keys()].map(id => ({ id, score: 1 })) }; } } };
+  assert.deepEqual((await nearestProducts(limited, wide, [1], 300)).sort(), [hat.id, mug.id, tee.id].sort(), 'over 100 meaning candidates resolve to their products');
+  assert.ok(sink.max < 100, `most values bound to one statement: ${sink.max}`);
+  assert.ok(sink.queries.every(query => query.placeholders < 100), 'no statement carries 100 placeholders');
 });

@@ -16,7 +16,7 @@ import { WORK, resetDatabase, start, unusedPort } from './lib/docs-preview.mjs';
 // the other columns. A later rerun keeps the menus, and Publish shows the page
 // with no rebuild.
 const OLD_SEED = new URL('../.emdash/seed.json', import.meta.url);
-const START_TYPES = ['plugin_row', 'start_account', 'start_checklist', 'start_step'];
+const START_TYPES = ['plugin_row', 'start_account', 'start_checklist', 'start_paths', 'start_prerequisites', 'start_step'];
 
 function runImport(base, token, ...extra) {
   return new Promise((resolve, reject) => {
@@ -102,7 +102,7 @@ try {
   assert.equal(imported.code, 0, imported.output);
   for (const slug of START_TYPES) assert.match(imported.output, new RegExp(`^Added block type ${slug}$`, 'm'));
   assert.match(imported.output, /^Added plugin_logo to block type text_section$/m);
-  assert.match(imported.output, /^Allowed plugin_row, start_account, start_checklist, start_step in the pages layout$/m);
+  assert.match(imported.output, /^Allowed plugin_row, start_paths, start_account, start_prerequisites, start_checklist, start_step in the pages layout$/m);
   for (const file of ['commerce.webp', 'payments.webp', 'inventory.webp', 'ship.webp', 'dinkuskit-f3-cube.webp', 'dinkuskit-f3-trio.webp']) {
     assert.match(imported.output, new RegExp(`^Uploaded media ${file.replace(/\./g, '\\.')}$`, 'm'));
   }
@@ -168,7 +168,7 @@ try {
   assert.equal((await api('/settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tagline: 'Edited tagline' }) })).status, 200);
   const again = await runImport(development.base, token, '--footer', '--publish');
   assert.equal(again.code, 0, again.output);
-  assert.equal(again.output.match(/^Kept existing /gm)?.length, 9, again.output);
+  assert.equal(again.output.match(/^Kept existing /gm)?.length, 11, again.output);
   assert.equal(again.output.match(/^Kept media /gm)?.length, 6, again.output);
   assert.match(again.output, /^Kept site tagline "Edited tagline"$/m);
   assert.doesNotMatch(again.output, /Added|Allowed|Marked|Published|Set site|Uploaded/);
@@ -203,17 +203,21 @@ try {
   assert.match(html, /Edited in the admin/);
   assert.equal(html.match(/class="text-section-logo"/g)?.length, 1, 'the text section shows the picked logo');
   assert.match(html, /<img class="text-section-logo" src="\/brand\/commerce\.webp" alt="DinkusKit Commerce"/);
-  assert.equal(html.match(/class="start-step"/g)?.length, 4, 'four steps');
+  assert.equal(html.match(/class="start-step"/g)?.length, 7, 'seven path-scoped steps');
   assert.match(html, /<section class="plugin-row">.*<h2>Three plugins make the shop<\/h2>/s);
   assert.deepEqual([...html.matchAll(/<li><img src="\/brand\/(\w+)\.webp" alt=""/g)].map(match => match[1]), ['commerce', 'payments', 'ship'], 'the plugin row shows the picked plugins in order');
   assert.deepEqual([...html.matchAll(/data-plugin-cube="(\w+)"/g)].map(match => match[1]), ['Commerce', 'Payments', 'Ship'], 'the plugin row mounts rotatable 3D .glb cube slots for the picked plugins');
+  assert.match(html, /data-start-path-chooser/);
+  assert.match(html, /For solopreneurs/);
+  assert.match(html, /For developers/);
+  assert.match(html, /Before you start/);
   assert.match(html, /data-start-bar aria-hidden="true" hidden/);
-  assert.equal(html.match(/data-start-hint[^>]*hidden/g)?.length, 4, 'four hidden step hints for disabled checkboxes');
+  assert.equal(html.match(/data-start-hint[^>]*hidden/g)?.length, 7, 'seven hidden step hints for disabled checkboxes');
   assert.doesNotMatch(html, /data-start-check[^>]*disabled/, 'checkboxes work with no JavaScript');
   assert.match(html, /data-start-progress="\{done\} of \{total\} done"/);
-  assert.match(html, /<summary>Don(&#39;|')t have one yet\?<\/summary>/);
+  assert.match(html, /<summary>Don(&#39;|')t have a compatible storefront yet\?<\/summary>/);
   assert.match(html, /href="\/account\/signup">Create account</);
-  assert.match(html, /href="https:\/\/playground\.dinkuskit\.com\/">Back to the playground</);
+  assert.match(html, /href="https:\/\/playground\.dinkuskit\.com\/">Try the Playground</);
   assert.doesNotMatch(html, /Your stores</);
   // The footer (pick 3B): title and tagline from Settings, the dither strip, a column per footer menu.
   const footer = html.match(/<footer class="site-footer">.*<\/footer>/s)?.[0] ?? '';
@@ -301,7 +305,7 @@ try {
   assert.match(synced.output, /^Updated page start$/m);
   assert.match(synced.output, /^Published page start$/m);
   const syncedHtml = await (await development.request('/start')).text();
-  assert.match(syncedHtml, /Now run your own\./, '--sync-pages --publish updated /start to seed/seed.json copy');
+  assert.match(syncedHtml, /Start your DinkusKit store/, '--sync-pages --publish updated /start to seed/seed.json copy');
 
   // Verify a pulled seed restores edited pages, footer menu headings, and settings into a fresh EmDash database.
   pulledJson.menus.find(m => m.name === 'footer-plugins').label = 'Shop plugins';

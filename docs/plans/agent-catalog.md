@@ -110,7 +110,7 @@ Each of the 11 gaps, as settled by the decisions below.
 | Gap | First version | Why |
 | --- | --- | --- |
 | 1. Matching the same product with no barcode | Exact barcode, or brand plus part number, first. Inferred matching follows and is marked as inferred (decision 6). | With a handful of stores there is little to match. Guessing wrong puts the wrong seller under a product. |
-| 2. One shared category list | Yes. A category filter on Shopify's open Standard Product Taxonomy (decision 9). | The list is open source (MIT). The catalog works out each product's category itself, so Commerce needs no new field. |
+| 2. One shared category list | Yes. A category filter on Shopify's open Standard Product Taxonomy (decision 9). | The list is open source (MIT). Since 24 Nov 2026 each store picks one category per product on the product page and sends it in its agent catalog feed; the catalog works one out itself, marked as inferred, only when the store sends none (`agent-catalog-store-category-20261124`). |
 | 3. Star ratings | No. | We have no reviews anywhere. |
 | 4. Ships to and ships from | "Ships to US" only. | Ship is US only. |
 | 5. Price tiers | No. Plain price range only. | Tiers need categories and volume. |
@@ -129,7 +129,7 @@ Locked in the dinkuskit ledger as `agent-catalog-*-20261113`.
 | --- | --- | --- | --- |
 | 1 | Build it, and when? | **Build it now.** | "build it now" |
 | 2 | Where? | Own Worker at `catalog.dinkuskit.com/api/ucp/mcp`. | "agreed" |
-| 3 | Who is listed? | Connected, approved, payment-ready stores. Never test stores. **The owner gets a toggle in the store admin**, starting on. | "agreed, store owners shoud get a toggle in admin to show it or not" |
+| 3 | Who is listed? | Connected, approved, payment-ready stores. Never test stores: since 24 Nov 2026 that means any store whose payments are not switched to live on dinkuskit.com (`dinkuskit-catalog-hides-test-stores-20261124`). **The owner gets a toggle in the store admin**, starting on. | "agreed, store owners shoud get a toggle in admin to show it or not" |
 | 4 | What leaves the store? | Only what a shopper can already see. | "agreed" |
 | 5 | How fresh? | **Copy Shopify:** live, not nightly. Price and stock never older than 10 minutes, other details 24 hours. Daily re-read as a safety net. | "copy shopify hre" |
 | 6 | Same product in several stores? | **Copy Shopify:** one universal product id, shown once with each seller's offer. Matched on barcode or brand plus part number first, inferred matches after, marked as inferred. | ditto marks under 5 |

@@ -4,10 +4,10 @@
   "current_focus": {
     "cadence": "sequential",
     "confirmed": false,
-    "domain": "store email",
-    "started_at": "2026-11-22T23:31:12+00:00",
+    "domain": "Agent catalog: store categories",
+    "started_at": "2026-11-25T14:48:11+00:00",
     "status": "grilling",
-    "summary": "Reopen store-emails-plugin-20261122: Re-locked after store-email-sender-20261122 was revised to match it."
+    "summary": ""
   },
   "decisions": [
     {
@@ -3862,6 +3862,20 @@
           "review_source_identity": null,
           "to": "deferred",
           "verification_ref": null
+        },
+        {
+          "at": "2026-11-25T01:27:24+00:00",
+          "choice": "No. Set up Commerce shows Coupons as coming soon with no Turn on button, and the page refuses a request to turn it on. Payments and Ship work as decided in 043. The store-passes route still answers coupons:checkout for a store that has Coupons on, so offering Coupons again later is only a page change.",
+          "from": "deferred",
+          "implementation_ref": "file:src/account/config.ts;file:src/pages/account/sites.astro;file:docs/shared-store-connections.md",
+          "note": "Coupons is now its own plugin inside the store; the row no longer says coming soon.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "superseded",
+          "verification_ref": null
         }
       ],
       "id": "website-coupons-coming-soon-046",
@@ -3891,9 +3905,9 @@
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "deferred",
-      "superseded_by": null,
-      "updated_at": "2026-11-01T05:13:18+00:00",
+      "status": "superseded",
+      "superseded_by": "website-coupons-in-store-20261124",
+      "updated_at": "2026-11-25T01:27:24+00:00",
       "verification_ref": null
     },
     {
@@ -11392,6 +11406,20 @@
           "review_source_identity": null,
           "to": "locked",
           "verification_ref": null
+        },
+        {
+          "at": "2026-11-25T04:41:36+00:00",
+          "choice": "The three standard tools with word search, meaning search, price range, in stock, ships to US and only-these-stores filters, plus two things Shopify has that are cheap to include: a category filter using Shopify's open Standard Product Taxonomy (MIT licence), with each product's category worked out by the catalog and marked as inferred; and photo and similar-product search (catalog.like). Local shops, price tiers and personal results wait.",
+          "from": "locked",
+          "implementation_ref": null,
+          "note": "The store's own category now wins; the catalog's guess fills in only when the store sends none. The owner chose it on 24 Nov 2026.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "superseded",
+          "verification_ref": null
         }
       ],
       "id": "agent-catalog-first-version-20261113",
@@ -11404,9 +11432,9 @@
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "locked",
-      "superseded_by": null,
-      "updated_at": "2026-11-13T14:31:20+00:00",
+      "status": "superseded",
+      "superseded_by": "agent-catalog-store-category-20261124",
+      "updated_at": "2026-11-25T04:41:36+00:00",
       "verification_ref": null
     },
     {
@@ -11675,6 +11703,20 @@
           "review_source_identity": null,
           "to": "verified",
           "verification_ref": null
+        },
+        {
+          "at": "2026-11-25T04:41:36+00:00",
+          "choice": "Copy Shopify: no. lookup_catalog defaults filters.available to true, the same as search_catalog, so only variants a shopper can buy now come back, and every id that resolves to nothing buyable is reported as not_found (info). An agent that wants sold-out variants sends filters.available false, or calls get_product, whose option values say available false / exists true.",
+          "from": "verified",
+          "implementation_ref": "git:3100510",
+          "note": "dependency agent-catalog-first-version-20261113 changed: The store's own category now wins; the catalog's guess fills in only when the store sends none. The owner chose it on 24 Nov 2026.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "needs_reverification",
+          "verification_ref": "cmd:npm run test:catalog (14/14) && npm run proof:catalog (all PASS) at git:3100510"
         }
       ],
       "id": "agent-catalog-lookup-in-stock-default-20261115",
@@ -11687,9 +11729,9 @@
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "verified",
+      "status": "needs_reverification",
       "superseded_by": null,
-      "updated_at": "2026-11-18T16:19:17+00:00",
+      "updated_at": "2026-11-25T04:41:36+00:00",
       "verification_ref": "cmd:npm run test:catalog (14/14) && npm run proof:catalog (all PASS) at git:3100510"
     },
     {
@@ -12787,6 +12829,359 @@
       "superseded_by": null,
       "updated_at": "2026-11-22T23:56:32+00:00",
       "verification_ref": null
+    },
+    {
+      "baseline_ref": "git:00dc720",
+      "candidate_refs": [],
+      "choice": "The catalog lists a store only after its owner has switched payments to live on dinkuskit.com (Commerce settings live = 1). A store still in test mode, or one that never saved Commerce settings, is skipped automatically on every read, with no hand-kept list. CATALOG_EXCLUDED_ORIGINS stays as an operator's extra list of stores kept out by hand. This narrows agent-catalog-listing-20261113 ('never test stores') to the store's own test/live switch, and replaces the 22 Nov 2026 listing where only the playground was kept out.",
+      "context_ref": "github:dinkuskit/dinkuskit#155",
+      "created_at": "2026-11-24T22:51:38+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "agent-catalog-listing-20261113"
+      ],
+      "domain": "store email",
+      "history": [
+        {
+          "at": "2026-11-24T22:51:39+00:00",
+          "choice": "The catalog lists a store only after its owner has switched payments to live on dinkuskit.com (Commerce settings live = 1). A store still in test mode, or one that never saved Commerce settings, is skipped automatically on every read, with no hand-kept list. CATALOG_EXCLUDED_ORIGINS stays as an operator's extra list of stores kept out by hand. This narrows agent-catalog-listing-20261113 ('never test stores') to the store's own test/live switch, and replaces the 22 Nov 2026 listing where only the playground was kept out.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "dinkuskit-catalog-hides-test-stores-20261124",
+      "implementation_ref": null,
+      "question": "Which test stores does the catalog skip, and how?",
+      "rationale": "Owner approved on 24 Nov 2026 (issue #155).",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-11-24T22:51:39+00:00",
+      "verification_ref": null
+    },
+    {
+      "baseline_ref": "git:00dc720",
+      "candidate_refs": [],
+      "choice": "An operator-only setting, CATALOG_TEST_STORE_ORIGINS, names test-mode stores that are listed anyway so the catalog can be tried (first: the beta store). It is a Worker variable set at deploy, never a store setting; CATALOG_EXCLUDED_ORIGINS still wins over it.",
+      "context_ref": "github:dinkuskit/dinkuskit#155",
+      "created_at": "2026-11-24T22:51:39+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "dinkuskit-catalog-hides-test-stores-20261124"
+      ],
+      "domain": "store email",
+      "history": [
+        {
+          "at": "2026-11-24T22:54:16+00:00",
+          "choice": "An operator-only setting, CATALOG_TEST_STORE_ORIGINS, names test-mode stores that are listed anyway so the catalog can be tried (first: the beta store). It is a Worker variable set at deploy, never a store setting; CATALOG_EXCLUDED_ORIGINS still wins over it.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "dinkuskit-catalog-test-store-trial-20261124",
+      "implementation_ref": null,
+      "question": "How can the operator try the catalog with a test-mode store before any store is live?",
+      "rationale": "Owner approved on 24 Nov 2026 (issue #155): keep the beta store in by hand while it stays in test mode.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-11-24T22:54:16+00:00",
+      "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "The Coupons row reads 'Set up in your store. Coupons is its own EmDash plugin, so there is nothing to turn on here.' It has no Turn on button, and the page still refuses a request to turn it on. A store that already has Coupons on keeps its Turn off button. The store-passes route is unchanged.",
+      "context_ref": "file:docs/shared-store-connections.md",
+      "created_at": "2026-11-25T01:27:23+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [],
+      "domain": "Accounts and operator admin for v1",
+      "history": [
+        {
+          "at": "2026-11-25T01:27:23+00:00",
+          "choice": "The Coupons row reads 'Set up in your store. Coupons is its own EmDash plugin, so there is nothing to turn on here.' It has no Turn on button, and the page still refuses a request to turn it on. A store that already has Coupons on keeps its Turn off button. The store-passes route is unchanged.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        },
+        {
+          "at": "2026-11-25T01:27:24+00:00",
+          "choice": "The Coupons row reads 'Set up in your store. Coupons is its own EmDash plugin, so there is nothing to turn on here.' It has no Turn on button, and the page still refuses a request to turn it on. A store that already has Coupons on keeps its Turn off button. The store-passes route is unchanged.",
+          "from": "locked",
+          "implementation_ref": null,
+          "note": "bounded implementation recorded",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "implemented",
+          "verification_ref": null
+        },
+        {
+          "at": "2026-11-25T01:27:24+00:00",
+          "choice": "The Coupons row reads 'Set up in your store. Coupons is its own EmDash plugin, so there is nothing to turn on here.' It has no Turn on button, and the page still refuses a request to turn it on. A store that already has Coupons on keeps its Turn off button. The store-passes route is unchanged.",
+          "from": "implemented",
+          "implementation_ref": "file:src/account/config.ts;file:src/account/sites-page.ts;file:src/components/account/YourStores.astro;file:docs/shared-store-connections.md",
+          "note": "verification recorded in cumulative context",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "verified",
+          "verification_ref": null
+        }
+      ],
+      "id": "website-coupons-in-store-20261124",
+      "implementation_ref": "file:src/account/config.ts;file:src/account/sites-page.ts;file:src/components/account/YourStores.astro;file:docs/shared-store-connections.md",
+      "question": "What does Set up Commerce show for Coupons now that Coupons is its own EmDash plugin inside the store?",
+      "rationale": "Coupons was rebuilt as the dinkus-coupons Registry plugin, which answers Commerce through the store's own code with no DinkusKit.com pass (commerce-addons-door-20261124 in dinkuskit/commerce). 'Coming soon' no longer describes it. The owner approved this change on 2026-11-24.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "verified",
+      "superseded_by": null,
+      "updated_at": "2026-11-25T01:27:24+00:00",
+      "verification_ref": "file:tests/shared-store-routes.test.mjs;file:proof/coupons-in-store-20261124/README.md"
+    },
+    {
+      "baseline_ref": "git:46d1526f54e63b11595933ee09247736f0e828a6",
+      "candidate_refs": [],
+      "choice": "Upgrade emdash, @emdash-cms/cloudflare and auth to exact 1.6.0, plugin-cli to 0.13.7 and plugin-test to 0.2.13, with public transitive dependencies; move the upgrade fixture and audit checks to 1.6.0. Core migration 098 (users.last_login_at) is new since 1.5.0; the 1.0.1 upgrade fixture must show exactly 090-098 applied and the 1.5.0 fixture (the last main before this change) exactly 098. Preserve CMS content, media, settings, plugin state and merchant organizations, memberships and site grants without reseeding. No new signer, authorization, grant, live endpoint or cross-repository feature; deployment, and the one-time media usage repair after it, stay a separate operator step.",
+      "context_ref": "https://github.com/emdash-cms/emdash/releases/tag/emdash%401.6.0",
+      "created_at": "2026-11-25T04:01:34+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "website-emdash15-20261122"
+      ],
+      "domain": "Website EmDash 1.6 source upgrade",
+      "history": [
+        {
+          "at": "2026-11-25T04:01:34+00:00",
+          "choice": "Upgrade emdash, @emdash-cms/cloudflare and auth to exact 1.6.0, plugin-cli to 0.13.7 and plugin-test to 0.2.13, with public transitive dependencies; move the upgrade fixture and audit checks to 1.6.0. Core migration 098 (users.last_login_at) is new since 1.5.0; the 1.0.1 upgrade fixture must show exactly 090-098 applied and the 1.5.0 fixture (the last main before this change) exactly 098. Preserve CMS content, media, settings, plugin state and merchant organizations, memberships and site grants without reseeding. No new signer, authorization, grant, live endpoint or cross-repository feature; deployment, and the one-time media usage repair after it, stay a separate operator step.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        },
+        {
+          "at": "2026-11-25T04:04:26+00:00",
+          "choice": "Upgrade emdash, @emdash-cms/cloudflare and auth to exact 1.6.0, plugin-cli to 0.13.7 and plugin-test to 0.2.13, with public transitive dependencies; move the upgrade fixture and audit checks to 1.6.0. Core migration 098 (users.last_login_at) is new since 1.5.0; the 1.0.1 upgrade fixture must show exactly 090-098 applied and the 1.5.0 fixture (the last main before this change) exactly 098. Preserve CMS content, media, settings, plugin state and merchant organizations, memberships and site grants without reseeding. No new signer, authorization, grant, live endpoint or cross-repository feature; deployment, and the one-time media usage repair after it, stay a separate operator step.",
+          "from": "locked",
+          "implementation_ref": null,
+          "note": "bounded implementation recorded",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "implemented",
+          "verification_ref": null
+        },
+        {
+          "at": "2026-11-25T04:04:26+00:00",
+          "choice": "Upgrade emdash, @emdash-cms/cloudflare and auth to exact 1.6.0, plugin-cli to 0.13.7 and plugin-test to 0.2.13, with public transitive dependencies; move the upgrade fixture and audit checks to 1.6.0. Core migration 098 (users.last_login_at) is new since 1.5.0; the 1.0.1 upgrade fixture must show exactly 090-098 applied and the 1.5.0 fixture (the last main before this change) exactly 098. Preserve CMS content, media, settings, plugin state and merchant organizations, memberships and site grants without reseeding. No new signer, authorization, grant, live endpoint or cross-repository feature; deployment, and the one-time media usage repair after it, stay a separate operator step.",
+          "from": "implemented",
+          "implementation_ref": "branch claude/project-thread-f0207j: exact 1.6.0 pins (plugin-cli 0.13.7, plugin-test 0.2.13), lockfile, audit/fixture baselines expecting 098 (from 1.5.0) and 090-098 (from 1.0.1), and docs",
+          "note": "verification recorded in cumulative context",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "verified",
+          "verification_ref": null
+        }
+      ],
+      "id": "website-emdash16-20261125",
+      "implementation_ref": "branch claude/project-thread-f0207j: exact 1.6.0 pins (plugin-cli 0.13.7, plugin-test 0.2.13), lockfile, audit/fixture baselines expecting 098 (from 1.5.0) and 090-098 (from 1.0.1), and docs",
+      "question": "Which EmDash does the website run after 1.6.0?",
+      "rationale": "EmDash 1.6.0 adds one additive migration and no new plugin capabilities; the owner chose to upgrade now (25 Nov 2026).",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "verified",
+      "superseded_by": null,
+      "updated_at": "2026-11-25T04:04:26+00:00",
+      "verification_ref": ".grilltrack/proof/emdash-1-6-20261125/PROOF.md"
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "The three standard tools with word search, meaning search, price range, in stock, ships to US and only-these-stores filters, plus a category filter using Shopify's open Standard Product Taxonomy (MIT licence) and photo and similar-product search (catalog.like). A product's category is the one its store picked, read from the store's agent catalog feed (Shopify id, taxonomy version and full name). Only when the store sends none does the catalog work one out itself, and that one is marked as inferred. Local shops, price tiers and personal results wait.",
+      "context_ref": null,
+      "created_at": "2026-11-25T04:41:36+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [],
+      "domain": "Agent catalog: store categories",
+      "history": [
+        {
+          "at": "2026-11-25T04:41:36+00:00",
+          "choice": "The three standard tools with word search, meaning search, price range, in stock, ships to US and only-these-stores filters, plus a category filter using Shopify's open Standard Product Taxonomy (MIT licence) and photo and similar-product search (catalog.like). A product's category is the one its store picked, read from the store's agent catalog feed (Shopify id, taxonomy version and full name). Only when the store sends none does the catalog work one out itself, and that one is marked as inferred. Local shops, price tiers and personal results wait.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "agent-catalog-store-category-20261124",
+      "implementation_ref": null,
+      "question": "What is in the first version, now that each store gives every product a standard category?",
+      "rationale": "Stores now give each product one Shopify category on the product page (template-store ledger template-product-category-field-20261124), so the store's pick wins over the catalog's guess, as on Shopify. The owner chose it on the decision card, 24 Nov 2026 22:17 UTC.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-11-25T04:41:36+00:00",
+      "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "From the catalog: GET catalog.dinkuskit.com/api/categories?q=words answers the eight Shopify Standard Product Taxonomy categories (version 2026-11) nearest in meaning to the words, best first, as { taxonomy, version, categories: [{ id, name }] }. The box sends a typed search, or the product's name and description for a suggestion. The catalog keeps nothing it is sent, uses the same model and category index it already has, shares the unnamed agents' rate limit, and answers 503 when the model or index is down.",
+      "context_ref": null,
+      "created_at": "2026-11-25T04:41:49+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "agent-catalog-store-category-20261124"
+      ],
+      "domain": "Agent catalog: store categories",
+      "history": [
+        {
+          "at": "2026-11-25T04:41:49+00:00",
+          "choice": "From the catalog: GET catalog.dinkuskit.com/api/categories?q=words answers the eight Shopify Standard Product Taxonomy categories (version 2026-11) nearest in meaning to the words, best first, as { taxonomy, version, categories: [{ id, name }] }. The box sends a typed search, or the product's name and description for a suggestion. The catalog keeps nothing it is sent, uses the same model and category index it already has, shares the unnamed agents' rate limit, and answers 503 when the model or index is down.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "agent-catalog-category-door-20261124",
+      "implementation_ref": null,
+      "question": "Where does a store's Product category box get its search results and its suggestion?",
+      "rationale": "Shopify's list is about 2 MB, far over the 131,072-byte Registry file cap, so a plugin cannot carry it; the catalog already holds the list and the model. The owner chose to put the box in Commerce knowing its search and suggestions come from catalog.dinkuskit.com, 24 Nov 2026 22:21 UTC.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-11-25T04:41:49+00:00",
+      "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "The category door answers a category id given as q with just that category (id and name), or with none when the id is not on the list; words still answer the eight nearest by meaning.",
+      "context_ref": null,
+      "created_at": "2026-11-25T14:48:11+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "agent-catalog-category-door-20261124"
+      ],
+      "domain": "Agent catalog: store categories",
+      "history": [
+        {
+          "at": "2026-11-25T14:51:47+00:00",
+          "choice": "The category door answers a category id given as q with just that category (id and name), or with none when the id is not on the list; words still answer the eight nearest by meaning.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "agent-catalog-category-id-answer-20261125",
+      "implementation_ref": null,
+      "question": "How does a store's Product category box show the name of a category it already saved?",
+      "rationale": "A product saves only the bare Shopify id, and Commerce cannot carry the 14,606-name list, so without this the box would show 'aa-2-17-1' instead of the category's name as Shopify does. An id is looked up in the category index directly, with no model call, and keeps nothing it is sent.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-11-25T14:51:47+00:00",
+      "verification_ref": null
     }
   ],
   "last_activation": {
@@ -12817,5 +13212,5 @@
   "status": "active",
   "title": "Composed integration",
   "track_id": "gt-join-fc5864820e336b89121904a1d935b7f5",
-  "updated_at": "2026-11-22T23:56:32+00:00"
+  "updated_at": "2026-11-25T14:51:47+00:00"
 }

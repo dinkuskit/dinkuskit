@@ -36,10 +36,11 @@ const questionId = `dinkusguide-question-${crypto.randomUUID()}`;
   .dinkusguide-sources { font-size: .8rem; overflow-wrap: anywhere; }
   .dinkusguide-form { display: grid; gap: .4rem; margin: .8rem 0; }
   .dinkusguide-form label { font-size: .85rem; }
-  .dinkusguide-form textarea { width: 100%; box-sizing: border-box; padding: .5rem; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: .4rem; font: inherit; resize: vertical; }
-  .dinkusguide-form textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .dinkusguide-form textarea { width: 100%; box-sizing: border-box; padding: .5rem; color: var(--ink); background: var(--surface); border: 1px solid var(--control-border); border-radius: .4rem; font: inherit; resize: vertical; }
+  .dinkusguide-form textarea:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
   .dinkusguide-form button { font: inherit; background: var(--button); color: var(--button-ink); border: 0; border-radius: .4rem; padding: .4rem .8rem; cursor: pointer; margin-right: .5rem; }
   .dinkusguide-form button:hover { background: var(--button-hover); }
+  .dinkusguide-form button:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
   .dinkusguide-form button:disabled { opacity: .5; cursor: default; }
   .dinkusguide-sources :global(a) { color: var(--accent); text-decoration: underline; }
   .dinkusguide-sources :global(details) { margin-top: .6rem; }

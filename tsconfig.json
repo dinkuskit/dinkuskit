@@ -6,5 +6,5 @@
     "allowImportingTsExtensions": true,
     "allowJs": true
   },
-  "include": ["src", ".astro/types.d.ts", "emdash-env.d.ts", "worker-configuration.d.ts"]
+  "include": ["src", "pass-service/src/worker.ts", ".astro/types.d.ts", "emdash-env.d.ts", "worker-configuration.d.ts"]
 }

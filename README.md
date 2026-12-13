@@ -60,6 +60,7 @@ The smoke expectations refer to the original starter content. If you edit that c
 
 - [Product charter](docs/CHARTER.md)
 - [Getting started](docs/getting-started.md)
+- [Self-hosting](docs/self-hosting.md)
 - [Documentation drafts and local preview](docs/documentation-authoring.md)
 - [Optional DinkusGuide pilot and controlled UI proof](docs/dinkusguide-pilot.md)
 - [Hosted runtime candidate runbook](docs/hosted-runtime-candidate.md)
@@ -72,4 +73,4 @@ The smoke expectations refer to the original starter content. If you edit that c
 
 The website adapter is `@astrojs/cloudflare` with `@emdash-cms/cloudflare` `d1({ binding: "DB", session: "disabled" })`, `r2({ binding: "MEDIA" })`, and `sandbox()`. `src/worker.ts` wraps the Astro handler, exports `PluginBridge`, and registers scheduled maintenance. The earlier foundation snapshot recorded a static introduction (version `1e0e915f-bf79-4ec7-8527-e87e7d46f8e2`, digest `e8b8f3cf01158a3f3c259fbfb1511e1f0f779829e97872e866f600ff646243f4`) and a prepared Access-gated CMS candidate. That snapshot is historical, not a current hosted-state check. [DEPLOY.md](DEPLOY.md) describes the later test-mode CMS/account deployment procedure; inspect dated deployment proof and the actual target before making availability claims. A configured source or a selected domain does not prove live service availability. Deployment, CMS publication, live payments and account changes keep their existing approval gates. The default styling is provisional; the visual design remains open in `design.md`.
 
-EmDash 1.5.0 is the current pinned CMS core. Merchant identity remains the separate Better Auth implementation described in the authentication research; source integration alone does not establish production readiness or current hosted availability.
+EmDash 1.7.1 is the current pinned CMS core. Merchant identity remains the separate Better Auth implementation described in the authentication research; source integration alone does not establish production readiness or current hosted availability.

@@ -12,7 +12,7 @@ export type OfferRow = {
   images: string; options: string; variants: string; highlights: string;
   price_min: number; price_max: number; currency: string; sellable: number; updated_at: number;
   site_origin: string; store_name: string; policies: string;
-  category_id: string | null; category_name: string | null;
+  category_id: string | null; category_name: string | null; category_inferred: number;
 };
 
 export type UcpVariant = {
@@ -55,23 +55,31 @@ function offerVariants(row: OfferRow): UcpVariant[] {
   }));
 }
 
+export type VariantFilter = { available: boolean; priceMin?: number; priceMax?: number };
+
 /**
- * One product from the rows that share its universal id. The first row supplies the
- * words and pictures; every row supplies its store's offers, so one product can list
- * several sellers. `availableOnly` leaves out variants that cannot be bought now.
+ * One product from the rows that share its universal id. A filtered result takes
+ * its words, pictures and page from the first row with a matching variant. For
+ * price-filtered lookup, only those rows also supply options and seller counts.
  */
-export function toProduct(rows: OfferRow[], availableOnly: boolean): UcpProduct | null {
-  const lead = rows[0];
-  if (!lead) return null;
-  const variants = rows.flatMap(offerVariants).filter(variant => !availableOnly || variant.availability.available);
-  if (!variants.length) return null;
+export function toProduct(rows: OfferRow[], { available, priceMin, priceMax }: VariantFilter): UcpProduct | null {
+  const hasPriceFilter = priceMin !== undefined || priceMax !== undefined;
+  const variantsByRow = rows.map(row => offerVariants(row).filter(variant =>
+    (!available || variant.availability.available) &&
+    (priceMin === undefined || variant.price.amount >= priceMin) &&
+    (priceMax === undefined || variant.price.amount <= priceMax)));
+  const leadIndex = available || hasPriceFilter ? variantsByRow.findIndex(group => group.length > 0) : 0;
+  const lead = rows[leadIndex];
+  const variants = variantsByRow.flat();
+  if (!lead || !variants.length) return null;
+  const included = hasPriceFilter ? rows.filter((_, index) => variantsByRow[index]?.length) : rows;
   const prices = variants.map(variant => variant.price.amount);
   const options: UcpProduct['options'] = [];
-  for (const row of rows) for (const option of parse<{ name: string; values: string[] }[]>(row.options, [])) {
+  for (const row of included) for (const option of parse<{ name: string; values: string[] }[]>(row.options, [])) {
     const known = options.find(item => item.name === option.name) ?? options[options.push({ name: option.name, values: [] }) - 1]!;
     for (const label of option.values) if (!known.values.some(value => value.label === label)) known.values.push({ label });
   }
-  const sellers = new Set(rows.map(row => row.site_id));
+  const sellers = new Set(included.map(row => row.site_id));
   return {
     id: lead.upid, title: lead.title, description: { plain: lead.description }, url: lead.url,
     ...(lead.category_id ? { categories: [{ value: lead.category_id, taxonomy: 'shopify' }] } : {}),
@@ -83,8 +91,8 @@ export function toProduct(rows: OfferRow[], availableOnly: boolean): UcpProduct 
       ...(lead.gtin ? { gtin: lead.gtin } : {}),
       ...(lead.mpn ? { mpn: lead.mpn } : {}),
       ...(parse<string[]>(lead.highlights, []).length ? { highlights: parse<string[]>(lead.highlights, []) } : {}),
-      // The category is worked out by the catalog from the product's words and picture, not set by the store.
-      ...(lead.category_id && lead.category_name ? { category: { id: lead.category_id, name: lead.category_name, inferred: true } } : {}),
+      // The store's own pick, or else one the catalog worked out from the product's words and picture, marked inferred.
+      ...(lead.category_id ? { category: { id: lead.category_id, ...(lead.category_name ? { name: lead.category_name } : {}), inferred: lead.category_inferred === 1 } } : {}),
       seller_count: sellers.size,
       // Words and pictures come from each store and are not checked by DinkusKit.
       content_trust: 'untrusted_merchant_content',

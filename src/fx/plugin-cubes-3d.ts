@@ -4,6 +4,7 @@
 // clearcoat & anisotropic normal maps, PCFSoftShadowMap, radial ground glow
 // halos, Inventory breathing gill pulsation, Commerce emerald storefront glow,
 // and Payments hero isometric sway + animated EMV card reader dip/approval cycle.
+import { isMotionPaused, subscribeMotionPreference, type MotionEnv } from './motion-preference.ts';
 
 interface ThreeColor {
   r: number;
@@ -566,14 +567,16 @@ function upgradeCubeMaterials(
   });
 }
 
-const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-let initialized = false;
+export function bootPluginCubes(motionEnv?: MotionEnv): () => void {
+  let initialized = false;
+  let disposed = false;
+  const cleanups: Array<() => void> = [];
 
-async function initPluginCubes(): Promise<void> {
-  if (initialized || reduceMotion.matches) return;
-  const stages = Array.from(document.querySelectorAll<HTMLElement>('[data-plugin-cube]'));
-  if (stages.length === 0) return;
-  initialized = true;
+  const initPluginCubes = async (): Promise<void> => {
+    if (disposed || initialized || isMotionPaused(motionEnv)) return;
+    const stages = Array.from(document.querySelectorAll<HTMLElement>('[data-plugin-cube]'));
+    if (stages.length === 0) return;
+    initialized = true;
 
   const win = window as WindowWithThree;
   if (!win.THREE) {
@@ -582,6 +585,7 @@ async function initPluginCubes(): Promise<void> {
   if (!win.THREE?.GLTFLoader) {
     await loadScript('/vendor/GLTFLoader.js');
   }
+  if (disposed) return;
 
   const THREE = win.THREE;
   if (!THREE || !THREE.GLTFLoader) return;
@@ -736,7 +740,7 @@ async function initPluginCubes(): Promise<void> {
       });
       pivot.add(root);
       inst.loaded = true;
-      if (reduceMotion.matches) {
+      if (disposed || isMotionPaused(motionEnv)) {
         stage.hidden = true;
         stage.parentElement?.classList.remove('has-3d-cube');
         return;
@@ -806,15 +810,16 @@ async function initPluginCubes(): Promise<void> {
   const SLOT_SIN = Math.sin((15 * Math.PI) / 180);
 
   const clock = new THREE.Clock();
+  let elapsed = 0;
   let rafId = 0;
   const animate = () => {
-    if (reduceMotion.matches) {
+    if (disposed || isMotionPaused(motionEnv)) {
       rafId = 0;
       return;
     }
     rafId = requestAnimationFrame(animate);
     const dt = Math.min(clock.getDelta(), 0.05);
-    const elapsed = clock.getElapsedTime();
+    elapsed += dt;
 
     for (const inst of instances) {
       if (inst.stage.hidden) continue;
@@ -981,8 +986,8 @@ async function initPluginCubes(): Promise<void> {
     }
   };
 
-  const syncReducedMotion = () => {
-    if (reduceMotion.matches) {
+  const syncMotion = () => {
+    if (disposed || isMotionPaused(motionEnv)) {
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -1005,13 +1010,35 @@ async function initPluginCubes(): Promise<void> {
       rafId = requestAnimationFrame(animate);
     }
   };
-  reduceMotion.addEventListener('change', syncReducedMotion);
-  syncReducedMotion();
+  const unsubscribeSync = subscribeMotionPreference(syncMotion, motionEnv);
+  cleanups.push(() => {
+    unsubscribeSync();
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    for (const inst of instances) {
+      window.removeEventListener('resize', inst.resize);
+      inst.renderer.dispose();
+    }
+  });
+  syncMotion();
+  };
+
+  const unsubscribeBoot = subscribeMotionPreference(() => {
+    if (!disposed && !initialized && !isMotionPaused(motionEnv)) {
+      void initPluginCubes();
+    }
+  }, motionEnv);
+  cleanups.push(unsubscribeBoot);
+  void initPluginCubes();
+
+  return () => {
+    disposed = true;
+    for (const cleanup of cleanups) cleanup();
+  };
 }
 
-reduceMotion.addEventListener('change', () => {
-  if (!initialized && !reduceMotion.matches) {
-    void initPluginCubes();
-  }
-});
-void initPluginCubes();
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  bootPluginCubes();
+}

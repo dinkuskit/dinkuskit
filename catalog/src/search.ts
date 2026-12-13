@@ -1,5 +1,5 @@
 import { fuseRanks } from './meaning.ts';
-import { toProduct, type OfferRow, type UcpProduct } from './ucp.ts';
+import { toProduct, type OfferRow, type UcpProduct, type VariantFilter } from './ucp.ts';
 
 /**
  * Finding products (GrillTrack agent-catalog-ranking-20261113): best match first,
@@ -10,7 +10,10 @@ export const DEFAULT_LIMIT = 10, MAX_LIMIT = 50, MAX_DEPTH = 1000, MAX_LOOKUP_ID
 
 const OFFER_COLUMNS = `o.offer_id, o.upid, o.upid_basis, o.site_id, o.store_product_id, o.title, o.description, o.url, o.brand, o.gtin, o.mpn,
   o.images, o.options, o.variants, o.highlights, o.price_min, o.price_max, o.currency, o.sellable, o.updated_at,
-  s.site_origin, s.store_name, s.policies, cv.category_id, cv.category_name`;
+  s.site_origin, s.store_name, s.policies, COALESCE(o.category_id, cv.category_id) AS category_id,
+  CASE WHEN o.category_id IS NULL THEN cv.category_name ELSE o.category_name END AS category_name, o.category_id IS NULL AS category_inferred`;
+/** The store's own category, or else the one the catalog worked out (agent-catalog-store-category-20261124). */
+const CATEGORY = 'COALESCE(o.category_id, cv.category_id)';
 const OFFER_SOURCE = `catalog_offer o JOIN catalog_store s ON s.site_id = o.site_id LEFT JOIN catalog_vector cv ON cv.offer_id = o.offer_id`;
 const CANDIDATE_LIMIT = 300;
 
@@ -39,7 +42,7 @@ async function rowsForUpids(db: D1Database, upids: string[]): Promise<Map<string
   const grouped = new Map<string, OfferRow[]>();
   if (!upids.length) return grouped;
   const rows = await db.prepare(`SELECT ${OFFER_COLUMNS} FROM ${OFFER_SOURCE}
-    WHERE o.upid IN (${upids.map(() => '?').join(',')}) ORDER BY o.price_min, o.offer_id`).bind(...upids).all<OfferRow>();
+    WHERE o.upid IN (SELECT value FROM json_each(?)) ORDER BY o.price_min, o.offer_id`).bind(JSON.stringify(upids)).all<OfferRow>();
   for (const row of rows.results ?? []) grouped.set(row.upid, [...(grouped.get(row.upid) ?? []), row]);
   return grouped;
 }
@@ -54,13 +57,23 @@ export async function searchCatalog(db: D1Database, input: SearchInput, nearest?
   const empty = { products: [], hasNextPage: false, nextOffset: input.offset, totalCount: 0 };
   if (input.query && !match && !nearest) return empty;
   if (input.available) where.push('o.sellable = 1');
-  if (input.priceMin !== undefined) { where.push('o.price_max >= ?'); values.push(input.priceMin); }
-  if (input.priceMax !== undefined) { where.push('o.price_min <= ?'); values.push(input.priceMax); }
-  if (input.shops?.length) { where.push(`o.site_id IN (${input.shops.map(() => '?').join(',')})`); values.push(...input.shops); }
-  if (input.exclude?.length) { where.push(`o.upid NOT IN (${input.exclude.map(() => '?').join(',')})`); values.push(...input.exclude); }
+  if (input.priceMin !== undefined || input.priceMax !== undefined) {
+    // An offer's min/max may straddle the budget without any member inside it.
+    // The member in budget must also be buyable when availability is requested.
+    const member: string[] = [];
+    if (input.available) member.push("json_extract(v.value, '$.sellable') = 1");
+    if (input.priceMin !== undefined) { member.push("json_extract(v.value, '$.priceMinor') >= ?"); values.push(input.priceMin); }
+    if (input.priceMax !== undefined) { member.push("json_extract(v.value, '$.priceMinor') <= ?"); values.push(input.priceMax); }
+    where.push(`EXISTS (SELECT 1 FROM json_each(o.variants) v WHERE ${member.join(' AND ')})`);
+  }
+  // Each list travels as one JSON value read with json_each, so however long a supported
+  // list is, a statement never nears D1's limit of 100 bound values.
+  if (input.shops?.length) { where.push('o.site_id IN (SELECT value FROM json_each(?))'); values.push(JSON.stringify(input.shops)); }
+  if (input.exclude?.length) { where.push('o.upid NOT IN (SELECT value FROM json_each(?))'); values.push(JSON.stringify(input.exclude)); }
   if (input.categories?.length) {
-    where.push(`(${input.categories.map(() => "(cv.category_id = ? OR cv.category_id LIKE ? ESCAPE '\\')").join(' OR ')})`);
-    for (const category of input.categories) values.push(category, `${category.replace(/[\\%_]/g, '\\$&')}-%`);
+    where.push(`EXISTS (SELECT 1 FROM json_each(?) AS c WHERE ${CATEGORY} = c.value
+      OR ${CATEGORY} LIKE replace(replace(replace(c.value, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '-%' ESCAPE '\\')`);
+    values.push(JSON.stringify(input.categories));
   }
   const filter = where.length ? `AND ${where.join(' AND ')}` : '';
   const source = 'catalog_offer o LEFT JOIN catalog_vector cv ON cv.offer_id = o.offer_id';
@@ -77,8 +90,8 @@ export async function searchCatalog(db: D1Database, input: SearchInput, nearest?
       ? ((await db.prepare(`${byWords} LIMIT ?`).bind(match, ...values, CANDIDATE_LIMIT).all<{ upid: string }>()).results ?? []).map(row => row.upid)
       : [];
     const kept = nearest.length
-      ? new Set(((await db.prepare(`SELECT DISTINCT o.upid AS upid FROM ${source} WHERE o.upid IN (${nearest.map(() => '?').join(',')}) ${filter}`)
-          .bind(...nearest, ...values).all<{ upid: string }>()).results ?? []).map(row => row.upid))
+      ? new Set(((await db.prepare(`SELECT DISTINCT o.upid AS upid FROM ${source} WHERE o.upid IN (SELECT value FROM json_each(?)) ${filter}`)
+          .bind(JSON.stringify(nearest), ...values).all<{ upid: string }>()).results ?? []).map(row => row.upid))
       : new Set<string>();
     const ranked = fuseRanks([words, nearest.filter(upid => kept.has(upid))]);
     totalCount = ranked.length;
@@ -92,7 +105,7 @@ export async function searchCatalog(db: D1Database, input: SearchInput, nearest?
     more = page.length > input.limit;
   }
   const grouped = await rowsForUpids(db, upids);
-  const products = upids.flatMap(upid => toProduct(grouped.get(upid) ?? [], input.available) ?? []);
+  const products = upids.flatMap(upid => toProduct(grouped.get(upid) ?? [], { available: input.available }) ?? []);
   const nextOffset = input.offset + input.limit;
   return { products, hasNextPage: more && nextOffset < MAX_DEPTH, nextOffset, totalCount };
 }
@@ -113,7 +126,7 @@ export async function resolveUpid(db: D1Database, id: string): Promise<string | 
 export type LookupOutput = { products: UcpProduct[]; notFound: string[] };
 
 /** Products for universal product ids, variant ids, or a listed store's product page address. */
-export async function lookupCatalog(db: D1Database, ids: string[], available: boolean): Promise<LookupOutput> {
+export async function lookupCatalog(db: D1Database, ids: string[], filters: VariantFilter): Promise<LookupOutput> {
   const wanted = new Map<string, { id: string; match: 'exact' | 'featured' }[]>(), notFound: string[] = [], order: string[] = [];
   const note = (upid: string, id: string, match: 'exact' | 'featured') => {
     if (!wanted.has(upid)) { wanted.set(upid, []); order.push(upid); }
@@ -126,11 +139,11 @@ export async function lookupCatalog(db: D1Database, ids: string[], available: bo
   const grouped = await rowsForUpids(db, order);
   const products: UcpProduct[] = [];
   for (const upid of order) {
-    const product = toProduct(grouped.get(upid) ?? [], available);
+    const product = toProduct(grouped.get(upid) ?? [], filters);
     const inputs = wanted.get(upid) ?? [];
     if (!product) { notFound.push(...inputs.map(input => input.id)); continue; }
     const exact = new Set(inputs.filter(input => input.match === 'exact').map(input => input.id));
-    // A buyable sibling does not satisfy an exact variant filtered out above.
+    // An eligible sibling does not satisfy an exact variant filtered out above.
     for (const id of exact) if (!product.variants.some(variant => variant.id === id)) notFound.push(id);
     const featured = inputs.filter(input => input.match === 'featured');
     const lead = product.variants.find(variant => variant.availability.available) ?? product.variants[0];

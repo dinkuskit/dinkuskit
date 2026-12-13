@@ -6,6 +6,8 @@ import TextSection from './TextSection.astro';
 import PluginRow from './PluginRow.astro';
 import StartAccount from './StartAccount.astro';
 import StartChecklist from './StartChecklist.astro';
+import StartPaths from './StartPaths.astro';
+import StartPrerequisites from './StartPrerequisites.astro';
 import StartSteps from './StartSteps.astro';
 import SandboxSimulator from './SandboxSimulator.astro';
 import type { AnySimulation, ScenarioId } from '../sandbox/dinkus-run.ts';
@@ -27,6 +29,10 @@ const action = {
   label: page?.action_label?.trim(),
   href: safeSiteOrHttpUrl(page?.action_href),
 };
+const secondaryAction = {
+  label: page?.secondary_action_label?.trim(),
+  href: safeSiteOrHttpUrl(page?.secondary_action_href),
+};
 ---
 <Site title={page?.title ?? CONTENT_UNAVAILABLE_TITLE} description={page?.description ?? CONTENT_UNAVAILABLE_DESCRIPTION}>
   {page ? (
@@ -36,7 +42,12 @@ const action = {
         <p class="eyebrow">Commerce for EmDash</p>
         <h1>{page.title}</h1>
         <p class="lead">{page.description}</p>
-        {action.label && action.href && <a class="intro-action" href={action.href}>{action.label}</a>}
+        {((action.label && action.href) || (secondaryAction.label && secondaryAction.href)) && (
+          <div class="intro-actions">
+            {action.label && action.href && <a class="intro-action" href={action.href}>{action.label}</a>}
+            {secondaryAction.label && secondaryAction.href && <a class="intro-action-secondary" href={secondaryAction.href}>{secondaryAction.label}</a>}
+          </div>
+        )}
       </div>
       <div class="page-sections" data-native-blocks>
         {segments.map(segment => segment.kind === 'account'
@@ -45,7 +56,7 @@ const action = {
             ? Astro.props.sandbox && <SandboxSimulator value={segment.block} scenario={Astro.props.sandbox.scenario} simulation={Astro.props.sandbox.simulation} />
           : segment.kind === 'steps'
             ? <StartSteps steps={segment.blocks} />
-            : <Blocks value={segment.blocks} components={{ text_section: TextSection, start_checklist: StartChecklist, plugin_row: PluginRow }} />)}
+            : <Blocks value={segment.blocks} components={{ text_section: TextSection, start_checklist: StartChecklist, start_paths: StartPaths, start_prerequisites: StartPrerequisites, plugin_row: PluginRow }} />)}
       </div>
     </div>
   ) : (

@@ -44,6 +44,7 @@ import '../styles/site.css';
 import { Role } from '@emdash-cms/auth';
 import SiteFooter from '../components/SiteFooter.astro';
 import SocialLinks from '../components/SocialLinks.astro';
+import MotionSwitch from '../components/MotionSwitch.astro';
 import ThemeSwitch from '../components/ThemeSwitch.astro';
 import DinkusGuide from '../../packages/dinkusguide-ui/src/Guide.astro';
 import { guideAllowedPage, guidePilot } from '../guide/policy.ts';
@@ -78,6 +79,10 @@ const guide = guidePilot(import.meta.env.DINKUS_GUIDE_PILOT, import.meta.env.DIN
       // A light/dark choice made with the header switch (ThemeSwitch.astro), applied before the page paints.
       try { const theme = localStorage.getItem('dinkuskit-theme'); if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme; } catch {}
     </script>
+    <script is:inline data-motion-init>
+      // A motion choice made with the header switch (MotionSwitch.astro), applied before the page paints.
+      try { const motion = localStorage.getItem('dinkuskit-motion'); if (motion === 'paused' || motion === 'running') document.documentElement.dataset.motion = motion; } catch {}
+    </script>
     {structuredData && <script type="application/ld+json" is:inline set:html={jsonLd(structuredData)} />}
   </head>
   <body>
@@ -92,7 +97,10 @@ const guide = guidePilot(import.meta.env.DINKUS_GUIDE_PILOT, import.meta.env.DIN
         {Astro.locals.merchant ? <a href="/account/sites" aria-current={Astro.url.pathname === '/account/sites' || Astro.url.pathname === '/account/sites/archive' ? 'page' : undefined}>Your stores</a> : null}
         {Astro.locals.user?.role === Role.ADMIN && !Astro.locals.user.disabled ? <a href={OPERATOR_APPROVALS_PATH}>Operator admin</a> : null}
         <SocialLinks links={social} />
-        <ThemeSwitch />
+        <span class="header-switches">
+          <MotionSwitch />
+          <ThemeSwitch />
+        </span>
       </nav>
     </header>
     <main id="main" class:list={{ 'docs-main': wide }}><slot /></main>

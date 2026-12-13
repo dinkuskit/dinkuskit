@@ -171,6 +171,24 @@ test('keyword search uses full text, prefers titles, and bounds results', () => 
   assert.equal(searchDocs(Array.from({ length: 20 }, (_, i) => ({ ...articles[0], id: String(i) })), 'catalog').length, 10);
 });
 
+test('an exact article slug ranks below title and summary matches but above body mentions', () => {
+  const article = (id, title, text = '', summary = '') => ({ id, title, text, summary, url: `/docs/${id}` });
+  const articles = [
+    article('troubleshooting', 'Resolve setup problems'),
+    article('reference/configuration', 'Configuration', '', 'Setup options before launch.'),
+    article('developers/contribute', 'Make a contribution', 'Use the local setup command.'),
+    article('reference/payments', 'Payments', 'Finish setup before testing.'),
+    article('store-owners/setup', 'Set up a store'),
+    article('developers/setup-notes', 'Developer notes'),
+  ];
+  assert.deepEqual(searchDocs(articles, 'Setup!').map(item => item.id), [
+    'troubleshooting', 'reference/configuration', 'store-owners/setup', 'developers/contribute', 'reference/payments',
+  ]);
+  assert.deepEqual(searchDocs(articles, 'setup notes').map(item => item.id), ['developers/setup-notes']);
+  assert.deepEqual(searchDocs(articles, 'set up a store').map(item => item.id), ['store-owners/setup']);
+  assert.deepEqual(searchDocs(articles, 'setup missing').map(item => item.id), []);
+});
+
 test('the seed defines the docs collection and holds the thirteen articles as drafts', async () => {
   const { docsSite } = await import('../src/docs/site.ts');
   assert.match(docsSite.description, /Authorize\.Net planned/);

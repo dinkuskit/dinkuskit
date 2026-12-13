@@ -25,6 +25,8 @@ export type ContentPageData = {
   description?: string;
   action_label?: string;
   action_href?: string;
+  secondary_action_label?: string;
+  secondary_action_href?: string;
   layout?: readonly BlockValue[] | null;
 };
 

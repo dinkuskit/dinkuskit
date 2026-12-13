@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { startMerchantTestRuntime, stopRuntime } from './helpers/merchant-harness.mjs';
+import { request, signup, startMerchantTestRuntime, stopRuntime } from './helpers/merchant-harness.mjs';
 import { checkoutSettingsFixture, settingsPost } from './helpers/checkout-settings-fixture.mjs';
 
 const box = locator => locator.boundingBox();
@@ -128,5 +128,62 @@ test('store tabs and independent settings saves work without JavaScript', { time
         assert.equal(await current(card).innerText(), 'Shipping'); assert.equal(await current(other).innerText(), 'Plugins');
       } finally { await context.close(); }
     }
+  } finally { await browser?.close(); await stopRuntime(runtime); }
+});
+
+test('staff with store-view access land on connected plugin status, not owner-only settings', { timeout: 180_000 }, async t => {
+  const runtime = await startMerchantTestRuntime();
+  let browser;
+  try {
+    const { owner, first } = await checkoutSettingsFixture(runtime);
+    const { jar: staff } = await signup(runtime, 'store-viewer@example.com');
+    const organizationId = (await (await request(runtime, owner, '/api/account/organizations')).json()).organizations[0].organizationId;
+    const post = (jar, path, fields) => request(runtime, jar, path, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' },
+      body: new URLSearchParams({ organization_id: organizationId, ...fields }),
+    });
+    const email = 'store-viewer@example.com';
+    assert.equal((await post(owner, '/api/account/memberships', { action: 'add_member', email })).headers.get('location'), '/account?staff=added');
+    assert.equal((await post(owner, '/api/account/memberships', { action: 'set_permissions', email, permission: 'site:view' })).headers.get('location'), '/account?staff=saved');
+    assert.equal((await post(staff, '/api/account/organizations', { action: 'select' })).status, 303);
+    const staffSettings = await settingsPost(runtime, staff, first, { action: 'shipping_settings', shipping_mode: 'free' });
+    assert.equal(staffSettings.status, 403, 'site:view does not authorize writes');
+    browser = await chromium.launch({ headless: true });
+    const results = [];
+    for (const width of [1440, 390]) for (const theme of ['light', 'dark']) {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, javaScriptEnabled: false, colorScheme: theme });
+      try {
+        await context.addCookies([...staff.values()].map(pair => {
+          const eq = pair.indexOf('=');
+          return { name: pair.slice(0, eq), value: pair.slice(eq + 1), url: runtime.origin };
+        }));
+        const page = await context.newPage();
+        const card = page.locator(`[id="store-${first}"]`);
+        const opts = { waitUntil: 'domcontentloaded', timeout: 15_000 };
+        const destination = `${runtime.origin}/account/sites`;
+        await page.goto(`${runtime.origin}/account`, opts);
+        await page.getByRole('main').getByRole('link', { name: 'Your stores', exact: true }).press('Enter');
+        await page.waitForURL(destination);
+        const statusHeading = await page.getByRole('heading', { name: 'Store connections', exact: true }).isVisible();
+        t.diagnostic(`staff heading at ${width}px ${theme}: ${statusHeading ? 'Store connections' : 'not shown'}`);
+        if (process.env.STORE_VIEW_PROOF_DIR) {
+          await mkdir(process.env.STORE_VIEW_PROOF_DIR, { recursive: true });
+          await card.screenshot({ path: `${process.env.STORE_VIEW_PROOF_DIR}/staff-${width}-${theme}.png`, mask: [card.locator('.store-id code')] });
+        }
+        for (const route of ['', `?store=${first}&tab=shipping`, `?store=${first}&tab=payments`]) {
+          if (route) assert.equal((await page.goto(destination + route, opts)).status(), 200);
+          results.push({ width, theme, view: !route ? 'default' : route.endsWith('shipping') ? 'shipping link' : 'payments link',
+            commerceConnected: await card.getByRole('list', { name: 'Connected plugins' }).getByText(/^Commerce plugin: connected /).isVisible(),
+            shipOff: await card.getByRole('list', { name: 'Services' }).getByText('Ship: Off.', { exact: true }).isVisible(),
+            setupInstructions: await card.getByText(/Press Connect/i).count(),
+            ownerTabs: await card.locator('.store-tabs').count(),
+            writeButtons: await card.getByRole('button').count(), statusHeading,
+            overflow: await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)),
+          });
+        }
+      } finally { await context.close(); }
+    }
+    for (const entry of results) t.diagnostic(JSON.stringify(entry));
+    for (const entry of results) assert.deepEqual(entry, { ...entry, commerceConnected: true, shipOff: true, setupInstructions: 0, ownerTabs: 0, writeButtons: 0, statusHeading: true, overflow: 0 });
   } finally { await browser?.close(); await stopRuntime(runtime); }
 });

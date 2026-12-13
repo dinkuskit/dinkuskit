@@ -56,19 +56,24 @@ async function sha256(text: string): Promise<string> {
   return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** A product picture from the store, or nothing when it is missing, too big or not a picture. */
-export async function fetchPicture(url: string, fetcher: typeof fetch): Promise<Picture | null> {
+const embeddingHash = (text: string, image: string | null) => sha256(`${EMBEDDING_MODEL}\n${text}\n${image ?? ''}`);
+
+type PictureResult = { picture: Picture } | { retry: boolean };
+
+/** A usable picture, or whether another scheduled read might recover it. */
+async function fetchPicture(url: string, fetcher: typeof fetch): Promise<PictureResult> {
   try {
     const response = await fetcher(url, { redirect: 'manual', signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS) });
+    if (!response.ok) return { retry: response.status === 408 || response.status === 429 || response.status >= 500 };
     const contentType = (response.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
-    if (!response.ok || !IMAGE_TYPES.has(contentType)) return null;
+    if (!IMAGE_TYPES.has(contentType)) return { retry: false };
     const bytes = new Uint8Array(await response.arrayBuffer());
-    if (!bytes.length || bytes.length > IMAGE_MAX_BYTES) return null;
+    if (!bytes.length || bytes.length > IMAGE_MAX_BYTES) return { retry: false };
     let binary = '';
     for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
-    return { contentType, base64: btoa(binary) };
+    return { picture: { contentType, base64: btoa(binary) } };
   } catch {
-    return null;
+    return { retry: true };
   }
 }
 
@@ -89,30 +94,34 @@ export async function indexStore(db: D1Database, meaning: Meaning, siteId: strin
     await meaning.products.deleteByIds(gone.results.map(row => row.vector_id));
     await db.batch(gone.results.map(row => db.prepare('DELETE FROM catalog_vector WHERE offer_id = ?').bind(row.offer_id)));
   }
-  const stale: { offer: OfferWords; hash: string; text: string; image: string | null }[] = [];
+  const stale: { offerId: string; previousHash: string | null; hash: string; text: string; image: string | null }[] = [];
   for (const offer of offers.results ?? []) {
     const parse = (text: string): unknown[] => { try { return JSON.parse(text) as unknown[]; } catch { return []; } };
     const image = parse(offer.images).find((item): item is string => typeof item === 'string') ?? null;
     const body = [offer.brand ?? '', offer.description, ...parse(offer.highlights).filter(item => typeof item === 'string')].join(' ').trim();
     const text = documentText(offer.title, body);
-    const hash = await sha256(`${EMBEDDING_MODEL}\n${text}\n${image ?? ''}`);
-    if (hash !== offer.content_hash) stale.push({ offer, hash, text, image });
+    const hash = await embeddingHash(text, image);
+    if (hash !== offer.content_hash) stale.push({ offerId: offer.offer_id, previousHash: offer.content_hash, hash, text, image });
   }
+  let indexed = 0;
   for (let start = 0; start < stale.length; start += VECTOR_BATCH) {
-    const batch = stale.slice(start, start + VECTOR_BATCH);
-    const inputs: EmbedInput[] = [];
-    for (const item of batch) {
-      const picture = item.image ? await fetchPicture(item.image, fetcher) : null;
-      inputs.push({ text: item.text, ...(picture ? { picture } : {}) });
+    const batch: { offerId: string; hash: string; input: EmbedInput }[] = [];
+    for (const item of stale.slice(start, start + VECTOR_BATCH)) {
+      const result = item.image ? await fetchPicture(item.image, fetcher) : null;
+      const picture = result && 'picture' in result ? result.picture : null;
+      // Keep a word-only vector, but don't mark a temporary refusal as indexing the photo.
+      const hash = result && 'retry' in result && result.retry ? await embeddingHash(item.text, null) : item.hash;
+      if (hash !== item.previousHash) batch.push({ offerId: item.offerId, hash, input: { text: item.text, ...(picture ? { picture } : {}) } });
     }
-    const vectors = await meaning.embed(inputs);
+    if (!batch.length) continue;
+    const vectors = await meaning.embed(batch.map(item => item.input));
     const rows: { id: string; values: number[]; offerId: string; hash: string; category: { id: string; name: string } | null }[] = [];
     for (const [index, item] of batch.entries()) {
       const values = vectors[index]!;
       const top = meaning.categories ? (await meaning.categories.query(values, { topK: 1, returnMetadata: 'all' })).matches[0] : undefined;
       const name = typeof top?.metadata?.name === 'string' ? top.metadata.name : '';
       rows.push({
-        id: `dko_${(await sha256(item.offer.offer_id)).slice(0, 32)}`, values, offerId: item.offer.offer_id, hash: item.hash,
+        id: `dko_${(await sha256(item.offerId)).slice(0, 32)}`, values, offerId: item.offerId, hash: item.hash,
         category: top && name ? { id: top.id, name } : null,
       });
     }
@@ -121,8 +130,9 @@ export async function indexStore(db: D1Database, meaning: Meaning, siteId: strin
       ON CONFLICT(offer_id) DO UPDATE SET vector_id = excluded.vector_id, content_hash = excluded.content_hash,
         category_id = excluded.category_id, category_name = excluded.category_name`)
       .bind(row.offerId, row.id, row.hash, row.category?.id ?? null, row.category?.name ?? null)));
+    indexed += batch.length;
   }
-  return stale.length;
+  return indexed;
 }
 
 /** A Shopify category id below the top level, as stores save it (template-product-category-field-20261124). */

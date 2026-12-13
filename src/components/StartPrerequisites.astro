@@ -1,0 +1,49 @@
+---
+import type { BlockComponentProps, BlockValue } from 'emdash/ui';
+
+type StartPrerequisitesValue = BlockValue & {
+  heading?: string;
+  badge?: string;
+  scope_heading?: string;
+  scope_body?: string;
+  item_1_heading?: string;
+  item_1_body?: string;
+  item_2_heading?: string;
+  item_2_body?: string;
+  item_3_heading?: string;
+  item_3_body?: string;
+  item_4_heading?: string;
+  item_4_body?: string;
+};
+
+const { value } = Astro.props as BlockComponentProps<StartPrerequisitesValue>;
+
+const items = [
+  { heading: value.item_1_heading?.trim(), body: value.item_1_body?.trim() },
+  { heading: value.item_2_heading?.trim(), body: value.item_2_body?.trim() },
+  { heading: value.item_3_heading?.trim(), body: value.item_3_body?.trim() },
+  { heading: value.item_4_heading?.trim(), body: value.item_4_body?.trim() },
+].filter((item): item is { heading: string; body: string } => Boolean(item.heading && item.body));
+---
+<section class="start-prereqs" aria-labelledby="start-prereqs-heading">
+  <div class="start-prereqs-head">
+    <h2 id="start-prereqs-heading">{value.heading ?? 'Before you start'}</h2>
+    {value.badge && <span class="start-prereqs-badge">{value.badge}</span>}
+  </div>
+  {(value.scope_heading || value.scope_body) && (
+    <div class="start-prereqs-scope">
+      {value.scope_heading && <h3>{value.scope_heading}</h3>}
+      {value.scope_body && <p>{value.scope_body}</p>}
+    </div>
+  )}
+  {items.length > 0 && (
+    <div class="start-prereqs-grid">
+      {items.map((item) => (
+        <div class="start-prereq-tile">
+          <h3>{item.heading}</h3>
+          <p>{item.body}</p>
+        </div>
+      ))}
+    </div>
+  )}
+</section>

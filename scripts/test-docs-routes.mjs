@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { chromium } from 'playwright';
 import { resetDatabase, start, unusedPort } from './lib/docs-preview.mjs';
 
 // Drives the docs preview fixture (its own EmDash SQLite database) through the
@@ -117,6 +118,96 @@ async function checkDraftPage(server, id, draft) {
   assert.ok(markdown.body.includes(`Canonical URL: https://dinkuskit.com/docs/${id}`));
 }
 
+async function assertHeaderTouchTargets(browser, server, viewport) {
+  const page = await browser.newPage({ viewport, hasTouch: true, colorScheme: 'light', reducedMotion: 'reduce' });
+  try {
+    assert.equal((await page.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
+    const motion = page.getByRole('button', { name: 'Pause animations' });
+    const theme = page.getByRole('button', { name: 'Dark mode' });
+    const tapEdge = async button => {
+      await button.waitFor();
+      const box = await button.boundingBox();
+      assert.ok(box.width >= 44 && box.height >= 44, `phone target is ${box.width}×${box.height}px`);
+      await page.touchscreen.tap(box.x + 40, box.y + box.height / 2);
+    };
+    await tapEdge(motion);
+    assert.equal(await motion.getAttribute('aria-pressed'), 'false', 'the tap resumes animations');
+    assert.equal(await theme.getAttribute('aria-pressed'), 'false', 'the neighboring theme selection is unchanged');
+    await tapEdge(theme);
+    assert.equal(await theme.getAttribute('aria-pressed'), 'true', 'the tap switches to dark mode');
+    assert.equal(await motion.getAttribute('aria-pressed'), 'false', 'theme does not change the motion preference');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    console.log('PASS header browser: mobile motion and theme targets are at least 44px and taps near their edges select only that control');
+  } finally {
+    await page.close();
+  }
+}
+
+async function assertDocsBrowser(server) {
+  const browser = await chromium.launch();
+  try {
+    const narrow = { width: 390, height: 900 };
+    const wide = { width: 1440, height: 900 };
+    await assertHeaderTouchTargets(browser, server, narrow);
+    const page = await browser.newPage({ viewport: narrow });
+    page.setDefaultTimeout(10_000);
+    const menu = page.getByRole('button', { name: 'Browse docs' });
+    const drawer = page.getByRole('dialog', { name: 'Documentation' });
+    const search = page.getByRole('searchbox', { name: 'Search documentation' });
+    const waitForClose = async () => {
+      await drawer.waitFor({ state: 'hidden' });
+      await page.locator('.docs-menu-button[aria-expanded="false"]').waitFor({ state: 'attached' });
+    };
+    const resizeWide = async () => {
+      await page.setViewportSize(wide);
+      await waitForClose();
+      await page.locator('.docs-sidebar #docs-browser').waitFor();
+    };
+    const assertFocused = async (locator, message) => {
+      assert.equal(await locator.evaluate(element => document.activeElement === element), true, message);
+    };
+    const open = async () => {
+      await menu.press('Enter');
+      await drawer.waitFor();
+      await assertFocused(drawer.getByRole('button', { name: 'Close' }), 'keyboard opens the drawer on its close button');
+      await page.keyboard.press('Tab');
+      await assertFocused(search, 'Tab reaches search');
+    };
+    assert.equal((await page.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
+    await open();
+    await page.keyboard.type('test');
+    await resizeWide();
+    await assertFocused(search, 'focus follows the input to the sidebar');
+    await page.keyboard.type(' order');
+    assert.equal(await search.inputValue(), 'test order');
+    const result = page.locator('#docs-search-results').getByRole('link', { name: 'Complete and verify a test order' });
+    await page.keyboard.press('Tab');
+    await assertFocused(result, 'Tab moves to the result');
+    await page.setViewportSize(narrow);
+    await page.waitForFunction(() => document.activeElement?.matches('.docs-menu-button'));
+    await open();
+    assert.equal(await search.inputValue(), 'test order');
+    await page.keyboard.press('Tab');
+    await assertFocused(result, 'query and result survived returning to the drawer');
+    await resizeWide();
+    await assertFocused(result, 'focus follows a result link to the sidebar too');
+    await page.setViewportSize(narrow);
+    await page.waitForFunction(() => document.activeElement?.matches('.docs-menu-button'));
+    await menu.press('Enter');
+    await drawer.waitFor();
+    await page.keyboard.press('Escape');
+    await waitForClose();
+    await assertFocused(menu, 'Escape returns to Browse docs');
+    const noScript = await browser.newPage({ viewport: narrow, javaScriptEnabled: false });
+    assert.equal((await noScript.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
+    assert.equal(await noScript.getByRole('button', { name: 'Browse docs' }).count(), 0);
+    await noScript.getByRole('complementary', { name: 'Browse documentation' }).getByRole('navigation').waitFor();
+    console.log('PASS docs browser: resizing preserves keyboard search context; Escape still returns to Browse docs');
+  } finally {
+    await browser.close();
+  }
+}
+
 await resetDatabase();
 
 const development = start('development', await unusedPort());
@@ -219,6 +310,7 @@ try {
   assert.equal((await page(production, '/docs/start-here?preview=1')).status, 404);
   assert.equal((await page(production, '/docs/markdown/start-here.md?preview=1')).status, 404);
   assert.equal((await production.request('/_emdash/api/setup/dev-bypass', { method: 'POST' })).status, 403);
+  await assertDocsBrowser(production);
   console.log('PASS production: only the published article is served (HTML, Markdown, search, llms.txt, docs MCP); 12 drafts and unknown IDs are 404; query parameters cannot preview');
 } finally {
   await production.stop();

@@ -267,6 +267,9 @@ const steps = Astro.props.steps.map(step => ({
         if (isStartPath(target)) selectPath(target);
       });
     });
+    // Keep real links and headings available even if the script never loads.
+    chooser.querySelectorAll<HTMLElement>('[data-start-fallback]').forEach(item => { item.hidden = true; });
+    chooser.querySelectorAll<HTMLElement>('[data-start-enhanced]').forEach(item => { item.hidden = false; });
   }
 
   allSteps.forEach(step => {

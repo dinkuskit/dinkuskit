@@ -462,8 +462,8 @@ test('plugin 3D .glb cubes: glTF 2.0 assets, vendor provenance, zero-any runtime
   );
   assert.match(
     runtimeSource,
-    /reduceMotion\.addEventListener\('change',\s*syncReducedMotion\)/,
-    'plugin-cubes-3d.ts listens for live prefers-reduced-motion: reduce changes and halts rAF / restores 2D fallback',
+    /subscribeMotionPreference\(syncMotion,\s*motionEnv\)/,
+    'plugin-cubes-3d.ts subscribes to shared motion preference changes and halts rAF / restores 2D fallback',
   );
   assert.match(cubeComponentSource, /data-plugin-cube=\{plugin\}/);
   assert.match(cubeComponentSource, /data-plugin-model=\{modelSrc\}/);

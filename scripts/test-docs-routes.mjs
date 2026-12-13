@@ -118,11 +118,37 @@ async function checkDraftPage(server, id, draft) {
   assert.ok(markdown.body.includes(`Canonical URL: https://dinkuskit.com/docs/${id}`));
 }
 
+async function assertHeaderTouchTargets(browser, server, viewport) {
+  const page = await browser.newPage({ viewport, hasTouch: true, colorScheme: 'light', reducedMotion: 'reduce' });
+  try {
+    assert.equal((await page.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
+    const motion = page.getByRole('button', { name: 'Pause animations' });
+    const theme = page.getByRole('button', { name: 'Dark mode' });
+    const tapEdge = async button => {
+      await button.waitFor();
+      const box = await button.boundingBox();
+      assert.ok(box.width >= 44 && box.height >= 44, `phone target is ${box.width}×${box.height}px`);
+      await page.touchscreen.tap(box.x + 40, box.y + box.height / 2);
+    };
+    await tapEdge(motion);
+    assert.equal(await motion.getAttribute('aria-pressed'), 'false', 'the tap resumes animations');
+    assert.equal(await theme.getAttribute('aria-pressed'), 'false', 'the neighboring theme selection is unchanged');
+    await tapEdge(theme);
+    assert.equal(await theme.getAttribute('aria-pressed'), 'true', 'the tap switches to dark mode');
+    assert.equal(await motion.getAttribute('aria-pressed'), 'false', 'theme does not change the motion preference');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    console.log('PASS header browser: mobile motion and theme targets are at least 44px and taps near their edges select only that control');
+  } finally {
+    await page.close();
+  }
+}
+
 async function assertDocsBrowser(server) {
   const browser = await chromium.launch();
   try {
     const narrow = { width: 390, height: 900 };
     const wide = { width: 1440, height: 900 };
+    await assertHeaderTouchTargets(browser, server, narrow);
     const page = await browser.newPage({ viewport: narrow });
     page.setDefaultTimeout(10_000);
     const menu = page.getByRole('button', { name: 'Browse docs' });

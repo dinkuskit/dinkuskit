@@ -242,7 +242,7 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
   .store-row-meta { color: var(--muted); font-size: .95rem; }
   .store-row-status { font-size: .95rem; }
   .store-row-action { flex: none; margin: 0; }
-  .store-dashboard-panel .button-secondary { min-height: 44px; padding: .45rem .85rem; background: var(--surface); color: var(--ink); border: 1px solid var(--line); font-size: .9rem; }
+  .store-dashboard-panel .button-secondary { min-height: 44px; padding: .45rem .85rem; background: var(--surface); color: var(--ink); border: 1px solid var(--control-border); font-size: .9rem; }
   .store-dashboard-panel .button-secondary:hover { border-color: var(--accent-line); color: var(--accent); }
   @media (max-width: 700px) { .store-panels { grid-template-columns: 1fr; } }
   .store-tabs { display: flex; flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; border-bottom: 1px solid var(--line); }
@@ -254,7 +254,7 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
   .shipping-settings:has(input[value="flat"]:checked) .flat-amounts { display: grid; }
   .dollar-field { display: flex; align-items: center; gap: .5rem; min-width: 0; }
   .dollar-field > span { font-weight: 400; }
-  .payment-choice { border: 1px solid var(--line); padding: .75rem; background: var(--surface); }
+  .payment-choice { border: 1px solid var(--control-border); padding: .75rem; background: var(--surface); }
   .payment-choice:has(:checked) { border-color: var(--accent); }
   .payment-choice small { display: block; color: var(--muted); font-size: .875rem; font-weight: 400; }
   .checkout-settings { display: grid; gap: 1rem; min-width: 0; }
@@ -266,7 +266,7 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
   .checkout-choice { display: flex; align-items: baseline; gap: .6rem; min-height: 44px; padding-block: .4rem; }
   .checkout-choice input { flex: none; margin: 0; }
   .checkout-field { display: grid; gap: .4rem; min-width: 0; font-weight: 600; }
-  .checkout-field input { width: 100%; min-width: 0; min-height: 44px; padding: .65rem .7rem; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); }
+  .checkout-field input { width: 100%; min-width: 0; min-height: 44px; padding: .65rem .7rem; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--control-border); }
   .checkout-help { margin: 0; color: var(--muted); font-size: .875rem; font-weight: 400; }
   .checkout-settings input:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
   .checkout-settings p { margin: 0; color: var(--muted); }

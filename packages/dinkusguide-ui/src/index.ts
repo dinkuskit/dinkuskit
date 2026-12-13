@@ -130,7 +130,7 @@ export function mountGuide(root: HTMLElement): void {
       chat.textInput = { disabled: true };
       chat.inputAreaStyle = { display: 'none' };
       chat.chatStyle = { display: 'block', boxSizing: 'border-box', width: '100%', height: '250px', border: '1px solid var(--line)', borderRadius: '10px', fontFamily: 'inherit', colorScheme: 'inherit', backgroundColor: 'var(--surface)', color: 'var(--ink)' };
-      chat.messageStyles = { default: { ai: { bubble: { backgroundColor: 'var(--accent-wash)', color: 'var(--ink)', border: '1px solid var(--accent-line)' } }, user: { bubble: { backgroundColor: 'var(--graphite)', color: 'var(--graphite-ink)', borderLeft: '3px solid var(--focus)' } } } };
+      chat.messageStyles = { default: { ai: { bubble: { backgroundColor: 'var(--accent-wash)', color: 'var(--ink)', border: '1px solid var(--accent-line)' } }, user: { bubble: { backgroundColor: 'var(--graphite)', color: 'var(--graphite-ink)', borderLeft: '3px solid var(--graphite-focus)' } } } };
       chat.maxVisibleMessages = 40;
       chat.onComponentRender = () => { setBusy(false); if (dialog.open) input.focus(); };
       container.append(chat);

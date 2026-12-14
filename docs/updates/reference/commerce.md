@@ -1,6 +1,6 @@
 ---
 article: reference/commerce
-base: sha256:0817409be9558c14f47501bb71e62167cf82a933751a7065a64733d7f64f4258
+base: sha256:857867f57880501d47e17f7ff245042dbbcdaa63b790c4c80416bc6afa053867
 title: "Commerce"
 summary: "Understand catalog identity, authoritative prices, availability, checkout, and orders."
 audience: "Store owners and developers"
@@ -222,7 +222,7 @@ A cart is noted as left only once the checkout ended unpaid, the cart still hold
 
 ## Installed checkout and orders
 
-The Registry build may reach exactly three hosts: `dinkuskit.com`, `payments.dinkuskit.com` and `ship.dinkuskit.com`, and installing it calls none of them: pressing **Connect** starts the connection at DinkusKit.com, and Payments and Ship are called only once the store is connected and its settings name them. It trades its own store key at DinkusKit.com for short-lived scoped passes and calls hosted Payments and Ship with them. The key never goes to Payments, Ship or a store page. A store that is not connected, or whose checkout settings are missing or turned off, keeps checkout unavailable. An explicit readiness flag from Payments other than the boolean `true` blocks creation of a new payment session. Historical payment lookups do not require current payment readiness.
+The Registry build may reach exactly four hosts: `dinkuskit.com`, `payments.dinkuskit.com`, `ship.dinkuskit.com` and `catalog.dinkuskit.com`, and installing it calls none of them: pressing **Connect** starts the connection at DinkusKit.com, Payments and Ship are called only once the store is connected and its settings name them, and `catalog.dinkuskit.com` is called only by the **Product category** panel on a product page. It trades its own store key at DinkusKit.com for short-lived scoped passes and calls hosted Payments and Ship with them. The key never goes to Payments, Ship, the category catalog or a store page. A store that is not connected, or whose checkout settings are missing or turned off, keeps checkout unavailable. An explicit readiness flag from Payments other than the boolean `true` blocks creation of a new payment session. Historical payment lookups do not require current payment readiness.
 
 Each item Commerce sends Payments carries the shopper's choices as the order page shows them, such as "Size: M", so Stripe's payment page shows them under the item name; items without options send none.
 

@@ -1,11 +1,11 @@
 ---
 article: reference/payments
-base: sha256:cf4bd823b2a3a014c5b0aaafbdbaeb373877555ccdf1a6c25bdc25df9ad7f3b7
+base: sha256:23011c0a80490e05b127849b753ba3d97d8d663e32ab2fb4a2539dc4fbe91d83
 title: "Payments"
 summary: "Understand the payment connection, test-order evidence, and Commerce handoff."
 audience: "Store owners and developers"
 product: "DinkusKit Payments"
-version_scope: "Payments 0.5.0"
+version_scope: "Payments 0.6.0"
 ---
 
 ## What Payments owns
@@ -14,9 +14,11 @@ Payments connects a store to its server-selected processor. It owns provider tra
 
 One provider is active per store. A shopper cannot select a processor in checkout input, and an unknown provider does not trigger fallback to another one. The inspected code includes Stripe and Authorize.net adapters, with USD integer minor units and no currency conversion. An adapter's presence does not qualify its owner setup or release.
 
+On Stripe's payment page each item shows its name, with the quantity when there is more than one ("Wrong Turn Tee × 2"), and the shopper's choices in grey beneath it, such as "Size: M". Items without options have no grey line. Items discounted to $0.00 on a paid order still appear as $0.00 lines so Stripe's page and receipt match the order. When the store collects sales tax with the Tax plugin, Commerce works out the tax and Stripe's page shows it as one **Sales tax** line after shipping. Authorize.net's hosted page shows only the order total; the tax inside it is sent as the transaction's tax, so it appears on the Authorize.net receipt and in its reports. A checkout with no tax shows no tax line.
+
 ## Release scope
 
-This reference describes Payments `0.5.0`, released on the EmDash Registry as `dinkus-payments` on 31 October 2026 (tag `v0.5.0`). It requires EmDash `1.4.0`. Changes merged after that release are not described here until they ship in a stable release.
+This reference describes Payments `0.6.0`, released on the EmDash Registry as `dinkus-payments` on 14 December 2026 (tag `v0.6.0`). It is built and tested on EmDash `1.7.1` and also runs on `1.5.0` and `1.6.0`. Changes merged after that release are not described here until they ship in a stable release.
 
 The Registry plugin, hosted Payments service and DinkusKit account service have separate versions. A connected account does not prove that a particular plugin version is installed or that live payments are enabled.
 
@@ -24,15 +26,23 @@ The Registry plugin, hosted Payments service and DinkusKit account service have 
 
 Connect [Commerce](/docs/reference/commerce) first: Commerce's Connect makes the store at DinkusKit.com. Until it does, Payments says "Connect the Commerce plugin first."
 
-Then open **Dinkus Payments > Payment settings** in the store admin to reach **Payment setup**, and press **Connect**. Select the **Authorize Payments at DinkusKit** link that appears and press **Approve** there. DinkusKit.com brings you back, the page checks your approval on its own, and it hands Payments its own store key. Nothing is pasted: the plugin keeps the key in its encrypted Connect setting and uses it to read payment status. Stores that pasted a key into the old Store key setting press Connect again once; that setting is gone.
+Then open **Store > Payment settings** in the store admin to reach **Payment setup**, and press **Connect**. Select the **Authorize Payments at DinkusKit** link that appears and press **Approve** there. DinkusKit.com brings you back, the page checks your approval on its own, and it hands Payments its own store key. Nothing is pasted: the plugin keeps the key in its encrypted Connect setting and uses it to read payment status. Stores that pasted a key into the old Store key setting press Connect again once; that setting is gone.
 
-If no processor is connected yet, the **Connect payments** step asks you to set up Stripe. First choose your **Business country**, the country where your business is registered, then press **Set up Stripe**. The list holds the countries where Stripe opens accounts. Stripe can't change an account's country, so the choice is fixed once setup starts: the page then shows your business country without a way to change it, and the button reads **Set up or resume Stripe**. Authorize.net stores are never asked, because their merchant account already has its country. If you already have a Stripe account, sign in to it during Stripe's setup and choose to reuse its details; Stripe copies your verified business details and bank, and the store gets its own Stripe account under the same login. Use the same button when Stripe needs more information; Stripe's setup lists what is missing. Press **Check connection** to read the current status.
+If the store is already connected to DinkusKit, for example through Commerce, the page says "Almost ready: this store is already connected to DinkusKit" and shows one **Finish setup** button instead. Press it: there is no second approval at DinkusKit.com, Payments gets its own store key, and the page goes straight on to the business country and Stripe. DinkusKit.com emails the business owner that Dinkus Payments joined the store. If the owner pressed Disconnect or Revoke for Payments under Your stores, the page asks for the owner's Approve again instead. Once connected, the page says which business the store is connected to and which DinkusKit plugins share it. Uninstalling Payments cancels only Payments' own key at DinkusKit.com; to disconnect a plugin, use Your stores at DinkusKit.com.
+
+If no processor is connected yet, the **Connect payments** step asks you to set up Stripe. First choose your **Business country**, the country where your business is registered, then press **Set up Stripe**. If you press **Set up Stripe** without choosing a country, the form stays open and asks you to choose one; nothing is sent to Stripe. The list holds the countries where Stripe opens accounts. Stripe can't change an account's country, so the choice is fixed once setup starts: the page then shows your business country without a way to change it, and the button reads **Set up or resume Stripe**. Authorize.net stores are never asked, because their merchant account already has its country. If you already have a Stripe account, sign in to it during Stripe's setup and choose to reuse its details; Stripe copies your verified business details and bank, and the store gets its own Stripe account under the same login. Use the same button when Stripe needs more information; Stripe's setup lists what is missing. Press **Check connection** to read the current status. Stripe's setup is meant for a person, and it may show a check such as a CAPTCHA, so an agent setting up the store may need you to finish that step yourself.
+
+When **Continue setup at Stripe** is shown, use that link to open Stripe. It works once and the page shows its expiry time. If the link no longer works, select **Get a new Stripe link**. After finishing at Stripe, select **Check connection**.
 
 A verified Stripe test connection shows **Connected: Stripe test mode**. Shoppers can then pay with Stripe test cards; real customer payments need a live Stripe connection. Until a check has run, the page shows "Payment status not checked", and "Not ready to sell" means a step is still incomplete.
 
-If DinkusKit.com no longer knows the plugin's key, for example after Disconnect on DinkusKit.com, or the key belongs to another store, the page asks you to Connect again. Changing your Stripe setup needs a fresh DinkusKit sign-in on the page, through **Sign in again**; checkout does not use that sign-in.
+If a DinkusKit connection attempt fails or cannot reach the connection service, the page says so and offers **Connect again** to start a fresh connection. If a pending first connection expires before approval, the page asks for a fresh sign-in through **Sign in again**. If DinkusKit.com no longer knows the plugin's key, for example after Disconnect on DinkusKit.com, or the key belongs to another store, the page asks you to Connect again. Changing your Stripe setup needs a fresh DinkusKit sign-in on the page, through **Sign in again**; checkout does not use that sign-in.
 
 One provider is active per store. Authorize.net connection checks are not supported in this release, so an Authorize.net connection cannot be verified on this page. Use the Stripe TEST path for the first test order.
+
+## When an Authorize.net checkout is paid twice
+
+If Authorize.net takes payment more than once for one checkout, for example from two browser tabs, Payments keeps every payment on record and counts the first as the checkout's payment, so Commerce makes one order. The Payments page then shows **This checkout was paid twice** with the amount, every transaction number and which one Payments counts. If Authorize.net is briefly unavailable, Payments checks again over the next few days, so a second payment still shows up. Refund the extra payment yourself in the Authorize.net merchant interface; Payments never refunds on its own. The notice stays on the page for 90 days, inside Authorize.net's 120-day refund limit. Stripe checkouts can't be paid twice.
 
 ## When a test order counts
 
@@ -57,6 +67,14 @@ The amount includes `currency: "USD"` and integer `minor` text. `paidAt` is mill
 
 If the page is waiting for Commerce, check that the site's scheduler is actually invoking Commerce's five-minute reconciliation hook. An activation hook in source is not proof that a deployed host has its Cron Trigger configured. Inspect the existing order before placing a replacement order.
 
+When more payment notices are waiting than fit on one page, Payments can hand them over page by page without acknowledging or dropping the earlier ones. A caller that sends `X-Dinkus-Payments-Include: wake-page`, or passes `cursor` from the previous page, receives `{ wakes, hasMore, nextCursor }` in `(received_at, event_id)` order and can follow `nextCursor` until `hasMore` is false; a malformed cursor returns `400` and leaves every notice in place. Payments supports the continuation, but only a Commerce caller that opts into pagination sees past the first page — a caller that sends neither the header nor a cursor keeps receiving the same JSON array as before.
+
+If an Authorize.net checkout stays on the **Secure payment** page, select **Continue to payment**. This opens Authorize.net’s payment form even if JavaScript is disabled.
+
+A shopper who opens Stripe's payment page and leaves without submitting a card can check out again once that page expires, about half an hour after it opened: no card was tried, so nothing can be charged. If a card was tried, Payments waits until Stripe shows the payment as cancelled or failed before the cart lets the shopper check out again.
+
+If the order total is below the smallest amount Stripe will charge, Stripe refuses before it opens a payment page. Payments records that refusal and reports that no payment was created, so the cart is released. The shopper can change the cart, for example raise the quantity, and check out again. The corrected checkout is a new attempt. Payments does not set that minimum; Stripe's refusal does. A checkout Stripe already refused this way, including one saved before this release, releases the cart when the shopper tries to pay again only while that attempt remains within its retry window and Stripe again conclusively refuses it; attempts past that window stay unknown and do not release the cart. Once the cart is released, the corrected total can then be checked out as a new attempt. If Stripe's reply is lost, or Stripe returns a different error, that checkout stays in place so the same attempt can still recover its payment page.
+
 If the page asks for Sign in again or Connect again, follow it, then press Check connection. The page's sign-in is separate from checkout's own store key. If the payment service cannot authenticate with Stripe, reconnecting the page does not repair the service-side problem; contact the operator.
 
 Keep the setup page and hosted service contract compatible. The test-order contract notes that an older setup reader can reject the added field and remain in a checking state.
@@ -67,14 +85,14 @@ Follow [Complete and verify a test order](/docs/store-owners/test-order) after t
 
 ## Sources
 
-This article lives in the Payments repository, is reviewed with the code it describes, and was published from the `v0.5.0` tag. No provider transaction is run for this article; source links do not establish live-payment availability.
+This article lives in the Payments repository, is reviewed with the code it describes, and was published from the `v0.6.0` tag. No provider transaction is run for this article; source links do not establish live-payment availability.
 
-- [Release notes](https://github.com/dinkuskit/payments/releases/tag/v0.5.0) and [changelog](https://github.com/dinkuskit/payments/blob/v0.5.0/CHANGELOG.md)
-- [Package identity](https://github.com/dinkuskit/payments/blob/v0.5.0/package.json) and [plugin manifest](https://github.com/dinkuskit/payments/blob/v0.5.0/emdash-plugin.jsonc)
-- [Test-order contract](https://github.com/dinkuskit/payments/blob/v0.5.0/docs/test-order-check.md)
-- [Registry status decoder](https://github.com/dinkuskit/payments/blob/v0.5.0/src/registry/status.ts)
-- [Setup screen and recovery wording](https://github.com/dinkuskit/payments/blob/v0.5.0/src/registry/setup.ts)
-- [Store TEST readiness agreement](https://github.com/dinkuskit/payments/blob/v0.5.0/docs/store-test-readiness.md)
+- [Release notes](https://github.com/dinkuskit/payments/releases/tag/v0.6.0) and [changelog](https://github.com/dinkuskit/payments/blob/v0.6.0/CHANGELOG.md)
+- [Package identity](https://github.com/dinkuskit/payments/blob/v0.6.0/package.json) and [plugin manifest](https://github.com/dinkuskit/payments/blob/v0.6.0/emdash-plugin.jsonc)
+- [Test-order contract](https://github.com/dinkuskit/payments/blob/v0.6.0/docs/test-order-check.md)
+- [Registry status decoder](https://github.com/dinkuskit/payments/blob/v0.6.0/src/registry/status.ts)
+- [Setup screen and recovery wording](https://github.com/dinkuskit/payments/blob/v0.6.0/src/registry/setup.ts)
+- [Store TEST readiness agreement](https://github.com/dinkuskit/payments/blob/v0.6.0/docs/store-test-readiness.md)
 - [Commerce acknowledgement conditions](https://github.com/dinkuskit/commerce/blob/7b9923d8dfd3bc83513efe5ac80cff0bd6656e12/src/features/checkout/wake.ts)
 - [Commerce retryable Orders handoff](https://github.com/dinkuskit/commerce/blob/7b9923d8dfd3bc83513efe5ac80cff0bd6656e12/src/features/checkout/paid-orders.ts)
 - [Current stable Payments Registry release](https://registry.emdashcms.com/xrpc/com.emdashcms.experimental.aggregator.getLatestRelease?did=did:plc:ekk4pjmkh3k3ql2kfoex3qt4&package=dinkus-payments)

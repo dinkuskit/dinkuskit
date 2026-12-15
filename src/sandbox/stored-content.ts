@@ -10,8 +10,13 @@ export const CONTENT_UNAVAILABLE_DESCRIPTION = 'The DinkusKit website is being p
 export const CONTENT_UNAVAILABLE_HEADING = 'Content is not available yet.';
 export const CONTENT_UNAVAILABLE_MESSAGE = 'Please try again later.';
 
+// Only the storefront fields are required on the block; the others were added
+// later as optional fields, so a block saved before them uses the engine copy.
 const SCENARIO_FIELDS: Record<ScenarioId, { label: string; blurb: string }> = {
   'storefront-triad': { label: 'storefront_label', blurb: 'storefront_blurb' },
+  'books-reconciliation': { label: 'books_label', blurb: 'books_blurb' },
+  'payments-payable': { label: 'payments_label', blurb: 'payments_blurb' },
+  'inventory-reservation': { label: 'inventory_label', blurb: 'inventory_blurb' },
 };
 
 // Reject ASCII control characters anywhere in the raw URL (including tabs and
@@ -48,7 +53,7 @@ export type SimulatorIntro = {
   show: boolean;
   eyebrow: string;
   scenarioLabel: string;
-  items: Array<{ id: ScenarioId; label: string; blurb: string }>;
+  items: Array<{ id: ScenarioId; label: string; blurb: string; href: string; active: boolean }>;
   activeBlurb: string;
   backLabel: string;
   backHref: string;
@@ -141,23 +146,26 @@ export function startAccountView(value: object | null | undefined, signedInAs: s
   };
 }
 
-// Scenario label and blurb fall back to the engine catalog when the block
-// omits them. The back link follows the hardened site-path / http(s) rule. A
+// Scenario labels and blurbs fall back to the engine catalog when the block
+// omits them; each scenario gets a 1-click link and the active one is marked. The back link follows the hardened site-path / http(s) rule. A
 // missing block hides the intro; the simulator section still draws the run the
 // page computed.
 export function simulatorIntro(value: object | null | undefined, scenario: ScenarioId | null | undefined): SimulatorIntro {
   const block = asRecord(value);
+  const activeId = scenario ? SCENARIOS.find((item) => item.id === scenario)?.id ?? SCENARIOS[0].id : undefined;
   const items = SCENARIOS.map((item) => {
     const fields = SCENARIO_FIELDS[item.id];
     return {
       id: item.id,
       label: cmsText(block[fields.label]) || item.title,
       blurb: cmsText(block[fields.blurb]) || item.blurb,
+      href: `/sandbox?scenario=${item.id}`,
+      active: item.id === activeId,
     };
   });
   const backLabel = cmsText(block.back_label);
   const backHref = safeSiteOrHttpUrl(block.back_href);
-  const active = scenario ? items.find((item) => item.id === scenario) ?? items[0] : undefined;
+  const active = items.find((item) => item.active);
   return {
     show: value != null && scenario != null,
     eyebrow: cmsText(block.eyebrow),

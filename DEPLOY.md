@@ -398,8 +398,9 @@ that its words, steps and their order are edited in the admin like any page.
 
 `/sandbox` ("Simulate a Dinkus Run") is the `pages` entry `sandbox`: its
 title, introduction and scenario details are the Sandbox simulator block, and
-code only runs the disposable Storefront order workflow simulation that block
-draws around. The Start
+code only runs the disposable simulation that block draws around: the
+Storefront order workflow, Books settlement reconciliation, Payments test
+intent, or Inventory reservation cycle, picked with `?scenario=`. The Start
 page's optional sandbox link is the `sandbox_label` on its Account buttons
 block. A database that finished setup before the page existed gets both
 once, right after the deploy that carries the `/sandbox` code:
@@ -433,6 +434,15 @@ empty on the existing Start page, so `/start` has no sandbox link yet. In
 optional sandbox label to `Simulate a Dinkus Run`, and press Publish.
 Until the editor sets it, `/start` simply omits the link. Until the page
 is published, `/sandbox` answers HTTP 503 "Content is not available yet".
+
+A database that already has the Storefront-only `/sandbox` page runs the
+same command once after the deploy that adds the Books, Payments and
+Inventory runs. It adds the optional `books_label`, `books_blurb`,
+`payments_label`, `payments_blurb`, `inventory_label` and `inventory_blurb`
+fields to the existing Sandbox simulator block type and prints "Kept
+existing page sandbox": the published page keeps its wording, and the three
+new runs show the engine's built-in labels until an editor fills those
+fields in the admin and publishes.
 
 ## Add a footer link (existing website database)
 

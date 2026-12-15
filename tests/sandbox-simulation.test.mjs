@@ -12,6 +12,7 @@ import {
   parseScenario,
   rejectSandboxSession,
   rejectSimulation,
+  replayStock,
   resetSandboxSession,
   simulateScenario,
   startSandboxScenario,
@@ -193,8 +194,8 @@ function queryFakeElementAll(rootElement, selector) {
   return found;
 }
 
-function bootSandboxDom() {
-  const simulation = simulateScenario('storefront-triad');
+function bootSandboxDom(scenario = 'storefront-triad') {
+  const simulation = simulateScenario(scenario);
   const approvedStep = approveSimulation(simulation).trace.at(-1);
   const rejectedStep = rejectSimulation(simulation).trace.at(-1);
 
@@ -264,9 +265,9 @@ function bootSandboxDom() {
   return { root, surface, heading, content, traceList, gate, statusText, statusSuffix, actions, approve, reject, reset, restart, restartWrap, emptyNote, simulation, approvedStep, rejectedStep };
 }
 
-test('storefront order workflow: single scenario with order total == test capture and voided test USPS label', () => {
-  assert.equal(SCENARIOS.length, 1, 'only the Storefront order workflow scenario is offered');
-  assert.equal(SCENARIOS[0].id, 'storefront-triad');
+test('storefront order workflow: order total == test capture and voided test USPS label', () => {
+  assert.deepEqual(SCENARIOS.map((item) => item.id), ['storefront-triad', 'books-reconciliation', 'payments-payable', 'inventory-reservation']);
+  assert.equal(SCENARIOS[0].id, 'storefront-triad', 'the Storefront order workflow stays the default first run');
 
   const simulation = simulateScenario('storefront-triad');
   assert.equal(simulation.scenario, 'storefront-triad');
@@ -388,13 +389,20 @@ test('session lifecycle: start, approve or reject, then reset restores empty', (
   assert.deepEqual(rejectSandboxSession(empty), empty);
 });
 
-test('simulation is deterministic and deferred scenarios fall back to storefront-triad', () => {
-  assert.deepEqual(simulateScenario('storefront-triad'), simulateScenario('storefront-triad'));
-  assert.equal(parseScenario('storefront-triad'), 'storefront-triad');
-  assert.equal(parseScenario('books-reconciliation'), 'storefront-triad');
-  assert.equal(parseScenario('inventory-payables'), 'storefront-triad');
+test('simulation is deterministic and unknown or retired scenarios fall back to storefront-triad', () => {
+  for (const { id } of SCENARIOS) {
+    assert.deepEqual(simulateScenario(id), simulateScenario(id), `${id} is deterministic`);
+    assert.equal(parseScenario(id), id);
+    assert.equal(parseScenario(`  ${id}  `), id, 'surrounding whitespace is ignored');
+  }
+  assert.equal(parseScenario('inventory-payables'), 'storefront-triad', 'the retired combined id falls back');
+  assert.equal(parseScenario('BOOKS-RECONCILIATION'), 'storefront-triad', 'ids are exact');
   assert.equal(parseScenario(null), 'storefront-triad');
+  assert.equal(parseScenario(undefined), 'storefront-triad');
+  assert.equal(parseScenario(''), 'storefront-triad');
   assert.equal(parseScenario('unknown'), 'storefront-triad');
+  assert.equal(parseScenario('__proto__'), 'storefront-triad');
+  assert.equal(parseScenario('constructor'), 'storefront-triad');
 });
 
 test('engine performs zero network calls and never mutates a live store', () => {
@@ -408,17 +416,19 @@ test('engine performs zero network calls and never mutates a live store', () => 
   globalThis.fetch = sabotage;
   if (originalWebSocket) globalThis.WebSocket = sabotage;
   try {
-    const simulation = simulateScenario('storefront-triad');
-    assert.equal(simulation.gate, 'WAITING_FOR_HUMAN');
-    assert.equal(simulation.committed, false);
-    assert.ok(verifySimulation(simulation));
-    assert.ok(JSON.stringify(simulation).includes('sandbox-'), 'engine only uses sandbox fixture ids');
-    const approved = approveSimulation(simulation);
-    assert.equal(approved.committed, true);
-    assert.ok(verifySimulation(approved));
-    assert.equal(simulation.committed, false, 'approval does not mutate the dry-run preview');
-    const session = startSandboxScenario(createSandboxSession(), 'storefront-triad');
-    assert.equal(session.simulation.committed, false);
+    for (const { id } of SCENARIOS) {
+      const simulation = simulateScenario(id);
+      assert.equal(simulation.gate, 'WAITING_FOR_HUMAN', id);
+      assert.equal(simulation.committed, false, id);
+      assert.ok(verifySimulation(simulation), id);
+      assert.ok(JSON.stringify(simulation.data).includes('sandbox-'), `${id} only uses sandbox fixture ids`);
+      const approved = approveSimulation(simulation);
+      assert.equal(approved.committed, true, id);
+      assert.ok(verifySimulation(approved), id);
+      assert.equal(simulation.committed, false, `${id}: approval does not mutate the dry-run preview`);
+      const session = startSandboxScenario(createSandboxSession(), id);
+      assert.equal(session.simulation.committed, false, id);
+    }
     assert.deepEqual(resetSandboxSession(), createSandboxSession());
     assert.deepEqual(simulateScenario('storefront-triad'), simulateScenario('storefront-triad'), 'engine is deterministic with no live state');
   } finally {
@@ -719,4 +729,297 @@ test('pre-change CMS data still loads: old start_account, missing sandbox page, 
   assert.equal(noBlock.show, false);
   assert.equal(simulatorIntro(minimal, undefined).show, false);
   assert.equal(simulatorIntro(null, null).show, false);
+});
+
+// ---------------------------------------------------------------------------
+// Standalone Books, Payments, and Inventory runs (#119).
+// ---------------------------------------------------------------------------
+
+test('books reconciliation: debits == credits and gross - fees - refunds - net hold movement == payout at the gate', () => {
+  const simulation = simulateScenario('books-reconciliation');
+  assert.equal(simulation.scenario, 'books-reconciliation');
+  assert.equal(simulation.gate, WAITING_FOR_HUMAN);
+  assert.equal(simulation.committed, false, 'the agent draft never posts before approval');
+  assert.deepEqual(simulation.plan.map((step) => step.action), ['import_test_settlement', 'draft_categorization', 'verify_reconciliation']);
+  assert.ok(simulation.plan.every((step) => step.plugin === 'books'), 'books runs standalone');
+  assert.deepEqual(simulation.trace.map((entry) => entry.action), ['import_test_settlement', 'draft_categorization', 'verify_reconciliation', 'await_confirmation']);
+
+  const { data } = simulation;
+  assert.equal(data.settlementId, 'sandbox-settlement-1');
+  assert.equal(data.grossMinor, 8500);
+  assert.equal(data.feesMinor, 337);
+  assert.equal(data.refundsMinor, 500);
+  assert.equal(data.netHoldMovementMinor, 300);
+  assert.equal(data.payoutMinor, 7363);
+  assert.equal(data.grossMinor - data.feesMinor - data.refundsMinor - data.netHoldMovementMinor, data.payoutMinor);
+  assert.equal(data.journal.length, 10);
+  assert.equal(data.debitsMinor, 17000);
+  assert.equal(data.creditsMinor, 17000);
+  assert.equal(data.clearingBalanceMinor, 0);
+  assert.equal(data.balanced, true);
+  assert.equal(data.payoutReconciled, true);
+  for (const line of data.journal) {
+    assert.ok((line.debitMinor === 0) !== (line.creditMinor === 0), `journal line ${line.account} is one-sided`);
+  }
+  assert.deepEqual(simulation.invariants.slice(0, 3), [
+    'sum(debits) (17000) == sum(credits) (17000)',
+    'gross (8500) - fees (337) - refunds (500) - net_hold_movement (300) == payout (7363)',
+    'processor clearing balance (0) == 0',
+  ]);
+  assert.match(simulation.trace[2].detail, /^PASS: /, 'the verification step reports its pass/fail result');
+  assert.ok(verifySimulation(simulation));
+});
+
+test('books verifier fails closed on an unbalanced draft, a payout mismatch, or a stray refund', () => {
+  const baseline = simulateScenario('books-reconciliation');
+
+  const unbalanced = structuredClone(baseline);
+  unbalanced.data.journal[0].debitMinor += 1;
+  assert.equal(verifySimulation(unbalanced), false, 'debits != credits');
+
+  const payoutMismatch = structuredClone(baseline);
+  payoutMismatch.data.payoutMinor -= 1;
+  assert.equal(verifySimulation(payoutMismatch), false, 'payout no longer reconciles');
+
+  const holdMismatch = structuredClone(baseline);
+  holdMismatch.data.netHoldMovementMinor += 1;
+  assert.equal(verifySimulation(holdMismatch), false, 'net hold movement drifts');
+
+  // Balanced overall but the clearing account no longer nets to zero.
+  const clearingDrift = structuredClone(baseline);
+  clearingDrift.data.journal[0].account = 'Suspense';
+  clearingDrift.data.journal.push({ account: 'Processor clearing', debitMinor: 0, creditMinor: 0, memo: 'noop' });
+  assert.equal(verifySimulation(clearingDrift), false, 'clearing balance != 0');
+
+  const fakeFlag = structuredClone(baseline);
+  fakeFlag.data.feesMinor += 1;
+  fakeFlag.data.balanced = true;
+  fakeFlag.data.payoutReconciled = true;
+  assert.equal(verifySimulation(fakeFlag), false, 'flags cannot override recomputed totals');
+
+  const orphanRefund = structuredClone(baseline);
+  orphanRefund.data.refunds[0].chargeId = 'sandbox-charge-404';
+  assert.equal(verifySimulation(orphanRefund), false, 'refund must point at a charge in the window');
+
+  const liveSettlement = structuredClone(baseline);
+  liveSettlement.data.settlementId = 'po_live_1';
+  assert.equal(verifySimulation(liveSettlement), false, 'non-sandbox settlement ids fail closed');
+
+  const negativeLine = structuredClone(baseline);
+  negativeLine.data.journal[0].debitMinor = -1;
+  assert.equal(verifySimulation(negativeLine), false, 'negative journal amounts fail closed');
+});
+
+test('payments test intent: captured + released == authorized and no hold is left open', () => {
+  const simulation = simulateScenario('payments-payable');
+  assert.equal(simulation.scenario, 'payments-payable');
+  assert.ok(simulation.plan.every((step) => step.plugin === 'payments'), 'payments runs standalone');
+  assert.deepEqual(simulation.trace.map((entry) => entry.action), ['create_test_intent', 'authorize_test_hold', 'capture_test_partial', 'release_test_remainder', 'await_confirmation']);
+  const { data } = simulation;
+  assert.equal(data.intentId, 'sandbox-intent-1');
+  assert.equal(data.amountMinor, 4200);
+  assert.equal(data.authorizedMinor, 4200);
+  assert.equal(data.capturedMinor, 3000);
+  assert.equal(data.releasedMinor, 1200);
+  assert.equal(data.outstandingHoldMinor, 0);
+  assert.equal(data.settled, true);
+  assert.ok(simulation.invariants.includes('captured (3000) + released (1200) == authorized (4200)'));
+  assert.ok(verifySimulation(simulation));
+
+  const overCapture = structuredClone(simulation);
+  overCapture.data.capturedMinor = 5000;
+  overCapture.data.releasedMinor = -800;
+  assert.equal(verifySimulation(overCapture), false, 'cannot capture more than authorized');
+
+  const openHold = structuredClone(simulation);
+  openHold.data.releasedMinor = 1000;
+  openHold.data.outstandingHoldMinor = 200;
+  assert.equal(verifySimulation(openHold), false, 'an open test hold fails the run');
+
+  const leaked = structuredClone(simulation);
+  leaked.data.releasedMinor = 1100;
+  assert.equal(verifySimulation(leaked), false, 'every authorized cent is captured or released');
+
+  const authDrift = structuredClone(simulation);
+  authDrift.data.authorizedMinor = 4300;
+  authDrift.data.releasedMinor = 1300;
+  assert.equal(verifySimulation(authDrift), false, 'authorization equals the intent amount');
+
+  const liveIntent = structuredClone(simulation);
+  liveIntent.data.intentId = 'pi_live_1';
+  assert.equal(verifySimulation(liveIntent), false, 'non-sandbox intent ids fail closed');
+});
+
+test('inventory reservation cycle: available == on hand - reserved after every movement', () => {
+  const simulation = simulateScenario('inventory-reservation');
+  assert.equal(simulation.scenario, 'inventory-reservation');
+  assert.ok(simulation.plan.every((step) => step.plugin === 'inventory'), 'inventory runs standalone');
+  assert.deepEqual(simulation.trace.map((entry) => entry.action), ['reserve_stock', 'release_reservation', 'fulfil_reservation', 'adjust_stock', 'await_confirmation']);
+  const { data } = simulation;
+  assert.equal(data.sku, 'sandbox-mug');
+  assert.equal(data.startingOnHand, 10);
+  assert.deepEqual(data.snapshots, [
+    { onHand: 10, reserved: 3, available: 7 },
+    { onHand: 10, reserved: 2, available: 8 },
+    { onHand: 8, reserved: 0, available: 8 },
+    { onHand: 7, reserved: 0, available: 7 },
+  ]);
+  assert.deepEqual(data.final, { onHand: 7, reserved: 0, available: 7 });
+  assert.equal(data.fulfilled, 2);
+  assert.equal(data.adjustmentTotal, -1);
+  assert.ok(simulation.invariants.includes('starting on hand (10) - fulfilled (2) + adjustments (-1) == final on hand (7)'));
+  assert.ok(verifySimulation(simulation));
+
+  const drifted = structuredClone(simulation);
+  drifted.data.snapshots[1].available = 9;
+  assert.equal(verifySimulation(drifted), false, 'a stored snapshot that drifts from the replay fails');
+
+  const leftReserved = structuredClone(simulation);
+  leftReserved.data.movements[2].quantity = 1;
+  assert.equal(verifySimulation(leftReserved), false, 'a reservation left open fails the cycle');
+
+  const oversold = structuredClone(simulation);
+  oversold.data.movements[0].quantity = 11;
+  assert.equal(verifySimulation(oversold), false, 'cannot reserve more than is available');
+
+  const finalLie = structuredClone(simulation);
+  finalLie.data.final.onHand = 8;
+  assert.equal(verifySimulation(finalLie), false, 'final on hand must match the replay');
+});
+
+test('replayStock rejects impossible movements and keeps every snapshot non-negative', () => {
+  assert.deepEqual(replayStock(5, []), []);
+  assert.deepEqual(replayStock(5, [{ kind: 'reserve', quantity: 5, reason: '' }]), [{ onHand: 5, reserved: 5, available: 0 }]);
+  assert.equal(replayStock(5, [{ kind: 'reserve', quantity: 6, reason: '' }]), null, 'over-reserve');
+  assert.equal(replayStock(5, [{ kind: 'release', quantity: 1, reason: '' }]), null, 'release without a reservation');
+  assert.equal(replayStock(5, [{ kind: 'fulfil', quantity: 1, reason: '' }]), null, 'fulfil without a reservation');
+  assert.equal(replayStock(5, [{ kind: 'adjust', quantity: -6, reason: '' }]), null, 'adjust below zero');
+  assert.equal(replayStock(5, [{ kind: 'reserve', quantity: 3, reason: '' }, { kind: 'adjust', quantity: -3, reason: '' }]), null, 'adjust below reserved');
+  assert.equal(replayStock(5, [{ kind: 'reserve', quantity: 0, reason: '' }]), null, 'zero-quantity reserve');
+  assert.equal(replayStock(5, [{ kind: 'reserve', quantity: 1.5, reason: '' }]), null, 'fractional quantity');
+  assert.equal(replayStock(-1, []), null, 'negative starting stock');
+  assert.equal(replayStock(5, [{ kind: 'teleport', quantity: 1, reason: '' }]), null, 'unknown movement kind');
+});
+
+test('every run holds at WAITING_FOR_HUMAN, approves or rejects once, and names its own commit', () => {
+  for (const { id } of SCENARIOS) {
+    const dryRun = simulateScenario(id);
+    const steps = dryRun.trace.length;
+    assert.equal(dryRun.gate, WAITING_FOR_HUMAN, id);
+    assert.equal(dryRun.trace.at(-1).action, 'await_confirmation', id);
+
+    const approved = approveSimulation(dryRun);
+    assert.equal(approved.gate, 'approved', id);
+    assert.equal(approved.committed, true, id);
+    assert.equal(approved.trace.length, steps + 1, id);
+    assert.equal(approved.trace.at(-1).action, 'commit_simulation', id);
+    assert.match(approved.trace.at(-1).detail, /in memory only\.$/, `${id}: commit stays in memory`);
+    assert.ok(verifySimulation(approved), id);
+    assert.equal(rejectSimulation(approved).gate, 'approved', `${id}: gate is one-shot`);
+
+    const rejected = rejectSimulation(dryRun);
+    assert.equal(rejected.gate, 'rejected', id);
+    assert.equal(rejected.committed, false, id);
+    assert.equal(rejected.trace.at(-1).action, 'reject_simulation', id);
+    assert.ok(verifySimulation(rejected), id);
+    assert.equal(approveSimulation(rejected).gate, 'rejected', `${id}: gate is one-shot`);
+
+    // Approval claimed without passing through the gate fails closed.
+    const skippedGate = structuredClone(approved);
+    skippedGate.trace.splice(-2, 1);
+    skippedGate.trace.forEach((entry, index) => { entry.step = index + 1; });
+    assert.equal(verifySimulation(skippedGate), false, `${id}: commit must follow await_confirmation`);
+
+    const session = startSandboxScenario(createSandboxSession(), id);
+    assert.equal(session.scenario, id);
+    assert.equal(approveSandboxSession(session).status, 'approved', id);
+    assert.equal(rejectSandboxSession(session).status, 'rejected', id);
+  }
+  const details = SCENARIOS.map(({ id }) => approveSimulation(simulateScenario(id)).trace.at(-1).detail);
+  assert.equal(new Set(details).size, SCENARIOS.length, 'each run describes its own commit');
+  assert.match(details[1], /sandbox-settlement-1/);
+  assert.match(details[2], /sandbox-intent-1/);
+  assert.match(details[3], /sandbox-reservation-1/);
+});
+
+test('verifySimulation rejects an unknown scenario id or an empty plan', () => {
+  const unknown = { ...structuredClone(simulateScenario('payments-payable')), scenario: 'payouts-live' };
+  assert.equal(verifySimulation(unknown), false);
+  const mislabeled = { ...structuredClone(simulateScenario('payments-payable')), scenario: 'books-reconciliation' };
+  assert.equal(verifySimulation(mislabeled), false, 'payments data under the books id fails closed');
+  const noPlan = { ...structuredClone(simulateScenario('inventory-reservation')), plan: [] };
+  assert.equal(verifySimulation(noPlan), false);
+});
+
+test('gate UI script drives approve, reject, reset, and restart for every run', () => {
+  for (const { id } of SCENARIOS) {
+    const approvedDom = bootSandboxDom(id);
+    const steps = approvedDom.simulation.trace.length;
+    assert.equal(approvedDom.traceList.children.length, steps, id);
+    approvedDom.approve.click();
+    assert.equal(approvedDom.surface.dataset.sandboxStatus, 'approved', id);
+    assert.equal(approvedDom.traceList.children.length, steps + 1, id);
+    assert.equal(approvedDom.traceList.children.at(-1).textContent, `sandbox: commit_simulation - ${approvedDom.approvedStep.detail}`, id);
+    approvedDom.reset.click();
+    assert.equal(approvedDom.surface.dataset.sandboxStatus, 'empty', id);
+    assert.equal(approvedDom.traceList.children.length, steps, `${id}: reset drops the decision step`);
+    approvedDom.restart.click();
+    assert.equal(approvedDom.surface.dataset.sandboxStatus, 'WAITING_FOR_HUMAN', id);
+
+    const rejectedDom = bootSandboxDom(id);
+    rejectedDom.reject.click();
+    assert.equal(rejectedDom.surface.dataset.sandboxStatus, 'rejected', id);
+    assert.equal(rejectedDom.traceList.children.at(-1).textContent, `sandbox: reject_simulation - ${rejectedDom.rejectedStep.detail}`, id);
+  }
+});
+
+test('scenario picker: CMS labels with engine fallback, 1-click links, and one active run', () => {
+  const sandboxType = seed.blockTypes.find((type) => type.slug === 'sandbox_simulator');
+  const fields = sandboxType.versions.find((version) => version.version === sandboxType.currentVersion).fields;
+  for (const slug of ['books_label', 'books_blurb', 'payments_label', 'payments_blurb', 'inventory_label', 'inventory_blurb']) {
+    const field = fields.find((entry) => entry.slug === slug);
+    assert.ok(field, `seed adds ${slug}`);
+    assert.ok(!field.required, `${slug} stays optional so a stored Storefront-only block remains valid`);
+  }
+  for (const slug of ['storefront_label', 'storefront_blurb', 'back_label', 'back_href']) {
+    assert.equal(fields.find((entry) => entry.slug === slug).required, true, `${slug} keeps its original required flag`);
+  }
+
+  const seededBlock = seed.content.pages.find((page) => page.slug === 'sandbox').data.layout.find((block) => block._type === 'sandbox_simulator');
+  for (const { id } of SCENARIOS) {
+    const intro = simulatorIntro(seededBlock, id);
+    assert.deepEqual(intro.items.map((item) => item.href), SCENARIOS.map((item) => `/sandbox?scenario=${item.id}`));
+    assert.deepEqual(intro.items.filter((item) => item.active).map((item) => item.id), [id], `${id} is the only active run`);
+    assert.equal(intro.scenarioLabel, intro.items.find((item) => item.id === id).label);
+    assert.equal(intro.activeBlurb, intro.items.find((item) => item.id === id).blurb);
+  }
+  const seededIntro = simulatorIntro(seededBlock, 'books-reconciliation');
+  assert.equal(seededIntro.scenarioLabel, seededBlock.books_label, 'the seeded block supplies the Books label');
+  assert.equal(seededIntro.activeBlurb, seededBlock.books_blurb);
+
+  // A block stored by the Storefront-only release has none of the new fields:
+  // the new runs use the engine copy and the stored Storefront copy is kept.
+  const storefrontOnly = {
+    _type: 'sandbox_simulator',
+    _version: 1,
+    _key: 'sandbox-0',
+    eyebrow: 'First use = first win',
+    storefront_label: 'Custom storefront run',
+    storefront_blurb: 'Custom storefront blurb.',
+    back_label: 'Back to getting started',
+    back_href: '/start',
+  };
+  const legacyIntro = simulatorIntro(storefrontOnly, 'inventory-reservation');
+  assert.deepEqual(legacyIntro.items.map((item) => item.label), ['Custom storefront run', ...SCENARIOS.slice(1).map((item) => item.title)]);
+  assert.equal(legacyIntro.scenarioLabel, SCENARIOS[3].title);
+  assert.equal(legacyIntro.activeBlurb, SCENARIOS[3].blurb);
+
+  const hostile = simulatorIntro({ ...storefrontOnly, books_label: { html: '<b>x</b>' }, payments_label: '   ', inventory_blurb: 7 }, 'payments-payable');
+  assert.equal(hostile.items[1].label, SCENARIOS[1].title, 'non-text label falls back');
+  assert.equal(hostile.scenarioLabel, SCENARIOS[2].title, 'blank label falls back');
+  assert.equal(hostile.items[3].blurb, SCENARIOS[3].blurb, 'non-text blurb falls back');
+
+  const noScenario = simulatorIntro(seededBlock, undefined);
+  assert.equal(noScenario.show, false);
+  assert.equal(noScenario.items.some((item) => item.active), false);
 });

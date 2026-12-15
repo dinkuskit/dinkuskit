@@ -331,7 +331,7 @@
       "slug": "sandbox_simulator",
       "label": "Sandbox simulator",
       "category": "Sandbox page",
-      "description": "The Storefront order workflow copy and disposable simulator. Code draws the simulation; editors own these labels.",
+      "description": "The sandbox scenario copy and disposable simulator. Code draws the simulation; editors own these labels.",
       "currentVersion": 1,
       "versions": [
         {
@@ -353,6 +353,36 @@
               "label": "Storefront workflow description",
               "type": "text",
               "required": true
+            },
+            {
+              "slug": "books_label",
+              "label": "Books reconciliation label",
+              "type": "string"
+            },
+            {
+              "slug": "books_blurb",
+              "label": "Books reconciliation description",
+              "type": "text"
+            },
+            {
+              "slug": "payments_label",
+              "label": "Payments intent label",
+              "type": "string"
+            },
+            {
+              "slug": "payments_blurb",
+              "label": "Payments intent description",
+              "type": "text"
+            },
+            {
+              "slug": "inventory_label",
+              "label": "Inventory reservation label",
+              "type": "string"
+            },
+            {
+              "slug": "inventory_blurb",
+              "label": "Inventory reservation description",
+              "type": "text"
             },
             {
               "slug": "back_label",
@@ -900,7 +930,7 @@
         "status": "published",
         "data": {
           "title": "Simulate a Dinkus Run",
-          "description": "One click plays a full storefront order workflow with disposable test data. Nothing touches your live stores, your processor, or your carrier accounts.",
+          "description": "One click plays a full run with disposable test data: a storefront order, a Books settlement reconciliation, a Payments test intent, or an Inventory reservation cycle. Nothing touches your live stores, your processor, your books, or your carrier accounts.",
           "layout": [
             {
               "_type": "sandbox_simulator",
@@ -909,6 +939,12 @@
               "eyebrow": "First use = first win",
               "storefront_label": "Storefront order workflow",
               "storefront_blurb": "Customer order, test payment capture, and a voided test USPS shipping label across Commerce, Payments, and Ship.",
+              "books_label": "Books settlement reconciliation",
+              "books_blurb": "A test processor settlement window, a supervised agent draft of the journal, and pass/fail balance and payout checks before anything posts.",
+              "payments_label": "Payments test intent",
+              "payments_blurb": "A sandboxed payment intent is authorized, partly captured, and the rest of the hold released, with every cent accounted for.",
+              "inventory_label": "Inventory reservation cycle",
+              "inventory_blurb": "Reserve, release, fulfil, and a cycle-count adjustment on a test SKU, checking that available stock never drifts from on hand minus reserved.",
               "back_label": "Back to getting started",
               "back_href": "/start"
             }

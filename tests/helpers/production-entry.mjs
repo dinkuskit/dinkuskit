@@ -127,5 +127,7 @@ export async function startProductionEntry({ persistTo, from, shipSandboxRegistr
   /** POST /api/store-passes with a store key. */
   runtime.trade = async (key, siteId, scope, audience, extra = {}) =>
     read(await post('/api/store-passes', { site_id: siteId, scope, audience, ...extra }, { authorization: `Bearer ${key}` }));
+  /** POST /api/store-keys/cancel, as a plugin's uninstall sends it. */
+  runtime.cancel = async (key, siteId) => read(await post('/api/store-keys/cancel', { site_id: siteId }, { authorization: `Bearer ${key}` }));
   return runtime;
 }

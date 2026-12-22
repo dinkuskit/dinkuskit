@@ -167,6 +167,68 @@ test('a stale, replaced, cut-off or disconnected Ship connection gets no key and
   });
 });
 
+test('Finish setup refused after its own approval returns nothing, cannot be picked up later, and takes back only the grant it made', async t => {
+  await withPersist('dk-ship-finish-', async (persistTo, live) => {
+    const runtime = live.runtime = await startProductionEntry({ persistTo });
+    const site = 'https://finish-refused.example.test', owner = await runtime.signIn('finish-refused-owner@example.test');
+    const connect = async service => {
+      const c = await runtime.start(service, site); assert.equal(await c.approve(owner), c.callback);
+      const picked = await c.pickUp(); assert.equal(picked.status, 200); return { siteId: c.siteId, key: picked.body.store_key };
+    };
+    const { siteId } = await connect('commerce');
+    const paymentsGrant = async () => (await stored(runtime)).grants.filter(row => row.service === 'payments').map(row => row.revoked);
+    /**
+     * Payments' Finish setup, with the owner's Disconnect of Commerce landing after its approval and before
+     * its pickup. Both happen inside one request, so a local D1 trigger writes that Disconnect's rows
+     * (disconnectPlugin in src/account/store-passes.ts) as the approval commits, and notes the grant it saw.
+     */
+    await runtime.rows('CREATE TABLE synthetic_seen (connection_id TEXT, payments_on INTEGER)');
+    const refusedFinish = async () => {
+      const c = await runtime.start('payments', site);
+      await runtime.rows(`CREATE TRIGGER synthetic_disconnect AFTER UPDATE OF status ON dinkuskit_store_connection
+        WHEN NEW.connection_id = '${c.id}' AND NEW.status = 'approved' BEGIN
+          INSERT INTO synthetic_seen SELECT NEW.connection_id, COUNT(*) FROM dinkuskit_service_grant WHERE site_id = '${siteId}' AND service = 'payments' AND revoked = 0;
+          DELETE FROM dinkuskit_plugin_key WHERE site_id = '${siteId}' AND plugin = 'commerce';
+          INSERT INTO dinkuskit_plugin_disconnect VALUES ('${siteId}', 'commerce', unixepoch());
+        END`);
+      const answer = await c.finish();
+      await runtime.rows('DROP TRIGGER synthetic_disconnect');
+      assert.deepEqual(answer, refused(409, 'connect_commerce_first'), 'no key and no pass in the answer');
+      assert.deepEqual(await runtime.rows('SELECT payments_on FROM synthetic_seen WHERE connection_id = ?', c.id), [{ payments_on: 1 }], 'it had been approved, with Payments on');
+      assert.deepEqual(await runtime.rows('SELECT status, redeemed_at FROM dinkuskit_store_connection WHERE connection_id = ?', c.id), [{ status: 'denied', redeemed_at: null }]);
+      assert.deepEqual((await stored(runtime)).keys, []);
+      return c;
+    };
+    /** Once Commerce is back, neither route brings the refused attempt back to life. */
+    const staysRefused = async c => {
+      await connect('commerce'); const before = await stored(runtime);
+      assert.deepEqual(await c.pickUp(), refused(400, 'access_denied')); assert.deepEqual(await c.finish(), refused(400, 'not_pending'));
+      return assertNothingWritten(runtime, before, 'later pickup');
+    };
+
+    assert.deepEqual(await paymentsGrant(), []);
+    const first = await refusedFinish();
+    assert.deepEqual(await paymentsGrant(), [], 'the grant this attempt made is gone');
+    t.diagnostic('Finish setup, Commerce disconnected after its approval -> 409 connect_commerce_first; keysReturned=0 passesIssued=0 keysWritten=0');
+    t.diagnostic('no Payments grant before; paymentsGrants: 1 at approval -> 0 after the refusal');
+    t.diagnostic(`Commerce reconnected, refused attempt picked up -> 400 access_denied, finished again -> 400 not_pending; ${await staysRefused(first)}`);
+
+    // Payments connected with the owner's Approve, then uninstalled: its key goes, the owner's grant stays.
+    const { key } = await connect('payments');
+    assert.deepEqual(await runtime.cancel(key, siteId), { status: 200, body: { cancelled: true } });
+    assert.deepEqual(await paymentsGrant(), [0]);
+    const second = await refusedFinish();
+    assert.deepEqual(await paymentsGrant(), [0], 'the grant the owner gave is kept');
+    t.diagnostic('same refusal over a grant the owner already gave -> 409 connect_commerce_first; paymentsGrants: 1 before -> 1 after');
+    t.diagnostic(`Commerce reconnected, refused attempt picked up -> 400 access_denied, finished again -> 400 not_pending; ${await staysRefused(second)}`);
+
+    // With nothing in the way, a fresh Finish setup works, so the refusals above are the Disconnect's.
+    const joined = await (await runtime.start('payments', site)).finish(); assert.equal(joined.status, 200);
+    assert.equal((await runtime.trade(joined.body.store_key, siteId, 'payments:checkout', 'dinkus-payments')).status, 200);
+    t.diagnostic('fresh Finish setup with Commerce connected -> 200, its key trades for payments:checkout');
+  });
+});
+
 test('stores connected before this change keep their keys, grants and settings, and Ship\'s key gains ship:orders with no reconnect', async t => {
   await withPersist('dk-ship-upgrade-', async (persistTo, live) => {
     // The rows the Worker before this change leaves behind; its schema, 16, is still the current one.

@@ -6,7 +6,7 @@ as this deploys, with no reconnect.
 
 Source under test: `src/` at `ef0d1a7817ed4b3ac01221bb497167ee8853452a`, built with
 `npm run build`. The earlier build is `44543e599e131dac248ae33c9dcd0fa4eaf2f4ef`, the commit
-this change started from. The commit that adds this file changes no `src/` file.
+this change started from. The proof commits change no `src/` file.
 
 ## How it runs
 
@@ -18,8 +18,9 @@ local Workers runtime. There is no test entry in front of it and no injected tra
 - The store check is the Worker's own `fetch` to the plugin's `store-proof` address.
 
 Synthetic: the stores' and Payments' answers, the mailbox, every name and address, and
-all keys (made at random in each run). Two states are set in D1 directly: an approval
-that ran out, and an operator's cut-off and restore.
+all keys (made at random in each run). Three states are set in D1 directly: an approval
+that ran out, an operator's cut-off and restore, and, for the refused Finish setup below,
+a Disconnect that must land between two writes of one request.
 
 ## Authority, at the write and at the pass
 
@@ -52,6 +53,25 @@ The written counts compare the store, key and grant rows in D1 before and after 
 attempt. `passesIssued` counts answers that carried a pass. A cut-off key can still trade
 for `store:connection`, which only names what is connected and needs no grant; that is
 unchanged.
+
+## Finish setup refused after its own approval
+
+Payments joins with Finish setup, and the owner disconnects Commerce after that attempt's
+approval commits and before its pickup. Both are inside one request, so a trigger in the
+local D1 writes the Disconnect's rows as the approval commits. The Worker is unmodified:
+its own pickup write refuses, and its own cleanup runs.
+
+```
+Finish setup refused after its own approval returns nothing, cannot be picked up later, and takes back only the grant it made
+  Finish setup, Commerce disconnected after its approval -> 409 connect_commerce_first; keysReturned=0 passesIssued=0 keysWritten=0
+  no Payments grant before; paymentsGrants: 1 at approval -> 0 after the refusal
+  Commerce reconnected, refused attempt picked up -> 400 access_denied, finished again -> 400 not_pending; storesWritten=0 keysWritten=0 grantsWritten=0
+  same refusal over a grant the owner already gave -> 409 connect_commerce_first; paymentsGrants: 1 before -> 1 after
+  Commerce reconnected, refused attempt picked up -> 400 access_denied, finished again -> 400 not_pending; storesWritten=0 keysWritten=0 grantsWritten=0
+  fresh Finish setup with Commerce connected -> 200, its key trades for payments:checkout
+```
+
+With the cleanup switched off in the built output, this test fails.
 
 ## Upgrade
 

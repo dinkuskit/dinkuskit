@@ -13196,20 +13196,35 @@
         "store-connect-ship-on-at-setup-126"
       ],
       "domain": "Ship connects without Commerce",
-      "history": [],
+      "history": [
+        {
+          "at": "2026-12-22T16:46:59+00:00",
+          "choice": "Yes. Ship's Connect, stable and beta, may register a new store through the same store check and owner Approve that Commerce's uses; on a store already registered it joins that same store ID, for its owner only. Ship's own key trades for ship:orders as well as ship:admin, and for no payments, commerce or coupons scope. Keys issued before this gain ship:orders without connecting again, because scopes follow the plugin. The isolated Ship sandbox audience stays with Commerce's key. Payments still needs Commerce connected first. A self-hosted pass service lets Ship register only its one configured store.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
       "id": "ship-registers-store-20261222",
       "implementation_ref": null,
       "question": "May the Ship plugin connect a store DinkusKit.com does not know yet, and send orders to hosted Ship with its own key?",
-      "rationale": "Commerce is dropping its DinkusKit.com Connect, so Ship can no longer depend on a Commerce key to exist or to send its orders.",
+      "rationale": "Commerce is dropping its DinkusKit.com Connect, so Ship can no longer depend on a Commerce key to exist or to send its orders. The owner approved this on 22 Dec 2026, explicitly accepting that Ship keys already issued gain ship:orders as soon as this deploys, with no reconnect and no second Approve, although their owners approved the earlier wording.",
       "repair_required": false,
       "review_classifications": [],
       "review_history": [],
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "proposed",
+      "status": "locked",
       "superseded_by": null,
-      "updated_at": "2026-12-22T13:25:57+00:00",
+      "updated_at": "2026-12-22T16:46:59+00:00",
       "verification_ref": null
     }
   ],
@@ -13241,5 +13256,5 @@
   "status": "active",
   "title": "Composed integration",
   "track_id": "gt-join-fc5864820e336b89121904a1d935b7f5",
-  "updated_at": "2026-12-22T13:25:57+00:00"
+  "updated_at": "2026-12-22T16:46:59+00:00"
 }

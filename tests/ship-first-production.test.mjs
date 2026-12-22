@@ -183,6 +183,7 @@ test('Finish setup refused after its own approval returns nothing, cannot be pic
      * (disconnectPlugin in src/account/store-passes.ts) as the approval commits, and notes the grant it saw.
      */
     await runtime.rows('CREATE TABLE synthetic_seen (connection_id TEXT, payments_on INTEGER)');
+    const answers = [], later = []; // every answer the two refused attempts ever got
     const refusedFinish = async () => {
       const c = await runtime.start('payments', site);
       await runtime.rows(`CREATE TRIGGER synthetic_disconnect AFTER UPDATE OF status ON dinkuskit_store_connection
@@ -197,18 +198,20 @@ test('Finish setup refused after its own approval returns nothing, cannot be pic
       assert.deepEqual(await runtime.rows('SELECT payments_on FROM synthetic_seen WHERE connection_id = ?', c.id), [{ payments_on: 1 }], 'it had been approved, with Payments on');
       assert.deepEqual(await runtime.rows('SELECT status, redeemed_at FROM dinkuskit_store_connection WHERE connection_id = ?', c.id), [{ status: 'denied', redeemed_at: null }]);
       assert.deepEqual((await stored(runtime)).keys, []);
+      answers.push(answer);
       return c;
     };
     /** Once Commerce is back, neither route brings the refused attempt back to life. */
     const staysRefused = async c => {
       await connect('commerce'); const before = await stored(runtime);
-      assert.deepEqual(await c.pickUp(), refused(400, 'access_denied')); assert.deepEqual(await c.finish(), refused(400, 'not_pending'));
+      const picked = await c.pickUp(), again = await c.finish(); later.push(picked, again);
+      assert.deepEqual(picked, refused(400, 'access_denied')); assert.deepEqual(again, refused(400, 'not_pending'));
       return assertNothingWritten(runtime, before, 'later pickup');
     };
 
     assert.deepEqual(await paymentsGrant(), []);
-    const first = await refusedFinish();
-    assert.deepEqual(await paymentsGrant(), [], 'the grant this attempt made is gone');
+    const first = await refusedFinish(), afterFirst = await paymentsGrant();
+    assert.deepEqual(afterFirst, [], 'the grant this attempt made is gone');
     t.diagnostic('Finish setup, Commerce disconnected after its approval -> 409 connect_commerce_first; keysReturned=0 passesIssued=0 keysWritten=0');
     t.diagnostic('no Payments grant before; paymentsGrants: 1 at approval -> 0 after the refusal');
     t.diagnostic(`Commerce reconnected, refused attempt picked up -> 400 access_denied, finished again -> 400 not_pending; ${await staysRefused(first)}`);
@@ -217,10 +220,19 @@ test('Finish setup refused after its own approval returns nothing, cannot be pic
     const { key } = await connect('payments');
     assert.deepEqual(await runtime.cancel(key, siteId), { status: 200, body: { cancelled: true } });
     assert.deepEqual(await paymentsGrant(), [0]);
-    const second = await refusedFinish();
-    assert.deepEqual(await paymentsGrant(), [0], 'the grant the owner gave is kept');
+    const second = await refusedFinish(), afterSecond = await paymentsGrant();
+    assert.deepEqual(afterSecond, [0], 'the grant the owner gave is kept');
     t.diagnostic('same refusal over a grant the owner already gave -> 409 connect_commerce_first; paymentsGrants: 1 before -> 1 after');
     t.diagnostic(`Commerce reconnected, refused attempt picked up -> 400 access_denied, finished again -> 400 not_pending; ${await staysRefused(second)}`);
+
+    const all = [...answers, ...later], holding = field => all.filter(answer => field in answer.body).length;
+    const summary = [
+      `returnedKey=${holding('store_key') ? 'REDACTED' : 'none'}`, `passesIssued=${holding('access_token')}`,
+      `laterPickupAfterCommerceReconnect=${later.length === 4 && later.every(answer => answer.status === 400) ? 'refused' : 'ALLOWED'}`,
+      `attemptGrantDeleted=${afterFirst.length === 0}`, `existingGrantPreserved=${afterSecond.length === 1 && afterSecond[0] === 0}`,
+    ].join(' ');
+    assert.equal(summary, 'returnedKey=none passesIssued=0 laterPickupAfterCommerceReconnect=refused attemptGrantDeleted=true existingGrantPreserved=true');
+    t.diagnostic(`both refused attempts -> ${summary}`);
 
     // With nothing in the way, a fresh Finish setup works, so the refusals above are the Disconnect's.
     const joined = await (await runtime.start('payments', site)).finish(); assert.equal(joined.status, 200);

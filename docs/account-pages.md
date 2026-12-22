@@ -24,8 +24,9 @@ Top to bottom:
    - waiting for approval: approval comes by email, and a store can connect
      after that;
    - not approved: the business cannot connect a store;
-   - approved with no store: install the DinkusKit Payments plugin in the
-     EmDash store, open its setup page and press Connect;
+   - approved with no store: install the DinkusKit Commerce plugin in the
+     EmDash store, open Commerce Settings and press Connect, or press Connect
+     in the Ship plugin to use Ship without Commerce;
    - store connected: the addresses of stores that still have a service
      turned on, and **Set up your store**, which opens `/account/sites`;
    - staff (not the owner): what they can do, in plain words.
@@ -51,7 +52,7 @@ The heading is "Your stores" and the page names the business. It lists a
 store only while that store still has a service turned on. With no store
 connected, it says to install the DinkusKit Commerce plugin in the EmDash
 store, open Commerce Settings and press Connect, then do the same in Payments
-and Ship. Set up Commerce shows which plugins are connected and the checkout
+and Ship, or to press Connect in the Ship plugin alone. Set up Commerce shows which plugins are connected and the checkout
 settings Commerce reads by itself; there is no store key to make or paste.
 That section is only for those connected stores. Owners see plain-link
 **Plugins · Shipping · Payments** navigation below each store's origin and ID,

@@ -62,9 +62,10 @@ export type RegisteredStoreService = {
   /** Whether approving creates the service's grant. Commerce and Ship only get a key. */
   grants: boolean;
   /**
-   * Whether this Connect may register a store DinkusKit.com does not know yet. Commerce is
-   * the base layer: its Connect checks the store's address and registers it. A Connect
-   * that does not register needs Commerce connected first (store-connect-flow-081).
+   * Whether this Connect may register a store DinkusKit.com does not know yet. Commerce and
+   * Ship each may: the same store check and owner Approve register it
+   * (ship-registers-store-20261222). A Connect that does not register needs Commerce
+   * connected first (store-connect-flow-081).
    */
   registersStore: boolean;
   /** Whether connecting also turns the service on for the store: Ship (store-connect-ship-on-at-setup-126). */
@@ -73,7 +74,7 @@ export type RegisteredStoreService = {
 const keyOnly = (clientId: string, service: 'commerce' | 'ship', page: string) => (installedPluginId: string): RegisteredStoreService => ({
   clientId, service, callbackPath: `/_emdash/admin/plugins/${installedPluginId}/${page}`,
   proofPath: `/_emdash/api/plugins/${installedPluginId}/store-proof`, audience: 'dinkuskit', scope: 'store:key', plugin: service,
-  grants: false, registersStore: service === 'commerce', turnsOn: service === 'ship',
+  grants: false, registersStore: true, turnsOn: service === 'ship',
 });
 /**
  * One entry per installation a client may connect from. Payments has two, stable and
@@ -81,7 +82,7 @@ const keyOnly = (clientId: string, service: 'commerce' | 'ship', page: string) =
  * keeps the callback it started with, and that callback alone picks the proof path its
  * store check reads.
  */
-// Payments, like Ship, needs Commerce connected first (store-connect-flow-081).
+// Payments needs Commerce connected first (store-connect-flow-081).
 export const REGISTERED_STORE_SERVICES: readonly RegisteredStoreService[] = [
   { clientId: INVENTORY_CLIENT_ID, service: INVENTORY_SERVICE, callbackPath: INVENTORY_CALLBACK_PATH, proofPath: INVENTORY_PROOF_PATH, audience: 'inventory', scope: INVENTORY_SCOPE, plugin: null, grants: true, registersStore: true, turnsOn: false },
   { clientId: PAYMENTS_CLIENT_ID, service: PAYMENTS_SERVICE, callbackPath: PAYMENTS_CALLBACK_PATH, proofPath: PAYMENTS_PROOF_PATH, audience: 'dinkus-payments', scope: PAYMENTS_SCOPE, plugin: 'payments', grants: true, registersStore: false, turnsOn: false },
@@ -130,7 +131,8 @@ export function resolveRegisteredInstallation(
  * while its Payments Connect grant is active; the owner turns Coupons and Ship on and
  * off on DinkusKit.com. Each service verifies its own audience and scope.
  * The Ship plugin in the store admin trades for `ship:admin` under the store's Ship
- * grant; Ship answers its admin routes only for that scope.
+ * grant; Ship answers its admin routes only for that scope. It trades for `ship:orders`
+ * to send the store's orders itself, with or without Commerce connected.
  */
 export type StorePassService = 'payments' | 'coupons' | 'ship';
 export const STORE_PASS_SERVICES: readonly { service: StorePassService; scope: string; audience: string }[] = [
@@ -155,11 +157,14 @@ export const STORE_CONNECTION_PASS = { scope: 'store:connection', audience: 'din
 export const STORE_CONNECTION_PATH = '/api/store-connection';
 /** Passes for DinkusKit.com itself rather than for a hosted service. */
 export const DINKUSKIT_PASSES: readonly { scope: string; audience: string }[] = [COMMERCE_SETTINGS_PASS, STORE_CONNECTION_PASS];
-/** Which passes each plugin's own key may be traded for (store-connect-per-plugin-key-080). */
+/**
+ * Which passes each plugin's own key may be traded for (store-connect-per-plugin-key-080).
+ * Read at every trade, never saved with a key, so a change here reaches keys already issued.
+ */
 export const PLUGIN_KEY_SCOPES: Readonly<Record<KeyedPlugin, readonly string[]>> = {
   commerce: ['payments:checkout', 'ship:orders', COMMERCE_SETTINGS_PASS.scope, STORE_CONNECTION_PASS.scope],
   payments: ['payments:checkout', STORE_CONNECTION_PASS.scope],
-  ship: ['ship:admin', STORE_CONNECTION_PASS.scope],
+  ship: ['ship:admin', 'ship:orders', STORE_CONNECTION_PASS.scope],
 };
 export const OWNER_ENABLED_SERVICES = ['coupons', 'ship'] as const;
 /**

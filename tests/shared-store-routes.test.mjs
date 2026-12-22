@@ -47,7 +47,7 @@ test('shared service routes require separate consent and display processor setup
     const post=async (jar,fields)=>request(runtime,jar,'/account/sites',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:await accountForm(runtime,jar,new URLSearchParams(fields).toString())});
     const trade=(key,scope,audience)=>request(runtime,new Map(),'/api/store-passes',{method:'POST',headers:{authorization:`Bearer ${key}`},body:JSON.stringify({site_id:siteId,scope,audience})});
     const setup=await (await request(runtime,owner,`/account/sites?store=${siteId}&tab=plugins`)).text();
-    assert.match(setup,/Set up Commerce/); assert.match(setup,/press Connect in Commerce first/);
+    assert.match(setup,/Set up Commerce/); assert.match(setup,/press Connect in Commerce first/); assert.match(setup,/Ship can also connect without Commerce/);
     assert.doesNotMatch(setup,/Turn on Ship/,'Ship has no switch: it turns on when it connects (store-connect-ship-on-at-setup-126)');
     assert.match(setup,/Ship: Off. Press Connect or Finish setup in the Ship plugin in EmDash to turn it on./);
     assert.doesNotMatch(setup,/Create store key|Replace key|Store key:|[Pp]aste/,'no store key to make or paste');
@@ -186,7 +186,7 @@ test('Connect to DinkusKit through the routes: Commerce first, a key per plugin,
       const token = await request(runtime,new Map(),'/api/store-connections/token',{method:'POST',body:JSON.stringify({client_id:c.client,connection_id:c.body.connection_id,code_verifier:c.verifier})});
       assert.equal(token.status,200); return { ...c, issued: await token.json() };
     }
-    const early = await start('ship'); assert.deepEqual([early.status, early.body], [409, { error: 'connect_commerce_first' }]);
+    const early = await start('payments'); assert.deepEqual([early.status, early.body], [409, { error: 'connect_commerce_first' }]);
     const commerce = await connect('commerce'); assert.equal(commerce.issued.access_token, undefined); assert.match(commerce.issued.store_key, /^dk_store_/);
     const siteId = commerce.issued.site_id;
     const sites = await (await request(runtime,owner,`/account/sites?store=${siteId}&tab=plugins`)).text();
@@ -227,6 +227,39 @@ test('Connect to DinkusKit through the routes: Commerce first, a key per plugin,
     assert.deepEqual(await (await trade(commerce.issued.store_key,'ship:orders','dinkus-ship')).json(),{error:'service_not_enabled'},'Disconnecting Ship turns Ship off');
     assert.equal((await trade(payments.issued.store_key,'payments:checkout','dinkus-payments')).status,200,'the other plugins keep their keys');
     assert.match(await (await request(runtime,owner,`/account/sites?store=${siteId}&tab=plugins`)).text(),/Ship plugin: not connected/);
+  } finally { await stopRuntime(runtime); }
+});
+
+test('Ship connects a new store through the routes with no Commerce, and Your stores shows it', async () => {
+  const runtime = await startMerchantTestRuntime(); const owner = new Map(), outsider = new Map();
+  try {
+    await signup(runtime,'ship-first-owner@example.test',owner); await signup(runtime,'ship-first-outsider@example.test',outsider);
+    const origin = 'https://ship-first.example.test', client = 'dinkus-ship-emdash', callback = `${origin}/_emdash/admin/plugins/r_ehdlg5cxkb3ffqvr/shipping`;
+    async function start() {
+      const verifier = randomBytes(32).toString('base64url'); const challenge = createHash('sha256').update(verifier).digest('base64url');
+      const response = await request(runtime,new Map(),'/api/store-connections',{method:'POST',body:JSON.stringify({protocol_version:2,client_id:client,service:'ship',site_origin:origin,callback_uri:callback,code_challenge:challenge,code_challenge_method:'S256'})});
+      assert.equal(response.status,200); const body = await response.json();
+      const prove = () => request(runtime,new Map(),'/__proof/receipt',{method:'POST',body:JSON.stringify({version:2,connection_id:body.connection_id,challenge:body.challenge,client_id:client,service:'ship',site_id:body.site_id,site_origin:origin,callback_uri:callback,code_challenge:challenge,expires_at:body.expires_at})});
+      return { body, verifier, prove, path:`/account/connect?connection_id=${body.connection_id}` };
+    }
+    const approve = async (c,jar) => (await request(runtime,jar,c.path,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:await accountForm(runtime,jar,'action=approve')})).headers.get('location');
+    const token = c => request(runtime,new Map(),'/api/store-connections/token',{method:'POST',body:JSON.stringify({client_id:client,connection_id:c.body.connection_id,code_verifier:c.verifier})});
+    const unproven = await start(); assert.notEqual(await approve(unproven,owner),callback,'no store check, no store'); assert.equal((await token(unproven)).status,400);
+    const ship = await start(); await ship.prove(); const twin = await start(); await twin.prove();
+    const page = await (await request(runtime,owner,ship.path)).text();
+    assert.match(page,/sending this store's paid orders to Ship/); assert.match(page,/registers the store's web address with your business/);
+    assert.equal(await approve(ship,owner),callback);
+    const issued = await (await token(ship)).json(); assert.match(issued.store_key,/^dk_store_/); assert.equal(issued.access_token,undefined);
+    const trade = (scope,audience) => request(runtime,new Map(),'/api/store-passes',{method:'POST',headers:{authorization:`Bearer ${issued.store_key}`},body:JSON.stringify({site_id:issued.site_id,scope,audience})});
+    for (const scope of ['ship:admin','ship:orders']) assert.equal((await trade(scope,'dinkus-ship')).status,200,scope);
+    for (const [scope,audience] of [['payments:checkout','dinkus-payments'],['commerce:settings','dinkuskit']]) assert.deepEqual(await (await trade(scope,audience)).json(),{error:'scope_not_allowed'});
+    const sites = await (await request(runtime,owner,'/account/sites')).text();
+    assert.match(sites,/ship-first\.example\.test/); assert.match(sites,/Ship plugin: connected/); assert.match(sites,/Disconnect Ship/); assert.match(sites,/Commerce plugin: not connected/);
+    const conflict = await approve(twin,owner); assert.match(conflict,/error=origin_id_conflict/,'a second first Connect, opened before the store existed');
+    assert.match(await (await request(runtime,owner,conflict)).text(),/Another plugin connected this store first\./);
+    const theirs = await start(); await theirs.prove(); assert.equal(theirs.body.site_id,issued.site_id);
+    assert.notEqual(await approve(theirs,outsider),callback,'another business cannot connect Ship to this store'); assert.equal((await token(theirs)).status,400);
+    assert.equal((await trade('ship:orders','dinkus-ship')).status,200,'the owner keeps their key');
   } finally { await stopRuntime(runtime); }
 });
 

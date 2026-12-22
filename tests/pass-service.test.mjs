@@ -5316,3 +5316,83 @@ test('security regression R17-1..R17-5: premature v6 ledger clearing, complete m
     );
   } finally { v15GapLedgerSqlite.close(); }
 });
+
+// ship-registers-store-20261222 on a self-hosted pass service.
+test('self-hosted: Ship registers the one configured store with no Commerce, and no other address', async () => {
+  const pass = await boot();
+  const post = (path, body, headers = {}) => pass.call(path, { method: 'POST', headers, body: JSON.stringify(body) });
+  const elsewhere = 'https://elsewhere.example.test';
+  const other = connectBody(SHIP).request;
+  other.site_origin = elsewhere; other.callback_uri = elsewhere + SHIP.callback;
+  try {
+    const refused = await post('/api/store-connections', other);
+    assert.deepEqual([refused.status, await refused.json()], [409, { error: 'connect_commerce_first' }]);
+
+    const { verifier, request } = connectBody(SHIP);
+    const started = await (await post('/api/store-connections', request)).json();
+    pass.remember(started, request);
+    const consent = await post('/api/store-connections/consent', { connection_id: started.connection_id, action: 'approve' }, pass.owner);
+    assert.deepEqual([consent.status, await consent.json()], [200, { approved: true }], 'the first approval on a new pass service can be Ship');
+    const token = await post('/api/store-connections/token', { client_id: SHIP.client_id, connection_id: started.connection_id, code_verifier: verifier });
+    assert.equal(token.status, 200);
+    const { store_key: key, site_id: siteId } = await token.json();
+    assert.deepEqual(pass.sqlite.prepare('SELECT site_origin FROM dinkuskit_store_identity').all(), [{ site_origin: STORE }]);
+    const trade = async (scope, audience) => {
+      const response = await post('/api/store-passes', { site_id: siteId, scope, audience }, { authorization: `Bearer ${key}` });
+      return [response.status, (await response.json()).error];
+    };
+    for (const scope of ['ship:admin', 'ship:orders']) assert.deepEqual(await trade(scope, 'dinkus-ship'), [200, undefined], scope);
+    for (const [scope, audience] of [['payments:checkout', 'dinkus-payments'], ['commerce:settings', 'dinkuskit']]) assert.deepEqual(await trade(scope, audience), [403, 'scope_not_allowed'], scope);
+    assert.deepEqual([(await post('/api/store-connections', connectBody(PAYMENTS).request)).status], [409], 'Payments still waits for Commerce');
+    assert.equal((await post('/api/store-connections', other)).status, 409, 'an owner changes nothing for another address');
+
+    // No configured store: Ship registers nothing, and a connection started before the setting went away is not approved.
+    const late = connectBody(SHIP);
+    const lateStart = await (await post('/api/store-connections', late.request)).json();
+    pass.sqlite.prepare('DELETE FROM dinkuskit_plugin_key').run();
+    pass.remember(lateStart, late.request);
+    delete pass.env.SELF_HOSTED_COMMERCE_CALLBACK;
+    assert.equal((await post('/api/store-connections', connectBody(SHIP).request)).status, 409);
+    const lateConsent = await post('/api/store-connections/consent', { connection_id: lateStart.connection_id, action: 'approve' }, pass.owner);
+    assert.deepEqual([lateConsent.status, await lateConsent.json()], [409, { error: 'connect_commerce_first' }]);
+  } finally { pass.close(); }
+});
+
+test('self-hosted with no configured store: a new pass service lets Ship register nothing, at start, Approve or pickup', async () => {
+  const pass = await boot();
+  const post = (path, body, headers = {}) => pass.call(path, { method: 'POST', headers, body: JSON.stringify(body) });
+  const empty = label => {
+    for (const table of ['dinkuskit_organization', 'dinkuskit_store_identity', 'dinkuskit_plugin_key', 'dinkuskit_service_grant']) {
+      assert.equal(pass.sqlite.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c, 0, `${label}: ${table}`);
+    }
+  };
+  const begin = async () => {
+    const { verifier, request } = connectBody(SHIP);
+    const started = await (await post('/api/store-connections', request)).json();
+    pass.remember(started, request);
+    return { started, verifier };
+  };
+  const approve = c => post('/api/store-connections/consent', { connection_id: c.started.connection_id, action: 'approve' }, pass.owner);
+  try {
+    const waiting = await begin();
+    delete pass.env.SELF_HOSTED_COMMERCE_CALLBACK;
+    const refused = await post('/api/store-connections', connectBody(SHIP).request);
+    assert.deepEqual([refused.status, await refused.json()], [409, { error: 'connect_commerce_first' }]);
+    const consent = await approve(waiting);
+    assert.deepEqual([consent.status, await consent.json()], [409, { error: 'connect_commerce_first' }]);
+    empty('approve with the setting removed');
+
+    pass.env.SELF_HOSTED_COMMERCE_CALLBACK = SELF_HOSTED_COMMERCE_CALLBACK;
+    const approved = await begin();
+    assert.equal((await approve(approved)).status, 200);
+    const pickup = () => post('/api/store-connections/token', { client_id: SHIP.client_id, connection_id: approved.started.connection_id, code_verifier: approved.verifier });
+    for (const callback of [undefined, 'https://moved.example.test/_emdash/admin/plugins/r_selfhostedcomm01/settings']) {
+      if (callback) pass.env.SELF_HOSTED_COMMERCE_CALLBACK = callback; else delete pass.env.SELF_HOSTED_COMMERCE_CALLBACK;
+      const late = await pickup();
+      assert.deepEqual([late.status, await late.json()], [409, { error: 'connect_commerce_first' }]);
+      assert.equal(pass.sqlite.prepare('SELECT COUNT(*) AS c FROM dinkuskit_plugin_key').get().c, 0);
+    }
+    pass.env.SELF_HOSTED_COMMERCE_CALLBACK = SELF_HOSTED_COMMERCE_CALLBACK;
+    assert.equal((await pickup()).status, 200, 'the configured store still picks up its key');
+  } finally { pass.close(); }
+});

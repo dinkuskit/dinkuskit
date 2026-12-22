@@ -1,11 +1,11 @@
 ---
 article: reference/payments
-base: sha256:23011c0a80490e05b127849b753ba3d97d8d663e32ab2fb4a2539dc4fbe91d83
+base: sha256:9ab7188dd4b67d65cf23855a5cc81dc5f9bb6d376c0d072cc7072a976645e986
 title: "Payments"
 summary: "Understand the payment connection, test-order evidence, and Commerce handoff."
 audience: "Store owners and developers"
 product: "DinkusKit Payments"
-version_scope: "Payments 0.6.0"
+version_scope: "Payments 0.6.1"
 ---
 
 ## What Payments owns
@@ -18,7 +18,7 @@ On Stripe's payment page each item shows its name, with the quantity when there 
 
 ## Release scope
 
-This reference describes Payments `0.6.0`, released on the EmDash Registry as `dinkus-payments` on 14 December 2026 (tag `v0.6.0`). It is built and tested on EmDash `1.7.1` and also runs on `1.5.0` and `1.6.0`. Changes merged after that release are not described here until they ship in a stable release.
+This reference describes Payments `0.6.1`, released on the EmDash Registry as `dinkus-payments` on 22 December 2026 (tag `v0.6.1`). It is built and tested on EmDash `1.7.1` and also runs on `1.5.0` and `1.6.0`. Changes merged after that release are not described here until they ship in a stable release.
 
 The Registry plugin, hosted Payments service and DinkusKit account service have separate versions. A connected account does not prove that a particular plugin version is installed or that live payments are enabled.
 
@@ -42,7 +42,7 @@ One provider is active per store. Authorize.net connection checks are not suppor
 
 ## When an Authorize.net checkout is paid twice
 
-If Authorize.net takes payment more than once for one checkout, for example from two browser tabs, Payments keeps every payment on record and counts the first as the checkout's payment, so Commerce makes one order. The Payments page then shows **This checkout was paid twice** with the amount, every transaction number and which one Payments counts. If Authorize.net is briefly unavailable, Payments checks again over the next few days, so a second payment still shows up. Refund the extra payment yourself in the Authorize.net merchant interface; Payments never refunds on its own. The notice stays on the page for 90 days, inside Authorize.net's 120-day refund limit. Stripe checkouts can't be paid twice.
+If Authorize.net takes payment more than once for one checkout, for example from two browser tabs, Payments keeps every payment on record and counts the first as the checkout's payment, so Commerce makes one order. The Payments page then shows **This checkout was paid twice** with the amount, every transaction number and which one Payments counts. If Authorize.net is briefly unavailable, Payments checks again over the next few days, so a second payment still shows up. Refund the extra payment yourself in the Authorize.net merchant interface; Payments never refunds on its own. The notice stays on the page for 90 days, inside Authorize.net's 120-day refund limit. A refund, a void, or a capture for less than the checkout is not another payment, and repeating that notice does not add it again. Stripe checkouts can't be paid twice.
 
 ## When a test order counts
 
@@ -85,14 +85,14 @@ Follow [Complete and verify a test order](/docs/store-owners/test-order) after t
 
 ## Sources
 
-This article lives in the Payments repository, is reviewed with the code it describes, and was published from the `v0.6.0` tag. No provider transaction is run for this article; source links do not establish live-payment availability.
+This article lives in the Payments repository, is reviewed with the code it describes, and was published from the `v0.6.1` tag. No provider transaction is run for this article; source links do not establish live-payment availability.
 
-- [Release notes](https://github.com/dinkuskit/payments/releases/tag/v0.6.0) and [changelog](https://github.com/dinkuskit/payments/blob/v0.6.0/CHANGELOG.md)
-- [Package identity](https://github.com/dinkuskit/payments/blob/v0.6.0/package.json) and [plugin manifest](https://github.com/dinkuskit/payments/blob/v0.6.0/emdash-plugin.jsonc)
-- [Test-order contract](https://github.com/dinkuskit/payments/blob/v0.6.0/docs/test-order-check.md)
-- [Registry status decoder](https://github.com/dinkuskit/payments/blob/v0.6.0/src/registry/status.ts)
-- [Setup screen and recovery wording](https://github.com/dinkuskit/payments/blob/v0.6.0/src/registry/setup.ts)
-- [Store TEST readiness agreement](https://github.com/dinkuskit/payments/blob/v0.6.0/docs/store-test-readiness.md)
+- [Release notes](https://github.com/dinkuskit/payments/releases/tag/v0.6.1) and [changelog](https://github.com/dinkuskit/payments/blob/v0.6.1/CHANGELOG.md)
+- [Package identity](https://github.com/dinkuskit/payments/blob/v0.6.1/package.json) and [plugin manifest](https://github.com/dinkuskit/payments/blob/v0.6.1/emdash-plugin.jsonc)
+- [Test-order contract](https://github.com/dinkuskit/payments/blob/v0.6.1/docs/test-order-check.md)
+- [Registry status decoder](https://github.com/dinkuskit/payments/blob/v0.6.1/src/registry/status.ts)
+- [Setup screen and recovery wording](https://github.com/dinkuskit/payments/blob/v0.6.1/src/registry/setup.ts)
+- [Store TEST readiness agreement](https://github.com/dinkuskit/payments/blob/v0.6.1/docs/store-test-readiness.md)
 - [Commerce acknowledgement conditions](https://github.com/dinkuskit/commerce/blob/7b9923d8dfd3bc83513efe5ac80cff0bd6656e12/src/features/checkout/wake.ts)
 - [Commerce retryable Orders handoff](https://github.com/dinkuskit/commerce/blob/7b9923d8dfd3bc83513efe5ac80cff0bd6656e12/src/features/checkout/paid-orders.ts)
 - [Current stable Payments Registry release](https://registry.emdashcms.com/xrpc/com.emdashcms.experimental.aggregator.getLatestRelease?did=did:plc:ekk4pjmkh3k3ql2kfoex3qt4&package=dinkus-payments)

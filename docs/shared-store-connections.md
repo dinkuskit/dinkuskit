@@ -6,8 +6,8 @@ store or activates a service; one service's consent never authorizes another.
 
 ## Current path, history, and direction
 
-Current source uses **Commerce-first registration**: Commerce registers the
-store; Payments and Ship refuse a start or approval without connected Commerce
+Current source lets **Commerce or Ship register the store**, whichever connects
+first; Payments refuses a start or approval without connected Commerce
 (`connect_commerce_first`). Each receives its own key and permitted scopes, as
 detailed under "Connect to DinkusKit: a store key per plugin" below. Inventory's
 older config-managed contract is retained for development; it is not a Registry
@@ -22,7 +22,7 @@ be read at its own revision; this document is not a fresh live-service check.
 The [organization vision](https://github.com/dinkuskit/.github/blob/36aab690a7ef66dc119aab70e258ea979c54841a/VISION.md)
 accepts independently useful peer tools without a mandatory Commerce hub. The
 standalone registration, authentication, and merchant-hosted endpoint mechanism
-still needs its own accepted design and proof. Preserve the current guard until
+still needs its own accepted design and proof. Preserve the current Payments guard until
 that replacement is implemented and verified; this document grants no new
 runtime authority. For how third-party and standalone adapters integrate across
 today's seams and open roadmap gaps, see [byo-adapters.md](./byo-adapters.md).
@@ -134,7 +134,7 @@ Payments consumer updates are required follow-up work; this is not an
 end-to-end installed-plugin availability claim.
 
 The earlier foundation allowed either Inventory or Payments to connect first.
-Current registration instead follows the Commerce-first path above. A later
+Current registration instead follows the path above. A later
 connection reuses the same established ID only after ownership proof and
 independent consent. Concurrent new-store
 attempts may produce different provisional candidates; only one canonical
@@ -178,18 +178,22 @@ copies or pastes it. Only the key's SHA-256 is kept, in `dinkuskit_plugin_key`
 plugin's key, and **Disconnect** under Your stores deletes it, so it stops working
 at once.
 
-- **Commerce connects first.** Its Connect runs the store check that proves the
+- **Commerce** may connect first. Its Connect runs the store check that proves the
   store owns its web address, and registers the store (its DinkusKit store ID)
   with the business. It creates no service grant and no pass: the token answer is
   `{"store_key", "site_id"}`.
-- **Ship** starts only once the store's Commerce has its key, and otherwise
-  answers 409 `connect_commerce_first`; approval rechecks it. Its answer is also
-  `{"store_key", "site_id"}`, and connecting Ship turns Ship on for the store
+- **Ship** may connect first too, stable or beta, with no Commerce at all
+  (ship-registers-store-20261222): the same store check and owner Approve
+  register the store. On a store already registered it joins that same store ID,
+  and only that store's owner can approve it. If two plugins start on a new
+  address at once, the first Approve makes the store and the other plugin presses
+  Connect again. Its answer is also `{"store_key", "site_id"}`, and connecting Ship turns Ship on for the store
   (store-connect-ship-on-at-setup-126). Your stores has no Ship switch: Disconnect
   turns Ship off, and an operator cut-off still refuses it until Restore.
 - **Payments** keeps its grant and 5-minute `payments:admin` pass, and its answer
-  adds `store_key` for its status page. Like Ship, it starts only once the store's
-  Commerce has its key (409 `connect_commerce_first`), and approval rechecks it.
+  adds `store_key` for its status page. It starts only once the store's
+  Commerce has its key (409 `connect_commerce_first`); approval and the token
+  exchange recheck it, so a Commerce disconnected in between stops the pickup.
 
 Each plugin's key trades only for that plugin's passes, and anything else is 403
 `scope_not_allowed`:
@@ -198,7 +202,11 @@ Each plugin's key trades only for that plugin's passes, and anything else is 403
 | --- | --- |
 | Commerce | `payments:checkout`, `ship:orders` (and the Ship sandbox audience), `commerce:settings` |
 | Payments | `payments:checkout` |
-| Ship | `ship:admin` |
+| Ship | `ship:admin`, `ship:orders` (never the Ship sandbox audience) |
+
+Every plugin key may also trade for `store:connection` (below). These lists follow
+the plugin and are read at each trade, not saved with a key: a Ship key issued
+before it could trade for `ship:orders` gains it without connecting again.
 
 ### Finish setup: approve once per store
 
@@ -216,7 +224,7 @@ POST /api/store-connections/lookup
 answers `{"finish_setup": true}` when the plugin's page shows **Finish setup**
 instead of **Connect**, and names nothing about the business. It is true only when
 DinkusKit.com knows the store, at least one of its plugins has a key, its business
-is active and approved, Commerce is connected (for Payments and Ship), the owner has
+is active and approved, Commerce is connected (for Payments), the owner has
 not pressed Disconnect for this plugin or Revoke for its service, and no operator
 cut the service off. The same address checks as the start request apply.
 
@@ -327,7 +335,9 @@ The allowed pairs are `payments:checkout` with `dinkus-payments`,
 `coupons:checkout` with `dinkus-coupons`, and `ship:orders` and `ship:admin` with
 `dinkus-ship`, each only for the plugin keys in the table above. `ship:admin` is
 for the Ship plugin in the store admin, which trades its own key; it is on while Ship is connected, like
-`ship:orders`, and Ship answers its admin routes only for that scope.
+`ship:orders`, and Ship answers its admin routes only for that scope. The Ship
+plugin's key also trades for `ship:orders`, so a store without a Commerce key can
+still send its orders to Ship.
 The answer is `{"access_token", "token_type": "Bearer", "expires_in": 300}`: an
 ES256 pass from the same issuer and keys as Connect passes, with `sub` the
 business's subject, `site_id`, `site_origin` (the store's web address exactly as
@@ -351,7 +361,7 @@ redirects. Every trade checks, in this order:
 | 403 | `service_not_enabled` | the service is not on for this store |
 | 503 | `signing_unavailable` | passes cannot be signed right now |
 
-Current Registry onboarding obtains the store ID through Commerce Connect.
+Current Registry onboarding obtains the store ID through Commerce or Ship Connect.
 The older Inventory registration contract remains a development path only.
 
 ### Checkout settings

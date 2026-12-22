@@ -24,7 +24,7 @@ Once the releases are available, set up the pieces in the order below. Each work
 
 ## How the pieces call each other
 
-1. Commerce presses Connect. The listing sends `POST {pass}/api/store-connections`.
+1. Commerce (or Ship) presses Connect. The plugin sends `POST {pass}/api/store-connections`.
 2. You open the approve link, which is `{pass}/account/connect?connection_id=…`, enter the owner token, and press Approve. The pass service reads the store's registered proof URL and checks it field for field.
 3. The listing sends `POST {pass}/api/store-connections/token` and keeps the `dk_store_` key. Only the hash is stored in the pass service database.
 4. The listing trades that key at `POST {pass}/api/store-passes` for a pass that lasts 300 seconds.
@@ -53,7 +53,7 @@ Create a D1 database named `dinkuskit-pass-service` in the Cloudflare account th
 | `COUPONS_ORIGIN` | The https origin checkout settings should name if Coupons is later turned on. Coupons is not one of the five pieces. Leave it off until that host is real. The worker still requires the setting. |
 | `PASS_OWNER_EMAIL` | Your email. It is stored on the owner row the first time you approve. It is not a dinkuskit.com login, and this worker has no password sign-in. |
 | `PASS_BASE_URL` | Optional. Approve links use it. Leave it unset to use the origin of `PASS_ISSUER`. |
-| `SELF_HOSTED_COMMERCE_CALLBACK` | The exact https callback of the **Commerce (self-hosted)** listing on your store, for example `https://store.example.com/_emdash/admin/plugins/r_selfhostedcomm01/settings`. This is a plain `vars` setting, not a secret. The pass service accepts only this exact origin and path for that listing (no wildcard). Without it, a `POST /api/store-connections` from that listing is refused with `invalid_callback`. See step 4. |
+| `SELF_HOSTED_COMMERCE_CALLBACK` | The exact https callback of the **Commerce (self-hosted)** listing on your store, for example `https://store.example.com/_emdash/admin/plugins/r_selfhostedcomm01/settings`. This is a plain `vars` setting, not a secret. The pass service accepts only this exact origin and path for that listing (no wildcard). Without it, a `POST /api/store-connections` from that listing is refused with `invalid_callback`. Its origin is also the only store the Ship plugin may register, so set it even if you use Ship without Commerce. See step 4. |
 
 Put a custom domain on the worker that matches that issuer's host.
 
@@ -106,15 +106,15 @@ Point Payments at this pass service:
 
 Deploy the Ship Worker from [dinkuskit/ship](https://github.com/dinkuskit/ship) onto the Cloudflare account that should hold the carrier credentials. Those credentials stay on Ship.
 
-Point Ship at the same issuer and the same public key set. Ship passes use audience `dinkus-ship`. The store admin uses scope `ship:admin`. Commerce uses scope `ship:orders` when it sends an order. `SHIP_ORIGIN` on the pass service is always the origin checkout settings name after Ship is connected (the hosted `SHIP_SANDBOX_REGISTRATION` sandbox override is not used when self-hosting, and setting it on the pass service fails closed).
+Point Ship at the same issuer and the same public key set. Ship passes use audience `dinkus-ship`. The store admin uses scope `ship:admin`. Commerce, or the Ship plugin itself, uses scope `ship:orders` to send an order. `SHIP_ORIGIN` on the pass service is always the origin checkout settings name after Ship is connected (the hosted `SHIP_SANDBOX_REGISTRATION` sandbox override is not used when self-hosting, and setting it on the pass service fails closed).
 
-You can skip Ship until you need labels. Connect Commerce and Payments first. Checkout settings leave Ship out until the Ship plugin is connected.
+You can skip Ship until you need labels. Ship does not need Commerce or Payments connected first, but `SELF_HOSTED_COMMERCE_CALLBACK` must name your store: without it Ship's Connect answers `connect_commerce_first`. Checkout settings leave Ship out until the Ship plugin is connected.
 
 ## 4. Commerce (self-hosted)
 
 In the store's plugin screen, install the EmDash Registry listing **Commerce (self-hosted)**. Its account base is the pass service origin (`PASS_BASE_URL`, or the origin of `PASS_ISSUER`). It must not be `https://dinkuskit.com`.
 
-That listing is what presses Connect, stores the Commerce store key, trades it for passes, and reads checkout settings. Payments and Ship plugins on the same store Connect to this same pass service, after Commerce, the same way. Hosted Registry plugins that call dinkuskit.com are the wrong install for this path.
+That listing is what presses Connect, stores the Commerce store key, trades it for passes, and reads checkout settings. Payments and Ship plugins on the same store Connect to this same pass service the same way: Payments after Commerce, and Ship before or after it. Ship can register only the store named in `SELF_HOSTED_COMMERCE_CALLBACK`. Hosted Registry plugins that call dinkuskit.com are the wrong install for this path.
 
 The self-hosted listing has its own Registry installation id, different from the hosted `r_gshdrqaldna3r7sn` and `r_fjzjvld3ssb4j63o`. The pass service therefore knows it only when you name its exact callback.
 
@@ -129,7 +129,7 @@ Do this registration before you tell anyone to use the storefront or press **Con
 5. You approve that connection as the owner at `{pass}/account/connect` with the saved owner token. The listing then fetches its `dk_store_` key at `POST {pass}/api/store-connections/token` and keeps it only in that plugin's encrypted setting. Only the hash lives in the pass service database. A wrong owner token is refused with `invalid_owner_token` and leaves the connection pending.
 6. Save checkout settings at `{pass}/account/settings` with the same owner token, the store ID from the approval, and the shipping and Test/Live choice. Commerce's **Get checkout settings** then calls `GET {pass}/api/commerce-settings` with a short-lived `commerce:settings` pass.
 
-Only after step 5 has stored the Commerce store key and step 6 has saved settings may you direct users to **Connect** other plugins or to shop. Sending a shopper or the storefront to Connect, checkout, or `GET {pass}/api/commerce-settings` before Commerce is registered fails with `commerce_not_set_up`, `invalid_store_key`, or a pass service `401`/`409` — there is no registered Commerce store to sign a pass for. Keep the store in house until **Get checkout settings** returns `issuer`, `paymentsOrigin`, and `siteId` for your store. Once the callback is configured, the same flow is exercised by `npm run test:pass-service` with the configured self-hosted Commerce callback.
+Only after step 5 has stored the Commerce store key and step 6 has saved settings may you direct users to **Connect** Payments or to shop. Sending a shopper or the storefront to Connect, checkout, or `GET {pass}/api/commerce-settings` before Commerce is registered fails with `commerce_not_set_up`, `invalid_store_key`, or a pass service `401`/`409` — there is no registered Commerce store to sign a pass for. Keep the store in house until **Get checkout settings** returns `issuer`, `paymentsOrigin`, and `siteId` for your store. Once the callback is configured, the same flow is exercised by `npm run test:pass-service` with the configured self-hosted Commerce callback.
 
 ## 5. The store
 
@@ -138,7 +138,7 @@ Use an EmDash site served on its public https address. You are an Administrator 
 1. Install **Commerce (self-hosted)** from step 4 and set its account base to your pass service origin.
 2. Register Commerce with the pass service first (step 4, Register Commerce). Open Commerce settings and press **Connect**. Do not invite shoppers to checkout until this registration is approved and checkout settings are saved.
 3. Open the approve link. It is on your pass service, at `/account/connect`. Type the saved owner token and press **Approve**. Go back to the store. The page finishes on its own and shows the store ID. Copy that ID.
-4. Connect Payments the same way, then Ship if you want labels. Commerce has to be connected and approved first — each plugin gets its own store key. Nothing is pasted.
+4. Connect Payments the same way, then Ship if you want labels. Commerce has to be connected and approved before Payments — each plugin gets its own store key. Nothing is pasted.
 5. Open `https://passes.example.com/account/settings` on your pass service. Enter the saved owner token, the store ID, the shipping charge (free, or a flat amount in dollars), and **Test** or **Live**. Press **Save checkout settings**.
 6. In Commerce settings, press **Get checkout settings**. The page can say settings are current only after Payments is connected and its processor setup is far enough for `GET /v1/status` to name the account. Until then Commerce is told which step is left. Do not direct users to checkout until this returns settings for your `issuer`.
 

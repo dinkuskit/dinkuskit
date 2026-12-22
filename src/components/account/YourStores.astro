@@ -40,7 +40,7 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
           ))}
         </ul>
       )
-    ) : visibleBindings.length === 0 ? (visibleStores.length === 0 ? <><p>No store is connected yet. Install the DinkusKit Commerce plugin in your EmDash store, open Commerce Settings and press Connect. You'll come back here to approve it. Then do the same in Payments and Ship.</p><p><a class="start-button" href="/sandbox">Simulate a Dinkus Run</a></p><p>Not ready to connect anything? A disposable sandbox plays one full run with test data only and touches nothing live.</p></> : null) : (
+    ) : visibleBindings.length === 0 ? (visibleStores.length === 0 ? <><p>No store is connected yet. Install the DinkusKit Commerce plugin in your EmDash store, open Commerce Settings and press Connect. You'll come back here to approve it. Then do the same in Payments and Ship. Using Ship without Commerce? Press Connect in the Ship plugin instead.</p><p><a class="start-button" href="/sandbox">Simulate a Dinkus Run</a></p><p>Not ready to connect anything? A disposable sandbox plays one full run with test data only and touches nothing live.</p></> : null) : (
       <ul class="store-rows binding-rows">
         {visibleBindings.map(binding => (
           <li class="store-row">
@@ -66,7 +66,7 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
     {visibleStores.length === 0 ? null : (
       <section aria-labelledby="commerce-setup" class="store-dashboard">
         <h2 id="commerce-setup">{isOwner ? 'Set up Commerce' : 'Store connections'}</h2>
-        <p class:list={[!isOwner && 'store-connections-intro']}>{isOwner ? 'Each plugin connects itself: press Connect in Commerce first, then in Payments and Ship. Commerce reads the checkout settings you choose here by itself.'
+        <p class:list={[!isOwner && 'store-connections-intro']}>{isOwner ? 'Each plugin connects itself: press Connect in Commerce first, then in Payments and Ship. Ship can also connect without Commerce. Commerce reads the checkout settings you choose here by itself.'
           : 'You can see which plugins and services are connected. Only the owner can change settings.'}</p>
         <div class="store-cards">
         {visibleStores.map(store => (
@@ -95,8 +95,8 @@ const serviceNote = (binding: { revoked: boolean; revokedBy: string | null }) =>
                       <p class="store-row-status">{PLUGIN_LABEL[plugin]} plugin: {store.plugins[plugin]
                         ? `connected ${when(store.plugins[plugin]!.createdAt)}, ${store.plugins[plugin]!.lastUsedAt ? `last used ${when(store.plugins[plugin]!.lastUsedAt!)}` : 'not used yet'}`
                         : !isOwner ? 'not connected.'
-                        : plugin === 'commerce' ? 'not connected. Press Connect in the Commerce plugin in EmDash.'
-                        : `not connected. Press Connect or Finish setup in the ${PLUGIN_LABEL[plugin]} plugin in EmDash, after Commerce.`}</p>
+                        : plugin === 'commerce' ? 'not connected. Press Connect or Finish setup in the Commerce plugin in EmDash.'
+                        : `not connected. Press Connect or Finish setup in the ${PLUGIN_LABEL[plugin]} plugin in EmDash${plugin === 'payments' ? ', after Commerce' : ''}.`}</p>
                     </div>
                     {isOwner && store.plugins[plugin] ? (
                       <form method="post" action={tabHref(store.siteId, 'plugins')} class="store-row-action">

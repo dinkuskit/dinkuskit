@@ -53,6 +53,31 @@ function preUpgradeSeed() {
   return old;
 }
 
+// The Storefront-only release (#179): the sandbox page and block type exist,
+// but without the optional Books, Payments and Inventory fields, and the
+// editor has published custom sandbox wording.
+const NEW_SANDBOX_FIELDS = ['books_label', 'books_blurb', 'payments_label', 'payments_blurb', 'inventory_label', 'inventory_blurb'];
+const CUSTOM_SANDBOX = {
+  title: 'Custom published Sandbox title',
+  description: 'Custom published Sandbox description from the Storefront-only release.',
+  storefront_label: 'Custom storefront run',
+  storefront_blurb: 'Custom storefront blurb an editor published.',
+};
+
+function storefrontOnlySeed() {
+  const old = structuredClone(seed);
+  const type = old.blockTypes.find(entry => entry.slug === 'sandbox_simulator');
+  for (const version of type.versions) version.fields = version.fields.filter(field => !NEW_SANDBOX_FIELDS.includes(field.slug));
+  const page = old.content.pages.find(entry => entry.slug === 'sandbox');
+  page.data.title = CUSTOM_SANDBOX.title;
+  page.data.description = CUSTOM_SANDBOX.description;
+  const block = page.data.layout.find(entry => entry._type === 'sandbox_simulator');
+  for (const slug of NEW_SANDBOX_FIELDS) delete block[slug];
+  block.storefront_label = CUSTOM_SANDBOX.storefront_label;
+  block.storefront_blurb = CUSTOM_SANDBOX.storefront_blurb;
+  return old;
+}
+
 function runPages(base, token, args) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--experimental-strip-types', 'scripts/pages-import.mjs', '--url', base, ...args], {
@@ -95,42 +120,66 @@ async function boot() {
 
 const liveData = item => (item.draftRevisionId ? item.liveData : item.data);
 
-async function assertSandboxRendered(server, label) {
-  const response = await server.request('/sandbox');
-  assert.equal(response.status, 200, `${label}: /sandbox status`);
-  const html = await response.text();
-  const simulation = simulateScenario('storefront-triad');
-  const approvedStep = approveSimulation(simulation).trace.at(-1);
-  const rejectedStep = rejectSimulation(simulation).trace.at(-1);
-  assert.equal(SCENARIOS.length, 1, `${label}: single storefront scenario only`);
-  assert.match(html, new RegExp(`<h1>${sandboxSeedPage.data.title}</h1>`), `${label}: CMS page title renders`);
-  assert.ok(html.includes(sandboxSeedPage.data.description), `${label}: CMS page introduction renders`);
-  assert.match(html, /data-native-blocks/, `${label}: CMS native blocks render`);
-  assert.ok(html.includes(sandboxSeedBlock.storefront_label), `${label}: scenario label comes from the CMS block`);
-  assert.ok(html.includes(sandboxSeedBlock.storefront_blurb), `${label}: active scenario blurb comes from the CMS block`);
-  assert.doesNotMatch(html, /books-reconciliation|inventory-payables|Books reconciliation|Inventory and payables/, `${label}: deferred books and inventory scenarios stay absent`);
-  assert.match(html, new RegExp(`Plan Surface: ${simulation.title}`), `${label}: plan surface renders the engine run`);
-  assert.match(html, /Trace Panel: plugin calls in order/, `${label}: trace panel renders`);
-  assert.ok(html.includes(`data-approved-action="${approvedStep.action}"`), `${label}: trace panel embeds approved trace step`);
-  assert.ok(html.includes(`data-rejected-action="${rejectedStep.action}"`), `${label}: trace panel embeds rejected trace step`);
-  for (const invariant of simulation.invariants) assert.ok(html.includes(invariant), `${label}: invariant renders: ${invariant}`);
-  assert.match(html, /<strong data-sandbox-status-text[^>]*>WAITING_FOR_HUMAN<\/strong><span data-sandbox-status-suffix[^>]*>\. Nothing has committed yet\.<\/span>/, `${label}: full waiting status message renders`);
-  assert.match(html, /<button type="button" data-sandbox-approve[^>]*>Approve simulation<\/button>/, `${label}: approve control renders`);
-  assert.match(html, /<button type="button" data-sandbox-reject[^>]*>Reject simulation<\/button>/, `${label}: reject control renders`);
-  assert.match(html, /<button type="button" data-sandbox-reset[^>]*>Reset sandbox to empty<\/button>/, `${label}: reset control renders`);
-  assert.match(html, /<p data-sandbox-restart-wrap[^>]*hidden[^>]*><button type="button" data-sandbox-restart[^>]*>Simulate a Dinkus Run<\/button>/, `${label}: restart control renders hidden until reset`);
-  assert.match(html, /aria-labelledby="sandbox-plan-heading"/, `${label}: surface keeps its accessible label`);
-  assert.match(html, new RegExp(`<a href="${sandboxSeedBlock.back_href}"[^>]*>${sandboxSeedBlock.back_label}</a>`), `${label}: CMS back link renders`);
-  assert.doesNotMatch(html, /Content is not available yet/, `${label}: no unavailable placeholder`);
+const htmlText = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-  // Deferred scenario query params safely fall back to the Storefront order workflow.
-  for (const deferred of ['books-reconciliation', 'inventory-payables']) {
-    const fallbackResponse = await server.request(`/sandbox?scenario=${deferred}`);
-    assert.equal(fallbackResponse.status, 200, `${label}: deferred query ${deferred} stays HTTP 200`);
-    const fallbackHtml = await fallbackResponse.text();
-    assert.match(fallbackHtml, new RegExp(`Plan Surface: ${simulation.title}`), `${label}: deferred query ${deferred} renders storefront order workflow`);
+// The labels each run should show: the stored block's own field when it is
+// filled, otherwise the engine copy (a block saved before the field existed).
+function expectedCopy(block) {
+  const prefix = { 'storefront-triad': 'storefront', 'books-reconciliation': 'books', 'payments-payable': 'payments', 'inventory-reservation': 'inventory' };
+  return Object.fromEntries(SCENARIOS.map(item => [item.id, {
+    label: block[`${prefix[item.id]}_label`] || item.title,
+    blurb: block[`${prefix[item.id]}_blurb`] || item.blurb,
+  }]));
+}
+
+async function assertSandboxRendered(server, label, page = sandboxSeedPage.data) {
+  const block = page.layout.find(entry => entry._type === 'sandbox_simulator');
+  const copy = expectedCopy(block);
+  assert.equal(SCENARIOS.length, 4, `${label}: storefront, books, payments and inventory runs`);
+  for (const { id } of SCENARIOS) {
+    const path = id === 'storefront-triad' ? '/sandbox' : `/sandbox?scenario=${id}`;
+    const response = await server.request(path);
+    assert.equal(response.status, 200, `${label}: ${path} status`);
+    const html = await response.text();
+    const simulation = simulateScenario(id);
+    const approvedStep = approveSimulation(simulation).trace.at(-1);
+    const rejectedStep = rejectSimulation(simulation).trace.at(-1);
+    assert.match(html, new RegExp(`<h1>${escapeRegExp(page.title)}</h1>`), `${label} ${id}: CMS page title renders`);
+    assert.ok(html.includes(htmlText(page.description)), `${label} ${id}: CMS page introduction renders`);
+    assert.match(html, /data-native-blocks/, `${label} ${id}: CMS native blocks render`);
+    assert.match(html, new RegExp(`<strong[^>]*>${escapeRegExp(htmlText(copy[id].label))}</strong>`), `${label} ${id}: active run label renders`);
+    assert.ok(html.includes(htmlText(copy[id].blurb)), `${label} ${id}: active run blurb renders`);
+    for (const item of SCENARIOS) {
+      const link = new RegExp(`<a href="/sandbox\\?scenario=${item.id}" data-sandbox-scenario="${item.id}"[^>]*?${item.id === id ? ' aria-current="page"' : ''}[^>]*>${escapeRegExp(htmlText(copy[item.id].label))}</a>`);
+      assert.match(html, link, `${label} ${id}: 1-click link to ${item.id}`);
+    }
+    assert.equal(html.match(/data-sandbox-scenario="[^"]+" aria-current="page"/g)?.length, 1, `${label} ${id}: exactly one active run`);
+    assert.ok(html.includes(`Plan Surface: ${htmlText(simulation.title)}`), `${label} ${id}: plan surface renders the engine run`);
+    assert.match(html, /Trace Panel: plugin calls in order/, `${label} ${id}: trace panel renders`);
+    for (const entry of simulation.trace) assert.ok(html.includes(htmlText(entry.detail)), `${label} ${id}: trace step ${entry.step} renders`);
+    assert.ok(html.includes(`data-approved-action="${approvedStep.action}"`), `${label} ${id}: trace panel embeds approved trace step`);
+    assert.ok(html.includes(`data-rejected-action="${rejectedStep.action}"`), `${label} ${id}: trace panel embeds rejected trace step`);
+    for (const invariant of simulation.invariants) assert.ok(html.includes(htmlText(invariant)), `${label} ${id}: invariant renders: ${invariant}`);
+    assert.match(html, /<strong data-sandbox-status-text[^>]*>WAITING_FOR_HUMAN<\/strong><span data-sandbox-status-suffix[^>]*>\. Nothing has committed yet\.<\/span>/, `${label} ${id}: full waiting status message renders`);
+    assert.match(html, /<button type="button" data-sandbox-approve[^>]*>Approve simulation<\/button>/, `${label} ${id}: approve control renders`);
+    assert.match(html, /<button type="button" data-sandbox-reject[^>]*>Reject simulation<\/button>/, `${label} ${id}: reject control renders`);
+    assert.match(html, /<button type="button" data-sandbox-reset[^>]*>Reset sandbox to empty<\/button>/, `${label} ${id}: reset control renders`);
+    assert.match(html, /<p data-sandbox-restart-wrap[^>]*hidden[^>]*><button type="button" data-sandbox-restart[^>]*>Simulate a Dinkus Run<\/button>/, `${label} ${id}: restart control renders hidden until reset`);
+    assert.match(html, /aria-labelledby="sandbox-plan-heading"/, `${label} ${id}: surface keeps its accessible label`);
+    assert.match(html, new RegExp(`<a href="${escapeRegExp(block.back_href)}"[^>]*>${escapeRegExp(block.back_label)}</a>`), `${label} ${id}: CMS back link renders`);
+    assert.doesNotMatch(html, /Content is not available yet/, `${label} ${id}: no unavailable placeholder`);
   }
-  console.log(`PASS ${label}: shipped /sandbox route renders the single Storefront order workflow CMS block, engine plan/trace/invariants, full WAITING_FOR_HUMAN status and approve/reject/reset/restart controls`);
+
+  // Unknown or retired scenario query params safely fall back to the Storefront order workflow.
+  const storefront = simulateScenario('storefront-triad');
+  for (const retired of ['inventory-payables', 'not-a-run', '']) {
+    const fallbackResponse = await server.request(`/sandbox?scenario=${retired}`);
+    assert.equal(fallbackResponse.status, 200, `${label}: query ${JSON.stringify(retired)} stays HTTP 200`);
+    const fallbackHtml = await fallbackResponse.text();
+    assert.ok(fallbackHtml.includes(`Plan Surface: ${htmlText(storefront.title)}`), `${label}: query ${JSON.stringify(retired)} renders the storefront order workflow`);
+  }
+  console.log(`PASS ${label}: shipped /sandbox route renders all ${SCENARIOS.length} runs (storefront, books, payments, inventory) with CMS labels, 1-click picker links, engine plan/trace/invariants, full WAITING_FOR_HUMAN status and approve/reject/reset/restart controls`);
 }
 
 // EmDash reads .emdash/seed.json before seed/seed.json; the copy is the
@@ -248,6 +297,37 @@ try {
   console.log('PASS editor step: setting the optional sandbox_label in the CMS added the /start link while the published custom Start title stayed byte-identical and drafts stayed untouched');
 
   await server.stop();
+
+  // Phase 1b: a database that already runs the Storefront-only /sandbox (the
+  // block type without the Books, Payments and Inventory fields) and whose
+  // editor published custom sandbox wording. The same additive command adds
+  // only the six optional fields, keeps the published page byte-identical,
+  // and the three new runs render with the engine's built-in labels.
+  writeFileSync(OLD_SEED, JSON.stringify(storefrontOnlySeed()));
+  phase = await boot();
+  {
+    const { server: legacyServer, token: legacyToken, api: legacyApi, getPage: legacyGetPage } = phase;
+    const legacySandbox = await legacyGetPage('sandbox');
+    assert.equal(legacySandbox.item?.status, 'published', 'Storefront-only database has a published /sandbox');
+    const sandboxBefore = liveData(legacySandbox.item);
+    assert.equal(sandboxBefore.title, CUSTOM_SANDBOX.title, 'Storefront-only /sandbox carries the published custom title');
+    await assertSandboxRendered(legacyServer, 'Storefront-only database before the additive import', sandboxBefore);
+    const added = await runPages(legacyServer.base, legacyToken, ADDITIVE_ARGS);
+    assert.equal(added.code, 0, added.output);
+    assert.match(added.output, new RegExp(`^Added ${NEW_SANDBOX_FIELDS.join(', ')} to block type sandbox_simulator$`, 'm'), added.output);
+    assert.match(added.output, /^Kept existing page sandbox$/m, added.output);
+    assert.match(added.output, /^Kept existing page start$/m, added.output);
+    assert.doesNotMatch(added.output, /Published page|Updated page/, 'the additive import publishes nothing on an existing sandbox');
+    const sandboxAfter = liveData((await legacyGetPage('sandbox')).item);
+    assert.ok(isDeepStrictEqual(sandboxAfter, sandboxBefore), 'additive import leaves the published sandbox page byte-identical');
+    const legacyTypes = await legacyApi('/schema/block-types');
+    const sandboxType = (legacyTypes.payload?.data?.items ?? []).find(type => type.slug === 'sandbox_simulator');
+    const sandboxFields = sandboxType.versions.find(version => version.version === sandboxType.currentVersion).fields.map(field => field.slug);
+    for (const slug of NEW_SANDBOX_FIELDS) assert.ok(sandboxFields.includes(slug), `additive import added the optional ${slug} field`);
+    await assertSandboxRendered(legacyServer, 'Storefront-only database after the additive import', sandboxAfter);
+    console.log(`PASS Storefront-only upgrade: additive pages:import added ${NEW_SANDBOX_FIELDS.join(', ')} to sandbox_simulator, kept the published custom sandbox title ${JSON.stringify(CUSTOM_SANDBOX.title)} byte-identical, and the Books, Payments and Inventory runs render with engine labels`);
+    await legacyServer.stop();
+  }
 
   // Phase 2: a fresh database loads the current seed (with /sandbox) at
   // setup, and the same additive command is a clean no-op there.

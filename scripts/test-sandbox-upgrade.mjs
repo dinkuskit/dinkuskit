@@ -12,12 +12,12 @@ import { WORK, resetDatabase, start, unusedPort } from './lib/docs-preview.mjs';
 // Phase 1 starts from a database seeded exactly as before /sandbox existed,
 // except Home, Getting started and Start already carry PUBLISHED custom
 // wording an editor published (custom title, description and body that
-// differ from the seed). The exact additive DEPLOY.md command
+// differ from the seed). The exact additive docs/DEPLOY.md command
 // (pages:import --page sandbox --page start --publish, never pages:sync)
 // then runs against that live database. It must install /sandbox additively
 // while every published custom title/body stays byte-identical and pending
 // drafts stay untouched. The optional Start sandbox_label value is then set
-// by the editor in the CMS, as DEPLOY.md instructs. Phase 2 repeats the
+// by the editor in the CMS, as docs/DEPLOY.md instructs. Phase 2 repeats the
 // render checks on a fresh database loaded from the current seed.
 const OLD_SEED = new URL('../.emdash/seed.json', import.meta.url);
 const seed = JSON.parse(readFileSync(new URL('../seed/seed.json', import.meta.url), 'utf8'));
@@ -66,7 +66,7 @@ function runPages(base, token, args) {
   });
 }
 
-// The exact documented additive upgrade command from DEPLOY.md ("Load the
+// The exact documented additive upgrade command from docs/DEPLOY.md ("Load the
 // Sandbox page"): schema/page import only, never broad pages:sync, so
 // published page data is preserved.
 const ADDITIVE_ARGS = ['--page', 'sandbox', '--page', 'start', '--publish'];
@@ -189,7 +189,7 @@ try {
   };
   await assertDraftsPreserved('staged');
 
-  // The exact documented additive upgrade command from DEPLOY.md:
+  // The exact documented additive upgrade command from docs/DEPLOY.md:
   // pages:import --page sandbox --page start --publish. It installs
   // /sandbox and the optional Start sandbox_label schema field without
   // ever running broad pages:sync across the four seeded pages.
@@ -221,7 +221,7 @@ try {
   console.log('PASS upgrade: actual additive pages:import installed+published /sandbox, added the sandbox_label schema field, kept Home, Getting started and Start published custom titles byte-identical, and left the editor draft and unrelated draft untouched');
 
   // The editor sets the optional sandbox_label on /start in the CMS, as
-  // DEPLOY.md instructs, without pages:sync overwriting published data.
+  // docs/DEPLOY.md instructs, without pages:sync overwriting published data.
   const startPage = await getPage('start');
   const editedStart = structuredClone(liveData(startPage.item));
   editedStart.layout.find(block => block._type === 'start_account').sandbox_label = 'Simulate a Dinkus Run';

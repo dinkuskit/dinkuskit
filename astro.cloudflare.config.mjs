@@ -16,7 +16,7 @@ const guidePilot = process.env.DINKUS_GUIDE_PILOT === 'true';
 
 // The Ask DinkusGuide pilot runs its Registry-format plugin sandboxed in a
 // Worker Loader isolate. `npm run build:dinkusguide-plugin` builds it first
-// (DEPLOY.md); the page guard admits only this plugin's ID.
+// (docs/DEPLOY.md); the page guard admits only this plugin's ID.
 async function dinkusGuideSandboxed() {
   const dist = new URL('./packages/dinkusguide-chat/dist/', import.meta.url);
   if (!existsSync(new URL('index.mjs', dist))) {

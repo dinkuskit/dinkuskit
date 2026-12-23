@@ -265,7 +265,7 @@ search, a token sent with a cookie and the closed paths get 404.
 ## Ask DinkusGuide chat bubble (optional)
 
 The "Ask DinkusGuide" bubble (decision `dinkusguide-pilot-098`,
-[docs/dinkusguide-pilot.md](docs/dinkusguide-pilot.md)) answers visitors'
+[docs/dinkusguide-pilot.md](dinkusguide-pilot.md)) answers visitors'
 questions from public DinkusKit and EmDash docs. It is off until a build turns
 it on. Going live takes four pieces, in this order:
 

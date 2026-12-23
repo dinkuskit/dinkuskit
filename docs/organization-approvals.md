@@ -21,7 +21,7 @@ The plugin's only route requires the official `users:manage` permission, which
 in EmDash 1.2 means a current, enabled Admin; EmDash re-reads the user on every
 request and enforces its own CSRF header on plugin routes. In production the
 whole `/_emdash` namespace is also behind Cloudflare Access and the operator
-allow-list (`DEPLOY.md`). The route takes the acting Admin from the host, never
+allow-list (`docs/DEPLOY.md`). The route takes the acting Admin from the host, never
 from the request body. Email is audit context, never authority. No merchant
 login, selected organization or merchant role grants anything here.
 

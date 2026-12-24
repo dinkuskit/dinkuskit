@@ -318,6 +318,57 @@ test('independent contract: proof transport refuses redirects without following 
   } finally { globalThis.fetch=original; }
 });
 
+test('independent contract: proof-fetch blocks IPv4-mapped and reserved IPv6 origins without calling fetch', async () => {
+  const { isReservedOrPrivateHostname, parseCanonicalSiteOrigin, fetchStoreProofReceipt } = await import('../src/account/proof-fetch.ts');
+  const blockedOrigins = [
+    'https://[::ffff:127.0.0.1]',
+    'https://[::ffff:169.254.169.254]',
+    'https://[::ffff:10.0.0.1]',
+    'https://[0:0:0:0:0:ffff:7f00:1]',
+    'https://[::]',
+    'https://[::1]',
+    'https://[fe80::1]',
+    'https://[fe81::1]',
+    'https://[febf::1]',
+    'https://[fc00::1]',
+    'https://[fd12::1]',
+    'https://[64:ff9b::127.0.0.1]',
+    'https://[64:ff9b:1::1]',
+    'https://[100::1]',
+    'https://[2001:db8::1]',
+    'https://[2001:2::1]',
+    'https://[2002:7f00:1::1]',
+    'https://[ff02::1]',
+  ];
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error('fetch should not be called'); };
+  try {
+    for (const origin of blockedOrigins) {
+      assert.deepEqual(parseCanonicalSiteOrigin(origin), { ok: false, reason: 'private_site_origin' }, `expected blocked origin: ${origin}`);
+      const res = await fetchStoreProofReceipt({
+        siteOrigin: origin,
+        connectionId: 'proof-ipv6-blocked',
+        clientId: registrations.payments.client,
+        service: 'payments',
+        callbackUri: `${new URL(origin).origin}${registrations.payments.callback}`,
+      });
+      assert.deepEqual([res.ok, res.reason], [false, 'private_site_origin'], `fetchStoreProofReceipt should reject ${origin}`);
+    }
+    assert.equal(calls, 0);
+    assert.equal(isReservedOrPrivateHostname('[fe80::1%25eth0]'), true, 'zone IDs fail closed');
+    assert.equal(isReservedOrPrivateHostname('[::ffff:7f00:1'), true, 'malformed IPv6 fails closed');
+    assert.equal(isReservedOrPrivateHostname('127.1'), true, 'non-canonical IPv4 fails closed');
+    assert.equal(isReservedOrPrivateHostname('0x7f000001'), true, 'hex single-label fails closed');
+    assert.equal(isReservedOrPrivateHostname('intranet'), true, 'single-label hostname fails closed');
+    assert.equal(isReservedOrPrivateHostname('[2001:4860:4860::8888]'), false, 'global unicast IPv6 stays allowed');
+    assert.equal(parseCanonicalSiteOrigin('https://store.example.test').ok, true, 'public HTTPS domain stays allowed');
+    assert.equal(parseCanonicalSiteOrigin('http://127.0.0.1:4321', { allowExactOrigin: 'http://127.0.0.1:4321' }).ok, true, 'exact loopback override stays intact');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test('independent contract: redemption rechecks authority after token preparation', async () => {
   for (const mutate of [
     f => f.sqlite.prepare("UPDATE dinkuskit_service_grant SET revoked=1 WHERE service='payments'").run(),

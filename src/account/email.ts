@@ -1,4 +1,4 @@
-import type { MerchantEmailBinding, MerchantMailIntent } from './config.ts';
+import { EMAIL_LINK_EXPIRES_IN_SECONDS, type MerchantEmailBinding, type MerchantMailIntent } from './config.ts';
 
 export type CapturedMerchantMail = {
   email: string;
@@ -72,7 +72,7 @@ export function createMerchantEmailDelivery(options: {
       }
       if (!options.sendEmail) throw new Error('email_unavailable');
       const mail = MAIL[input.intent] ?? MAIL.signin;
-      const note = 'The link works once and expires in 5 minutes. If you didn\'t ask for this, you can ignore this email.';
+      const note = `The link works once and expires in ${EMAIL_LINK_EXPIRES_IN_SECONDS / 60} minutes. If you didn't ask for this, you can ignore this email.`;
       await options.sendEmail.send({
         to: input.email,
         from: { email: options.fromEmail ?? 'accounts@dinkuskit.com', name: 'DinkusKit' },

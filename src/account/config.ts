@@ -196,6 +196,12 @@ export const SHIP_SIGN_IN_CODE_SECONDS = 60;
 /** Better Auth's sign-in length and how often use extends it; set here so a Ship refresh extends it the same way. */
 export const SESSION_EXPIRES_IN_SECONDS = 7 * 24 * 60 * 60;
 export const SESSION_UPDATE_AGE_SECONDS = 24 * 60 * 60;
+/**
+ * How long an emailed sign-up, sign-in or recovery link works. A sign-up's saved details and their
+ * cookie last as long, so a link that arrives late can still finish it. Use whole minutes: the email
+ * and the check-your-email page say how many.
+ */
+export const EMAIL_LINK_EXPIRES_IN_SECONDS = 15 * 60;
 /** Commerce trades once per request that needs a service, including a shopper's payment status checks. */
 export const STORE_PASS_LIMIT_PER_MINUTE = 1200;
 export const CONNECTION_MAX_LIFETIME_MS = 600_000;
@@ -221,6 +227,12 @@ export function isProtectedAccountPath(pathname: string): boolean {
   if (pathname === '/account/.well-known/jwks.json') return false;
   if (isPublicAccountPath(pathname)) return false;
   return true;
+}
+
+/** What an account form shows above its fields. Better Auth returns a link that ran out or was already used as INVALID_TOKEN. */
+export function accountFormError(error: string | null, invalid: string): string | null {
+  if (error === 'INVALID_TOKEN') return 'That link ran out or was already used. Enter your email to get a new one.';
+  return error ? invalid : null;
 }
 
 export function safeAccountPath(candidate: string | null | undefined, fallback = '/account'): string {

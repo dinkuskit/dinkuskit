@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   completeLink,
@@ -11,6 +14,7 @@ import {
   takeMail,
   testSecret,
 } from './helpers/merchant-harness.mjs';
+import { startProductionEntry } from './helpers/production-entry.mjs';
 
 const ALICE = 'alice@merchant.example';
 const BOB = 'bob@merchant.example';
@@ -126,6 +130,45 @@ test('built workerd Astro routes: signup, isolation, persistence, CSRF, disable'
     }
   } finally {
     try { await first.worker.stop(); } catch {}
+  }
+});
+
+test('an email that arrives late still works for the 15 minutes it promises, then says the link ran out', async () => {
+  const persistTo = await mkdtemp(join(tmpdir(), 'dk-late-email-'));
+  let runtime;
+  try {
+    runtime = await startProductionEntry({ persistTo });
+    const text = async (jar, path) => (await request(runtime, jar, path)).text();
+    // Ages every waiting link and sign-up, as if its email had taken that long to arrive.
+    const arrivesAfter = async minutes => {
+      for (const { id, expiresAt } of await runtime.rows('SELECT id, expiresAt FROM verification')) {
+        await runtime.rows('UPDATE verification SET expiresAt = ? WHERE id = ?', new Date(Date.parse(expiresAt) - minutes * 60_000).toISOString(), id);
+      }
+      await runtime.rows('UPDATE dinkuskit_signup_attempt SET expires_at = expires_at - ?', minutes * 60);
+    };
+
+    const email = 'late-mail@merchant.example', jar = new Map();
+    const mail = await runtime.emailLink(jar, email);
+    assert.match(mail.text, /works once and expires in 15 minutes\./);
+    assert.match(await text(jar, '/account/check-email'), /works once and expires in 15 minutes\./);
+    assert.match(mail.sent.headers.getSetCookie().find(cookie => cookie.startsWith('dk-signup-attempt=')), /; Max-Age=900;/);
+    await arrivesAfter(14);
+    assert.equal((await request(runtime, jar, mail.path)).headers.get('location'), `${runtime.origin}/account`);
+    const { organizations } = await (await request(runtime, jar, '/api/account/organizations')).json();
+    assert.equal(organizations.length, 1, 'the sign-up details last as long as the link, so the account gets its business');
+
+    for (const page of ['signup', 'sign-in', 'recover']) {
+      const late = await runtime.emailLink(new Map(), email, page);
+      await arrivesAfter(16);
+      const back = new URL((await request(runtime, new Map(), late.path)).headers.get('location'), runtime.origin);
+      assert.equal(back.pathname, `/account/${page}`);
+      assert.match(await text(new Map(), back.pathname + back.search), /role="alert"[^>]*>That link ran out or was already used\. Enter your email to get a new one\.</);
+    }
+    assert.match(await text(new Map(), '/account/sign-in?error=invalid_email'), /role="alert"[^>]*>Enter a valid email\.</);
+    assert.match(await text(new Map(), '/account/signup?error=missing_intake'), /role="alert"[^>]*>Enter your email, a phone number/);
+  } finally {
+    await runtime?.stop();
+    await rm(persistTo, { recursive: true, force: true });
   }
 });
 

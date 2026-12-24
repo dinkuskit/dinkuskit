@@ -74,7 +74,7 @@ only compares declared metadata. It must keep raw bodies/URLs, credentials,
 runtime responses and errors out of CLI arguments, files, model output and
 receipts, preserve navigation policy, and stop on refusal. Ordinary navigation
 or a successful fixture callback does not prove such containment. Forwarding
-headers, actual 300-second validity, transport logging, asynchronous timeout
+headers, actual 15-minute validity, transport logging, asynchronous timeout
 and cancellation, and independent post-auth state remain live qualification
 requirements. No credential grant or generic browser administrator interface
 is provided by this module.

@@ -90,9 +90,8 @@ export async function startProductionEntry({ persistTo, from, shipSandboxRegistr
   const read = async response => ({ status: response.status, body: await response.json() });
   runtime.form = async (jar, path, fields) => request(runtime, jar, path, { method: 'POST', headers: FORM, body: await accountForm(runtime, jar, new URLSearchParams(fields)) });
 
-  /** Sign up or sign in through the page's form and the link in the email the Worker sent. */
-  runtime.signIn = async (email, page = 'signup') => {
-    const jar = new Map();
+  /** Send a page's form: the answer, and the words and link of the email the Worker sent. */
+  runtime.emailLink = async (jar, email, page = 'signup') => {
     const sent = await request(runtime, jar, `/account/${page}`, { method: 'POST', headers: FORM, body: new URLSearchParams({ email, agreement: 'on' }).toString() });
     assert.equal(sent.headers.get('location'), '/account/check-email');
     let message;
@@ -101,7 +100,12 @@ export async function startProductionEntry({ persistTo, from, shipSandboxRegistr
     }
     assert.ok(message, 'the Worker sent a sign-in email'); mail.splice(mail.indexOf(message), 1);
     const link = new URL(message.text.match(/https?:\/\/\S+/)[0]); assert.equal(link.origin, origin);
-    assert.equal((await request(runtime, jar, link.pathname + link.search)).headers.get('location'), `${origin}/account`);
+    return { sent, text: message.text, path: link.pathname + link.search };
+  };
+  /** Sign up or sign in through the page's form and the link in the email the Worker sent. */
+  runtime.signIn = async (email, page = 'signup') => {
+    const jar = new Map(), { path } = await runtime.emailLink(jar, email, page);
+    assert.equal((await request(runtime, jar, path)).headers.get('location'), `${origin}/account`);
     return jar;
   };
 

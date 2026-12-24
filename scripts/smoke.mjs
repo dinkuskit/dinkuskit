@@ -268,7 +268,12 @@ try {
     checks.push(`${path}: seeded CMS title and native block content on production workerd`);
     if (path === '/') {
       assert.ok(html.includes('the agent you choose help through the same tools, with only the access you give it'), 'Home describes the owner\'s own agent on the same tools, limited to the access given');
-      assert.ok(html.includes('take its key back any time'), 'Home says an agent\'s access can be taken back');
+      assert.ok(html.includes('take its key back whenever you want'), 'Home says an agent\'s access can be taken back');
+      assert.ok(
+        html.includes('href="https://dinkuskit.com/docs/reference/payments"')
+        && html.includes('>Payments adapter status</a>'),
+        'Home links its gateway adapters to their current status',
+      );
       assert.ok(!html.includes('one chat box'), 'Home does not promise universal actions from one chat box');
       checks.push('Home renders the owner\'s own agent on the same tools, limited and revocable access, no one chat box');
     }

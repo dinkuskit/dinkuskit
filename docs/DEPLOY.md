@@ -47,6 +47,23 @@ In the Cloudflare dashboard, onboard `dinkuskit.com` to Email Sending so the
 worker can send from `accounts@dinkuskit.com`. Without it, sign-up answers
 `email_unavailable` and nobody can create an account.
 
+**If account emails arrive late:** the worker hands each email to Cloudflare
+before it answers the form, so the wait comes after that. Open the late email
+in Email Service's [Activity log](https://developers.cloudflare.com/email-service/observability/logs/)
+and compare when it was sent with its delivery attempts:
+
+- **A `4xx` answer, then a retry:** the recipient's provider is slowing the
+  mail down. For Gmail, check `dinkuskit.com` in
+  [Postmaster Tools](https://postmaster.google.com/).
+- **A late first attempt:** Cloudflare held it, which it can do to a sender
+  with a [low reputation](https://developers.cloudflare.com/email-service/concepts/email-lifecycle/).
+  Ask Cloudflare support.
+- **Delivered right away:** the wait is in the recipient's mailbox, such as the
+  spam folder or a mail app that syncs slowly.
+
+Links work for 15 minutes (`EMAIL_LINK_EXPIRES_IN_SECONDS` in
+`src/account/config.ts`). Raise that only if the attempts show longer waits.
+
 ### 3. Secrets
 
 Never put these values in `wrangler.jsonc`, `.env`, source, or this document.

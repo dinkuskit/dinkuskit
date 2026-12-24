@@ -88,7 +88,11 @@ connect again. That note stays on the archive, not on the live list.
 - Sign-up, sign-in and recovery emails name the action in the subject, the
   first line and the button ("Finish creating your account", "Sign in to
   DinkusKit", "Recover your account"), say the link works once and expires in
-  5 minutes, and say the email can be ignored if it was not asked for.
+  15 minutes, and say the email can be ignored if it was not asked for.
+- `EMAIL_LINK_EXPIRES_IN_SECONDS` (`src/account/config.ts`) is that time. The
+  link, a sign-up's saved details, their cookie and the wording all use it, so
+  they run out together. A link opened too late or a second time goes back to
+  its form, which says so and offers a new one.
 - `/account/check-email` still never says whether an address has an account.
 - The approval email names the business instead of its ID: "Your business is
   approved on DinkusKit" or "Your business wasn't approved on DinkusKit".

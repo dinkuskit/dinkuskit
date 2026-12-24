@@ -613,7 +613,7 @@
               "_key": "home-0",
               "plugin_logo": "Commerce",
               "heading": "Your agent or your hands, same tools",
-              "body": "Running a business shouldn't require an engineering team. Do the work yourself in the EmDash admin, or let an agent you already use help through the same tools. Give it only the access it needs, and take its key back any time. If you are looking for an open-source Shopify, WooCommerce or BigCommerce alternative on Astro and Cloudflare, you can build an online store and grow into a business operating system without having to learn the technical side of running one. You bring your products and pages over with your agent or by hand; automated store import tools are not built yet."
+              "body": "Running a business shouldn't require an engineering team. Do the work yourself in the EmDash admin, or let an agent you already use help through the same tools. Give it only the access it needs, and take its key back whenever you want. If you are looking for an open-source Shopify, WooCommerce or BigCommerce alternative on Astro and Cloudflare, you can build an online store and grow into a business operating system without having to learn the technical side of running one. Moving an existing store is a fixed-scope project, done by hand, with your agent or with an agency: bring over your products and pages, keep the URLs you can, and redirect the rest in EmDash. A self-serve store importer is not built yet."
             },
             {
               "_type": "text_section",
@@ -629,7 +629,9 @@
               "_key": "home-2",
               "plugin_logo": "Payments",
               "heading": "Your site, your data, your payment account",
-              "body": "Your storefront and pages run on your own EmDash ecommerce CMS and Astro CMS on Cloudflare Workers, so you keep your site, your content and your customer relationships. Payments is online payment processing for the rest of us: it connects your business's own Stripe ecommerce account for headless checkout and card payments, so customers pay you directly. Authorize.net is next. You can place test orders first before opening your store to live payments."
+              "body": "Your storefront and pages run on your own EmDash ecommerce CMS and Astro CMS on Cloudflare Workers, so you keep your site, your content and your customer relationships. Payments is online payment processing for the rest of us: it connects your business's own Stripe ecommerce account for headless checkout and card payments, so customers pay you directly. Stripe and Authorize.net are both pluggable gateway adapters, and each store uses one. Today you can set up Stripe in test mode. Live payments are not open yet, and Authorize.net setup is not in a stable release yet. You can place test orders first before opening your store to live payments.",
+              "link_href": "https://dinkuskit.com/docs/reference/payments",
+              "link_label": "Payments adapter status"
             },
             {
               "_type": "text_section",

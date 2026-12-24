@@ -1,4 +1,4 @@
-import { MerchantUnavailableError, safeAccountPath, seeOther, unavailableResponse, SIGNUP_ATTEMPT_COOKIE, type MerchantMailIntent } from './config.ts';
+import { EMAIL_LINK_EXPIRES_IN_SECONDS, MerchantUnavailableError, safeAccountPath, seeOther, unavailableResponse, SIGNUP_ATTEMPT_COOKIE, type MerchantMailIntent } from './config.ts';
 import { getMerchantEnv } from './bindings.ts';
 import { createMerchantRuntime } from './auth.ts';
 import { disableMerchantAccount } from './store.ts';
@@ -45,7 +45,7 @@ export async function submitMagicLinkForm(context: AstroLike, intent: MerchantMa
       INSERT INTO dinkuskit_signup_attempt
         (attempt_id, email, phone, service_channel, promotional_email, promotional_sms, agreement_accepted, expires_at, created_at)
       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-    `).bind(attemptId, email, phone, serviceChannel, promotionalEmail, promotionalSms, t + 300, t).run();
+    `).bind(attemptId, email, phone, serviceChannel, promotionalEmail, promotionalSms, t + EMAIL_LINK_EXPIRES_IN_SECONDS, t).run();
     form.set('attempt_id', attemptId);
   }
   try {
@@ -65,7 +65,7 @@ export async function submitMagicLinkForm(context: AstroLike, intent: MerchantMa
   if (intent === 'signup') {
     response.headers.set(
       'set-cookie',
-      `${SIGNUP_ATTEMPT_COOKIE}=${encodeURIComponent(String(form.get('attempt_id') ?? ''))}; Max-Age=300; Path=/; HttpOnly; SameSite=Lax${env.MERCHANT_BASE_URL.startsWith('https:') ? '; Secure' : ''}`,
+      `${SIGNUP_ATTEMPT_COOKIE}=${encodeURIComponent(String(form.get('attempt_id') ?? ''))}; Max-Age=${EMAIL_LINK_EXPIRES_IN_SECONDS}; Path=/; HttpOnly; SameSite=Lax${env.MERCHANT_BASE_URL.startsWith('https:') ? '; Secure' : ''}`,
     );
   }
   return response;

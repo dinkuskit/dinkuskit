@@ -4,6 +4,8 @@
  * Everything in a feed is the store's own words: it is checked, cut to size and
  * kept as plain text, never trusted.
  */
+import { isReservedOrPrivateHostname } from '../../src/account/proof-fetch.ts';
+
 export const FEED_SCHEMA = 'dinkuskit.commerce.agent-catalog-feed/v1';
 export const FEED_PATH = '/feeds/agent-catalog.json';
 const MAX_PRODUCTS = 5000, MAX_VARIANTS = 250, MAX_IMAGES = 12;
@@ -58,7 +60,9 @@ function httpsUrl(value: unknown): string | null {
   if (typeof value !== 'string' || value.length > 2000) return null;
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' && !url.username && !url.password ? url.href : null;
+    if (url.protocol !== 'https:' || url.username || url.password) return null;
+    if (isReservedOrPrivateHostname(url.hostname)) return null;
+    return url.href;
   } catch {
     return null;
   }

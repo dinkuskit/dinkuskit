@@ -121,7 +121,8 @@ test('built workerd Astro routes: signup, isolation, persistence, CSRF, disable'
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           body: `email=${encodeURIComponent(BOB)}`,
         })).status, 303);
-        await request(restarted, new Map(), '/__proof/expire-verification', { method: 'POST', body: '{}' });
+        // No body: the route never reads one, and an unread body can make the dev proxy drop the next request.
+        await request(restarted, new Map(), '/__proof/expire-verification', { method: 'POST' });
         const expired = await completeProofMail(restarted, new Map(), BOB);
         assert.match(expired.headers.get('location') ?? '', /error=/);
       });

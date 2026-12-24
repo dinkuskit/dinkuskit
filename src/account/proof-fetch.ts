@@ -176,7 +176,7 @@ export function parseCanonicalSiteOrigin(input: string, options: { allowExactOri
   if (url.username || url.password || url.search || url.hash || url.pathname !== '/') {
     return { ok: false, reason: 'invalid_site_origin' };
   }
-  const loopback = isReservedOrPrivateHostname(url.hostname);
+  const reserved = isReservedOrPrivateHostname(url.hostname);
   if (url.protocol === 'http:') {
     // This exception is only for the request-scoped local test entry. It is
     // deliberately narrower than the general private-host policy.
@@ -188,10 +188,12 @@ export function parseCanonicalSiteOrigin(input: string, options: { allowExactOri
     ) {
       return { ok: true, origin: url.origin };
     }
-    return { ok: false, reason: loopback ? 'loopback_origin_rejected' : 'site_origin_must_be_https' };
+    const host = url.hostname.replace(/\.+$/, '').toLowerCase();
+    const isPlainSingleLabel = !host.includes('.') && !host.includes(':') && !PRIVATE_HOSTS.has(host) && !/^(?:0x[0-9a-f]+|\d+)$/.test(host);
+    return { ok: false, reason: reserved && !isPlainSingleLabel ? 'loopback_origin_rejected' : 'site_origin_must_be_https' };
   }
   if (url.protocol !== 'https:') return { ok: false, reason: 'invalid_site_origin' };
-  if (loopback) return { ok: false, reason: 'private_site_origin' };
+  if (reserved) return { ok: false, reason: 'private_site_origin' };
   return { ok: true, origin: url.origin };
 }
 

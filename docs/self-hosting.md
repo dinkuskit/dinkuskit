@@ -1,163 +1,120 @@
-# Self-hosting
+# Run your own store
 
-This is the order for a merchant who runs DinkusKit on their own Cloudflare account. dinkuskit.com keeps its own sign-in, account pages, and API routes. Those do not move. The pass service in this repository is the piece that replaces dinkuskit.com for Connect, store keys, five-minute passes, the public key set, and checkout settings.
+Your store runs on your own Cloudflare account and takes payments with your own Stripe or Authorize.net account. Create it, deploy it, and paste your payment keys in the store admin. Selling, taking payments and refunding need no DinkusKit account, no Connect step and no DinkusKit service.
 
-## Before you provision anything
-
-In EmDash's plugin Registry, check that you can install a released version of **DinkusKit Commerce (self-hosted)** (`dinkus-commerce-self-hosted`). For checkout, you also need a compatible Payments plugin that can connect to your own pass service. For labels, check for compatible Ship support as well. The standard hosted listings are not substitutes. A branch build or a passing local test does not make a listing installable.
-
-If the releases you need are not available, stop here. You can still [test the pass service locally](#local-test-with-no-deploy) without creating Cloudflare resources or changing your store. If you already use hosted Commerce, leave it connected: the self-hosted listing has a separate Registry installation ID and cannot upgrade that install in place.
-
-Once the releases are available, set up the pieces in the order below. Each worker can live in the same Cloudflare account or in its own account. Keep each secret on the worker that uses it.
-
-## Ownership map
-
-| Piece | Who runs it | Account that holds the secret | What it talks to |
-| --- | --- | --- | --- |
-| 1. Pass service | You, from this repository (`pass-service/`) | Your Cloudflare account for this worker. Secrets: `MERCHANT_JWT_PRIVATE_JWK` (signing key) and `PASS_OWNER_TOKEN` (approve and checkout settings). The D1 database stores only the SHA-256 of each store key. | The store's proof URL during Approve. `GET {PAYMENTS_ORIGIN}/v1/status` when Commerce reads checkout settings. |
-| 2. Payments Worker | You, from [dinkuskit/payments](https://github.com/dinkuskit/payments) | The Cloudflare account for that worker. Stripe or Authorize.net credentials live only here. Payments never receives the pass-service signing key. | Verifies passes with the pass service public key set. The pass service calls its `GET /v1/status`. |
-| 3. Ship Worker | You, from [dinkuskit/ship](https://github.com/dinkuskit/ship) | The Cloudflare account for that worker. Carrier credentials live only here. | Verifies passes with the same public key set. Commerce sends orders here only after checkout settings name this origin. |
-| 4. Commerce (self-hosted) | You install the Registry listing on the store | The EmDash Registry listing. It does not hold the signing key, the owner token, or the processor secret. The store keeps each plugin's store key in that plugin's encrypted setting. | Pass service Connect, pass, and checkout-settings routes. |
-| 5. The store | You, an EmDash site on its public https address | The Cloudflare account for the site. EmDash admin tokens stay here. | The listing from step 4, which then calls the pass service. |
-
-`PASS_ISSUER`, `PAYMENTS_ORIGIN`, `SHIP_ORIGIN`, `COUPONS_ORIGIN`, `PASS_OWNER_EMAIL`, and `SELF_HOSTED_COMMERCE_CALLBACK` are plain settings in `pass-service/wrangler.jsonc`, not secrets. The signing key and the owner token are Worker secrets. Wrangler must not print them into a file you commit.
-
-## How the pieces call each other
-
-1. Commerce (or Ship) presses Connect. The plugin sends `POST {pass}/api/store-connections`.
-2. You open the approve link, which is `{pass}/account/connect?connection_id=…`, enter the owner token, and press Approve. The pass service reads the store's registered proof URL and checks it field for field.
-3. The listing sends `POST {pass}/api/store-connections/token` and keeps the `dk_store_` key. Only the hash is stored in the pass service database.
-4. The listing trades that key at `POST {pass}/api/store-passes` for a pass that lasts 300 seconds.
-5. Commerce reads `GET {pass}/api/commerce-settings` with a `commerce:settings` pass. The JSON names `issuer` (your `PASS_ISSUER`), `paymentsOrigin`, and, once those services are on, Ship and Coupons.
-6. While building that JSON, the pass service calls `GET {PAYMENTS_ORIGIN}/v1/status` with a `payments:admin` pass.
-7. Payments and Ship check passes against `{PASS_ISSUER}/.well-known/jwks.json`. The `iss` claim is `PASS_ISSUER` exactly.
-
-A missing, malformed, unknown, replaced, or disconnected store key is refused with `401` and `invalid_store_key`. A key presented for the wrong store is `403` and `site_mismatch`. A plugin key asked for a pass it is not allowed is `403` and `scope_not_allowed`.
-
-## 1. Pass service
-
-Use Node 24. From a checkout of this repository:
-
-```sh
-npm ci
-```
-
-Create a D1 database named `dinkuskit-pass-service` in the Cloudflare account that will run this worker. Copy `pass-service/wrangler.jsonc` aside if you do not want the placeholder values in git, and set:
-
-| Setting | Value |
+| Part | Where it runs |
 | --- | --- |
-| `database_id` | The id from the D1 database you just created. The `00000000-0000-0000-0000-000000000030` value in git is a placeholder. |
-| `PASS_ISSUER` | The public https issuer, with no trailing slash, user name, query, or hash. Use `https://passes.example.com` (your real host). The worker signs `iss` with this exact string and rejects a trailing slash. The public key set is then `https://passes.example.com/.well-known/jwks.json`. |
-| `PAYMENTS_ORIGIN` | The https origin of the Payments Worker from step 2. You can fill this in before that worker is deployed, as long as the host will be that origin. |
-| `SHIP_ORIGIN` | The https origin of the Ship Worker from step 3. |
-| `COUPONS_ORIGIN` | The https origin checkout settings should name if Coupons is later turned on. Coupons is not one of the five pieces. Leave it off until that host is real. The worker still requires the setting. |
-| `PASS_OWNER_EMAIL` | Your email. It is stored on the owner row the first time you approve. It is not a dinkuskit.com login, and this worker has no password sign-in. |
-| `PASS_BASE_URL` | Optional. Approve links use it. Leave it unset to use the origin of `PASS_ISSUER`. |
-| `SELF_HOSTED_COMMERCE_CALLBACK` | The exact https callback of the **Commerce (self-hosted)** listing on your store, for example `https://store.example.com/_emdash/admin/plugins/r_selfhostedcomm01/settings`. This is a plain `vars` setting, not a secret. The pass service accepts only this exact origin and path for that listing (no wildcard). Without it, a `POST /api/store-connections` from that listing is refused with `invalid_callback`. Its origin is also the only store the Ship plugin may register, so set it even if you use Ship without Commerce. See step 4. |
+| Shop, cart, checkout, orders and admin | Your Cloudflare Worker and D1 database |
+| Payments | Your Stripe or Authorize.net account, called directly by your store |
+| Shipping labels (optional) | DinkusKit's hosted Ship service, or [your own](#optional-run-ship-yourself) |
 
-Put a custom domain on the worker that matches that issuer's host.
+## Before you start
 
-Create the signing key and the owner token in a terminal. Do not write them into `wrangler.jsonc`, a `.env` file, or the database. Wrangler secrets cannot be read back, so any value you upload is gone unless you saved it first.
+**Check the releases first.** This path is newer than some of the published packages. As of 24 December 2026:
 
-> **Save the owner token first, then upload the saved value.** The owner token is the value you will type on the approve page and on the checkout-settings page. Generate it, copy it into a password manager (or hold it in a shell variable you control) right away, and only then run `wrangler secret put`. If you close the terminal before saving it, the value is lost — you have to generate and upload a new token.
+| Package | You need | Published |
+| --- | --- | --- |
+| `@dinkuskit/create` | `0.2.0` or newer | `0.1.0`, whose template has no deploy command and no direct payment keys |
+| Commerce | Newer than `0.9.0` | Stable `0.9.0`; beta `0.10.0-beta.2` |
+| Payments | Newer than `0.6.1` | Stable `0.6.1`; beta `0.7.0-beta.2` |
 
-To rotate the owner token later, generate and save a new value the same way, upload it with `wrangler secret put PASS_OWNER_TOKEN`, and redeploy the pass service. The previous token stops working as soon as the new worker is live, and the new token takes its place on the approve and checkout-settings pages.
+Run `npm view @dinkuskit/create version`. If it prints `0.1.0`, wait for the next release, or work from the [Store Starter source](https://github.com/dinkuskit/template-store/blob/main/docs/v1-setup.md). A store made with `0.2.0` pins the two betas above.
 
-Generate the owner token, keep a copy, then upload the copy:
+**Test before you sell.** No payment has been made this way yet with a real Stripe or Authorize.net account on a deployed store. Start with test keys.
 
-```sh
-PASS_OWNER_TOKEN=$(openssl rand -hex 32)
-# Save $PASS_OWNER_TOKEN in your password manager NOW — before you upload it.
-# You cannot read it back from Cloudflare after `wrangler secret put`.
-printf '%s' "$PASS_OWNER_TOKEN" | npx wrangler secret put PASS_OWNER_TOKEN --config pass-service/wrangler.jsonc
-```
+You also need:
 
-Create the signing key:
+- Node.js 24.15 or a newer 24 release, and pnpm 11;
+- a Cloudflare account on the Workers Paid plan, which EmDash's plugin sandbox requires;
+- a Stripe or Authorize.net account.
+
+## 1. Create the store
 
 ```sh
-node scripts/generate-signing-key.mjs | npx wrangler secret put MERCHANT_JWT_PRIVATE_JWK --config pass-service/wrangler.jsonc
+npm create @dinkuskit@latest my-store
+cd my-store
+pnpm dev
 ```
 
-You type the saved owner token on the approve page and on the checkout-settings page. The signing key is also never shown again — it lives only as `MERCHANT_JWT_PRIVATE_JWK` in Cloudflare. To rotate or replace it, generate a new one and put the secret again; the pass service immediately publishes and accepts only the public key derived from the currently configured `MERCHANT_JWT_PRIVATE_JWK` and serves `/.well-known/jwks.json` with `cache-control: no-store`. Downstream verifiers (Payments and Ship) stop trusting unexpired passes from the previous key once they refresh JWKS, and at latest when those passes' 5-minute TTL expires.
+Open the `http://localhost:4321` address, then `/_emdash/admin`. Use `localhost`, not `127.0.0.1`: browsers refuse to make the admin passkey on an IP address.
 
-Deploy when the settings and secrets are in place:
+Commerce, Payments and Email come with the store. Do not also install them from the Registry.
+
+**Back up the `EMDASH_ENCRYPTION_KEY` in `.env`.** It encrypts your saved payment keys. If you lose it, they cannot be read and you have to enter them again.
+
+## 2. Deploy it
 
 ```sh
-npx wrangler deploy --config pass-service/wrangler.jsonc
+pnpm exec wrangler login
+pnpm run deploy
 ```
 
-The first request creates the tables from `migrations/merchant` (the same schema dinkuskit.com accounts use). Do not also run `wrangler d1 migrations apply` against that database. A second apply will fail once the tables exist.
+Write `pnpm run deploy`: plain `pnpm deploy` is a different pnpm command.
 
-Open `https://passes.example.com/.well-known/jwks.json` (your issuer, plus `/.well-known/jwks.json`). Confirm it returns a `keys` array containing the active ES256 public key derived from `MERCHANT_JWT_PRIVATE_JWK` right away, before the first pass is signed.
+The deploy creates the store's database, file storage and key-value storage, and writes their ids to `wrangler.jsonc`. Commit that file, because the next deploy uses it to find your store's data. It holds nothing secret.
 
-## 2. Payments Worker
+Keep the one-minute cron trigger in that file. It finds payments whose notice was lost and whose shopper never came back.
 
-Deploy the Payments Worker from [dinkuskit/payments](https://github.com/dinkuskit/payments) onto the Cloudflare account that should hold the processor credentials. Follow that repository's deploy notes for Stripe or Authorize.net. Those credentials are Payments secrets. They do not go on the pass service, on Ship, or on the store.
+On a new store the command also prints a one-time link. Open it to make the first admin account.
 
-Point Payments at this pass service:
+## 3. Add your payment keys
 
-- Issuer: the same `PASS_ISSUER` string.
-- Public keys: `{PASS_ISSUER}/.well-known/jwks.json`.
-- Checkout passes use audience `dinkus-payments` and scope `payments:checkout`. The status call from the pass service uses scope `payments:admin`.
+In the store admin, open **Store > Payment settings** and paste the keys for one provider:
 
-`PAYMENTS_ORIGIN` on the pass service must be the origin shoppers and the pass service can reach, including `https://`.
+| Provider | What to paste |
+| --- | --- |
+| Stripe | Your secret key. The key itself says whether it is test or live. |
+| Authorize.net | Your API Login ID, Transaction Key and Signature Key. Choose test or live. Turn on the Transaction Details API in your Authorize.net account first. |
 
-## 3. Ship Worker
+Paste keys only on that page. They are saved encrypted, and they do not belong in `.env`, `wrangler.jsonc` or a Worker secret. On a public HTTPS store, Payments also sets up the provider's payment notices for you.
 
-Deploy the Ship Worker from [dinkuskit/ship](https://github.com/dinkuskit/ship) onto the Cloudflare account that should hold the carrier credentials. Those credentials stay on Ship.
+The Payments guides cover [Stripe](https://github.com/dinkuskit/payments/blob/main/docs/direct-stripe.md#saving-a-key), including restricted keys, and [Authorize.net](https://github.com/dinkuskit/payments/blob/main/docs/direct-authorize-net.md#saving-the-keys).
 
-Point Ship at the same issuer and the same public key set. Ship passes use audience `dinkus-ship`. The store admin uses scope `ship:admin`. Commerce, or the Ship plugin itself, uses scope `ship:orders` to send an order. `SHIP_ORIGIN` on the pass service is always the origin checkout settings name after Ship is connected (the hosted `SHIP_SANDBOX_REGISTRATION` sandbox override is not used when self-hosting, and setting it on the pass service fails closed).
+## 4. Check it
 
-You can skip Ship until you need labels. Ship does not need Commerce or Payments connected first, but `SELF_HOSTED_COMMERCE_CALLBACK` must name your store: without it Ship's Connect answers `connect_commerce_first`. Checkout settings leave Ship out until the Ship plugin is connected.
+1. In **Products**, add a product with a name, SKU and regular price, and publish its page. A draft stays off the shop.
+2. If the product ships, save a shipping rate in **Store > Commerce settings**.
+3. Signed in as an Administrator, open `/_emdash/api/dinkus/health` on your store. `checkoutOpen` should be `true`. If it is not, `banners` says what to fix.
+4. Place an order with your provider's test card and find it in **Store > Orders**.
 
-## 4. Commerce (self-hosted)
+If you put Cloudflare Access in front of the store, add the [bypasses it needs](https://github.com/dinkuskit/template-store/blob/main/docs/DEPLOY.md#rule) so payment notices can arrive.
 
-In the store's plugin screen, install the EmDash Registry listing **Commerce (self-hosted)**. Its account base is the pass service origin (`PASS_BASE_URL`, or the origin of `PASS_ISSUER`). It must not be `https://dinkuskit.com`.
+## One Registry listing
 
-That listing is what presses Connect, stores the Commerce store key, trades it for passes, and reads checkout settings. Payments and Ship plugins on the same store Connect to this same pass service the same way: Payments after Commerce, and Ship before or after it. Ship can register only the store named in `SELF_HOSTED_COMMERCE_CALLBACK`. Hosted Registry plugins that call dinkuskit.com are the wrong install for this path.
+Commerce has one Registry listing, `dinkus-commerce`, and Payments has one, `dinkus-payments`. Each covers every store, whether or not it uses DinkusKit's hosted services. There is no separate self-hosted listing to look for.
 
-The self-hosted listing has its own Registry installation id, different from the hosted `r_gshdrqaldna3r7sn` and `r_fjzjvld3ssb4j63o`. The pass service therefore knows it only when you name its exact callback.
+The Store Starter already includes both plugins. If you add them to a site you built another way, your store's own code must carry messages between them. The Store Starter's [host package](https://github.com/dinkuskit/template-store/tree/main/packages/host) does this, and the Payments guide lists [what a store needs](https://github.com/dinkuskit/payments/blob/main/docs/DEPLOY.md#a-store-no-payments-server-to-deploy).
 
-### Register Commerce with the pass service before directing users
+## Optional: run Ship yourself
 
-Do this registration before you tell anyone to use the storefront or press **Connect** as a shopper.
+Ship is optional. Without it, you mark orders shipped by hand. By default the Ship plugin uses the hosted service at `ship.dinkuskit.com`. A developer can run that same service on your Cloudflare account instead ([ship#139](https://github.com/dinkuskit/ship/pull/139)):
 
-1. Point the listing at your pass service (step 4 above: `PASS_BASE_URL`, or the origin of `PASS_ISSUER`). Confirm the base is not `https://dinkuskit.com`.
-2. Open that installed listing's **Commerce settings** and copy its public HTTPS settings URL before pressing **Connect**. The `callback_uri` is the store origin plus `/_emdash/admin/plugins/{installed-plugin-id}/settings`, for example `https://store.example.com/_emdash/admin/plugins/r_selfhostedcomm01/settings`. Do not use the hosted listing's ID or copy a query or fragment.
-3. Add that exact value to `SELF_HOSTED_COMMERCE_CALLBACK` in `pass-service/wrangler.jsonc` `vars`, and redeploy the pass service with `npx wrangler deploy --config pass-service/wrangler.jsonc`. The value must be an https URL with that origin and that path, with no user name, query, or hash. The pass service accepts only that one origin and path for `dinkus-commerce-emdash` / `commerce` — it never accepts a wildcard. The system will reject a `POST /api/store-connections` whose `callback_uri` does not match it with `invalid_callback`, and that is fixed only by adding the matching `SELF_HOSTED_COMMERCE_CALLBACK` and redeploying.
-4. Register that store's site origin with the pass service: the listing sends `POST {pass}/api/store-connections` from the public https address in step 5. The pass service creates a pending connection and shows the approve link.
-5. You approve that connection as the owner at `{pass}/account/connect` with the saved owner token. The listing then fetches its `dk_store_` key at `POST {pass}/api/store-connections/token` and keeps it only in that plugin's encrypted setting. Only the hash lives in the pass service database. A wrong owner token is refused with `invalid_owner_token` and leaves the connection pending.
-6. Save checkout settings at `{pass}/account/settings` with the same owner token, the store ID from the approval, and the shipping and Test/Live choice. Commerce's **Get checkout settings** then calls `GET {pass}/api/commerce-settings` with a short-lived `commerce:settings` pass.
+1. Deploy the Ship service from [dinkuskit/ship](https://github.com/dinkuskit/ship) with its self-host configuration, on a hostname you own.
+2. Set `SHIP_STORE_IDS` on that service to your DinkusKit Store ID, or to several separated by commas. The **Shipments** page shows the ID once Ship is connected. While it is empty, the service refuses every store.
+3. Mount `@dinkuskit/ship` from npm in your store's code, and set the plugin's `serviceOrigin` setting to your service's `https://` address. An Administrator must then press **Save** once in the plugin's settings.
 
-Only after step 5 has stored the Commerce store key and step 6 has saved settings may you direct users to **Connect** Payments or to shop. Sending a shopper or the storefront to Connect, checkout, or `GET {pass}/api/commerce-settings` before Commerce is registered fails with `commerce_not_set_up`, `invalid_store_key`, or a pass service `401`/`409` — there is no registered Commerce store to sign a pass for. Keep the store in house until **Get checkout settings** returns `issuer`, `paymentsOrigin`, and `siteId` for your store. Once the callback is configured, the same flow is exercised by `npm run test:pass-service` with the configured self-hosted Commerce callback.
+A Ship installed from the Registry cannot use `serviceOrigin`. It always calls hosted Ship.
 
-## 5. The store
+What to know first:
 
-Use an EmDash site served on its public https address. You are an Administrator there. The address must be the public origin Connect will check. A private address, or plain http, is refused.
+- **Ship still uses Connect.** An Administrator presses **Connect** in **Store > Shipments** and the business owner approves it at DinkusKit.com, even when you run the service yourself.
+- **It needs a newer plugin.** Ship `0.4.0` and `0.5.0-beta.1` do not have `serviceOrigin`.
+- **Labels are test only.** Ship uses the Pitney Bowes sandbox, so no label is postage you can mail with.
+- **It is new.** It has passed automated tests, but has not yet been run on a real Cloudflare account.
 
-1. Install **Commerce (self-hosted)** from step 4 and set its account base to your pass service origin.
-2. Register Commerce with the pass service first (step 4, Register Commerce). Open Commerce settings and press **Connect**. Do not invite shoppers to checkout until this registration is approved and checkout settings are saved.
-3. Open the approve link. It is on your pass service, at `/account/connect`. Type the saved owner token and press **Approve**. Go back to the store. The page finishes on its own and shows the store ID. Copy that ID.
-4. Connect Payments the same way, then Ship if you want labels. Commerce has to be connected and approved before Payments — each plugin gets its own store key. Nothing is pasted.
-5. Open `https://passes.example.com/account/settings` on your pass service. Enter the saved owner token, the store ID, the shipping charge (free, or a flat amount in dollars), and **Test** or **Live**. Press **Save checkout settings**.
-6. In Commerce settings, press **Get checkout settings**. The page can say settings are current only after Payments is connected and its processor setup is far enough for `GET /v1/status` to name the account. Until then Commerce is told which step is left. Do not direct users to checkout until this returns settings for your `issuer`.
+Follow Ship's [self-hosting guide](https://github.com/dinkuskit/ship/blob/main/docs/self-hosting.md) for the full steps.
 
-Use **Test** until a real payment has been proved on purpose. **Live** is real money.
+## If your store already uses Connect
 
-A later Connect for the same plugin replaces that plugin's key. The previous key then fails with `invalid_store_key`.
+Commerce `0.9.0`, Payments `0.6.1` and earlier take payments through DinkusKit's hosted service and still need Connect. Keep the store connected and stay on those versions until its own code supports direct payments. When you move:
 
-## Check the wiring
+1. Let open checkouts finish. A payment made on an old payment page after the update does not create an order.
+2. Update Commerce and Payments together, then paste your own keys as in [step 3](#3-add-your-payment-keys). The old connection does not carry over.
+3. If you sell products that ship, save a shipping rate in **Store > Commerce settings**.
+4. At DinkusKit.com, open **Your stores** and disconnect Commerce and Payments. Leave Ship connected if you use it.
 
-From your own machine, after deploy, a Connect that has not been approved stays pending. A wrong owner token does not approve it. A store key you invent, or a key from another store, does not receive a pass.
+[Shared store connections](shared-store-connections.md) describes the Connect protocol those versions and Ship use.
 
-After the store is connected and checkout settings are saved, Commerce's **Get checkout settings** is the check that matters: the JSON `issuer` is your `PASS_ISSUER`, `paymentsOrigin` is your Payments Worker, and `siteId` is the store ID from Connect.
+## The older pass service
 
-## Local test, with no deploy
-
-```sh
-npm run test:pass-service
-```
-
-That run builds `pass-service/wrangler.jsonc` with `wrangler deploy --dry-run` and walks a synthetic store through Connect, a store key, a 300-second pass, the public key set, and checkout settings. It also checks that a bad store key is refused. It does not create a Cloudflare resource and it does not deploy.
-
-dinkuskit.com account tests stay as they are: `npm run test:foundation`, `npm run test:merchant`, `npm run test:shared-store`, and `node scripts/verify-ci.mjs accounts`.
+An earlier design had merchants run their own copy of DinkusKit's sign-in and pass service. New stores do not need it. Its ownership map and deploy steps are kept in [Legacy: running your own pass service](legacy-pass-service.md).

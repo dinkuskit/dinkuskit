@@ -2,7 +2,9 @@
 
 The EmDash-powered public website and account experience for DinkusKit at **https://dinkuskit.com**. Read the [organization vision](https://github.com/dinkuskit/.github/blob/36aab690a7ef66dc119aab70e258ea979c54841a/VISION.md) for the broader direction and [planning boundaries](https://github.com/dinkuskit/.github/blob/36aab690a7ef66dc119aab70e258ea979c54841a/ROADMAP.md) for current scope.
 
-Public pages are seeded CMS content on Cloudflare Workers and D1. Merchant signup, sign-in, recovery, and logout are real Better Auth routes. They use a separate merchant D1, cookie namespace, and `Astro.locals.merchant`. They do not sign anyone into the EmDash editor. Store Connect reads each store's registered proof route. Commerce or Ship registers the store, and Payments connects once Commerce has, each with its own key and explicit grants; Inventory's local contract does not establish a Registry publisher identity. See [shared store connections](docs/shared-store-connections.md) for current order, permissions, and proof limits. Independent peer connections are accepted direction, not an implemented replacement for this path. Inventory is coming soon and is not required for Commerce. `/start` is the setup checklist and `/getting-started` ("How it works") explains how DinkusKit fits together; it links the storefront playground and the template setup guide.
+Public pages are seeded CMS content on Cloudflare Workers and D1. Merchant signup, sign-in, recovery, and logout are real Better Auth routes. They use a separate merchant D1, cookie namespace, and `Astro.locals.merchant`. They do not sign anyone into the EmDash editor.
+
+New stores do not connect here to take payments. They run on the merchant's own Cloudflare account with the merchant's own Stripe or Authorize.net keys: see [Run your own store](docs/self-hosting.md) for the steps and the releases they need. Store Connect serves Ship, and stores on Commerce 0.9.0, Payments 0.6.1 or earlier. It reads each store's registered proof route. Commerce or Ship registers the store, and Payments connects once Commerce has, each with its own key and explicit grants; Inventory's local contract does not establish a Registry publisher identity. See [shared store connections](docs/shared-store-connections.md) for current order, permissions, and proof limits. Independent peer connections are accepted direction, not an implemented replacement for this path. Inventory is coming soon and is not required for Commerce. `/start` is the setup checklist and `/getting-started` ("How it works") explains how DinkusKit fits together; it links the storefront playground and the template setup guide.
 
 ## Run locally
 
@@ -60,7 +62,8 @@ The smoke expectations refer to the original starter content. If you edit that c
 
 - [Product charter](docs/CHARTER.md)
 - [Getting started](docs/getting-started.md)
-- [Self-hosting](docs/self-hosting.md)
+- [Run your own store](docs/self-hosting.md)
+- [Legacy pass service](docs/legacy-pass-service.md)
 - [Documentation drafts and local preview](docs/documentation-authoring.md)
 - [Optional DinkusGuide pilot and controlled UI proof](docs/dinkusguide-pilot.md)
 - [Hosted runtime candidate runbook](docs/hosted-runtime-candidate.md)

@@ -523,7 +523,8 @@ curl --include --silent https://dinkuskit.com/_emdash
 Then click through once by hand:
 
 1. Open `https://dinkuskit.com/account/signup`, sign up, and open the emailed link.
-2. On a test store with the Payments plugin from the Registry, press Connect.
+2. On a test store with Payments 0.6.1 or earlier from the Registry, press Connect.
+   Later Payments releases have no Connect step.
    The plugin sends you to
    `https://dinkuskit.com/account/connect?connection_id=<pending-connection-id>`.
    The `connection_id` comes from the plugin; never replace it with a fixed value.

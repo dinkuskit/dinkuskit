@@ -4,6 +4,11 @@ An organization owns one canonical store identity across connected services.
 Each service requires its own explicit Owner consent. Admission never connects a
 store or activates a service; one service's consent never authorizes another.
 
+> **Who this is for.** This protocol serves Ship, and stores on Commerce 0.9.0,
+> Payments 0.6.1 or earlier. Later Commerce and Payments releases have no Connect
+> step: the store takes payments with its own Stripe or Authorize.net keys. To set
+> up a new store, see [Run your own store](self-hosting.md).
+
 ## Current path, history, and direction
 
 Current source lets **Commerce or Ship register the store**, whichever connects

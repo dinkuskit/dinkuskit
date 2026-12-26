@@ -1,6 +1,6 @@
 ---
 import type { BlockValue } from 'emdash/ui';
-import { startAccountView } from '../sandbox/stored-content.ts';
+import { startAccountView } from '../lib/stored-content.ts';
 
 type StartAccountValue = BlockValue & {
   signed_out_text?: string;
@@ -9,9 +9,6 @@ type StartAccountValue = BlockValue & {
   signed_in_text?: string;
   stores_label?: string;
   account_label?: string;
-  // Optional so a live block saved before the sandbox existed keeps showing
-  // only its original account actions until an editor fills this in.
-  sandbox_label?: string;
 };
 
 interface Props { value: StartAccountValue; signedInAs: string | null }

@@ -113,11 +113,6 @@
               "label": "Account link",
               "type": "string",
               "required": true
-            },
-            {
-              "slug": "sandbox_label",
-              "label": "Sandbox simulation link",
-              "type": "string"
             }
           ]
         }
@@ -326,49 +321,6 @@
           ]
         }
       ]
-    },
-    {
-      "slug": "sandbox_simulator",
-      "label": "Sandbox simulator",
-      "category": "Sandbox page",
-      "description": "The Storefront order workflow copy and disposable simulator. Code draws the simulation; editors own these labels.",
-      "currentVersion": 1,
-      "versions": [
-        {
-          "version": 1,
-          "fields": [
-            {
-              "slug": "eyebrow",
-              "label": "Eyebrow",
-              "type": "string"
-            },
-            {
-              "slug": "storefront_label",
-              "label": "Storefront workflow label",
-              "type": "string",
-              "required": true
-            },
-            {
-              "slug": "storefront_blurb",
-              "label": "Storefront workflow description",
-              "type": "text",
-              "required": true
-            },
-            {
-              "slug": "back_label",
-              "label": "Back link label",
-              "type": "string",
-              "required": true
-            },
-            {
-              "slug": "back_href",
-              "label": "Back link URL",
-              "type": "string",
-              "required": true
-            }
-          ]
-        }
-      ]
     }
   ],
   "collections": [
@@ -424,8 +376,7 @@
               "start_paths",
               "start_prerequisites",
               "start_step",
-              "plugin_row",
-              "sandbox_simulator"
+              "plugin_row"
             ],
             "maxItems": 20
           }
@@ -756,8 +707,7 @@
               "sign_in_label": "Sign in",
               "signed_in_text": "Signed in as",
               "stores_label": "Your stores",
-              "account_label": "Your account",
-              "sandbox_label": "Simulate a Dinkus Run"
+              "account_label": "Your account"
             },
             {
               "_type": "start_prerequisites",
@@ -892,27 +842,6 @@
               "link_label": "Try the Playground",
               "second_link_href": "https://dinkuskit.com/getting-started",
               "second_link_label": "How it works"
-            }
-          ]
-        }
-      },
-      {
-        "id": "sandbox",
-        "slug": "sandbox",
-        "status": "published",
-        "data": {
-          "title": "Simulate a Dinkus Run",
-          "description": "One click plays a full storefront order workflow with disposable test data. Nothing touches your live stores, your processor, or your carrier accounts.",
-          "layout": [
-            {
-              "_type": "sandbox_simulator",
-              "_version": 1,
-              "_key": "sandbox-0",
-              "eyebrow": "First use = first win",
-              "storefront_label": "Storefront order workflow",
-              "storefront_blurb": "Customer order, test payment capture, and a voided test USPS shipping label across Commerce, Payments, and Ship.",
-              "back_label": "Back to getting started",
-              "back_href": "/start"
             }
           ]
         }

@@ -24,8 +24,9 @@ Top to bottom:
    - waiting for approval: approval comes by email, and a store can connect
      after that;
    - not approved: the business cannot connect a store;
-   - approved with no store: install the DinkusKit Payments plugin in the
-     EmDash store, open its setup page and press Connect;
+   - approved with no store: install the DinkusKit Commerce plugin in the
+     EmDash store, open Commerce Settings and press Connect, or press Connect
+     in the Ship plugin to use Ship without Commerce;
    - store connected: the addresses of stores that still have a service
      turned on, and **Set up your store**, which opens `/account/sites`;
    - staff (not the owner): what they can do, in plain words.
@@ -51,7 +52,7 @@ The heading is "Your stores" and the page names the business. It lists a
 store only while that store still has a service turned on. With no store
 connected, it says to install the DinkusKit Commerce plugin in the EmDash
 store, open Commerce Settings and press Connect, then do the same in Payments
-and Ship. Set up Commerce shows which plugins are connected and the checkout
+and Ship, or to press Connect in the Ship plugin alone. Set up Commerce shows which plugins are connected and the checkout
 settings Commerce reads by itself; there is no store key to make or paste.
 That section is only for those connected stores. Owners see plain-link
 **Plugins · Shipping · Payments** navigation below each store's origin and ID,
@@ -87,7 +88,11 @@ connect again. That note stays on the archive, not on the live list.
 - Sign-up, sign-in and recovery emails name the action in the subject, the
   first line and the button ("Finish creating your account", "Sign in to
   DinkusKit", "Recover your account"), say the link works once and expires in
-  5 minutes, and say the email can be ignored if it was not asked for.
+  15 minutes, and say the email can be ignored if it was not asked for.
+- `EMAIL_LINK_EXPIRES_IN_SECONDS` (`src/account/config.ts`) is that time. The
+  link, a sign-up's saved details, their cookie and the wording all use it, so
+  they run out together. A link opened too late or a second time goes back to
+  its form, which says so and offers a new one.
 - `/account/check-email` still never says whether an address has an account.
 - The approval email names the business instead of its ID: "Your business is
   approved on DinkusKit" or "Your business wasn't approved on DinkusKit".

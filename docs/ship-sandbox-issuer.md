@@ -14,6 +14,8 @@ shared consent. Production Ship passes are refused for the registered site.
 
 Sandbox `/api/store-passes` requests contain exactly `site_id`, `scope`, `audience`
 and `generation`; scope must be `ship:orders`. Generation must match registration.
+Only Commerce's store key may trade for it: the Ship plugin's key has `ship:orders` for
+production Ship, and gets 403 `scope_not_allowed` here.
 Persisted Commerce settings must exist with `live = 0`. Legacy requests keep their
 existing three fields. The sandbox JWT adds only `ship_recipient`,
 `ship_generation`, `ship_mode` to the existing claims; it does not attest an order,

@@ -1,11 +1,11 @@
 ---
 import Site from '../../layouts/Site.astro';
 import { submitMagicLinkForm } from '../../account/actions.ts';
-import { safeAccountPath } from '../../account/config.ts';
+import { accountFormError, safeAccountPath } from '../../account/config.ts';
 
 export const prerender = false;
 if (Astro.request.method === 'POST') return submitMagicLinkForm(Astro, 'signup');
-const error = Astro.url.searchParams.get('error');
+const error = accountFormError(Astro.url.searchParams.get('error'), 'Enter your email, a phone number with + and country code if you give one, and accept the terms.');
 const callbackURL = safeAccountPath(Astro.url.searchParams.get('callbackURL'), '');
 const signinHref = callbackURL ? `/account/sign-in?callbackURL=${encodeURIComponent(callbackURL)}` : '/account/sign-in';
 ---
@@ -14,7 +14,7 @@ const signinHref = callbackURL ? `/account/sign-in?callbackURL=${encodeURICompon
     <p class="eyebrow">Merchant account</p>
     <h1>Create your account</h1>
     <p class="lead">We email you a link to finish signing up. This account is for store owners and their staff, separate from the website editor.</p>
-    {error ? <p class="account-error" role="alert">Enter your email, a phone number with + and country code if you give one, and accept the terms.</p> : null}
+    {error ? <p class="account-error" role="alert">{error}</p> : null}
     <form method="post" action="/account/signup" class="account-form">
       {callbackURL ? <input type="hidden" name="callbackURL" value={callbackURL} /> : null}
       <label for="email">Email</label>

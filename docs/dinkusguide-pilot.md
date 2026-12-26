@@ -32,7 +32,7 @@ IDs may differ from the logical plugin ID; do not guess or reuse another
 installation's ID. Both values are non-secret build configuration.
 Every later deploy must build with them too, or the bubble disappears. The
 dinkuskit.com go-live order (Guide service, plugin, build switch, edge) and its
-checks are in [DEPLOY.md](../DEPLOY.md#ask-dinkusguide-chat-bubble-optional).
+checks are in [docs/DEPLOY.md](DEPLOY.md#ask-dinkusguide-chat-bubble-optional).
 On dinkuskit.com the plugin is loaded from this repository as a sandboxed
 plugin (ID `dinkusguide-chat`) rather than installed from the Registry.
 

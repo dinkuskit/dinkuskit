@@ -5,7 +5,7 @@ export const docsSite: DocsSite = {
   origin: 'https://dinkuskit.com',
   name: 'DinkusKit',
   description:
-    'Enterprise business tools. Zero enterprise bloat. So easy a Dinkus could do it. Open-source, agentic and composable commerce and business operating system plugins for EmDash CMS on Astro and Cloudflare Workers: merchant-owned storefronts, catalog and cart (DinkusKit Commerce), online payment processing and Stripe checkout (DinkusKit Payments; Authorize.Net planned), and order fulfillment software for USPS shipping labels (DinkusKit Ship), with stock ledger (DinkusKit Inventory) planned after v1 alongside standalone plugins for promotions (DinkusKit Coupons) and AI bookkeeping / small business bookkeeping software (DinkusKit Books). Manage your store from the EmDash admin or with the AI agent you choose through the same tools.',
+    'Enterprise business tools. Zero enterprise bloat. So easy a Dinkus could do it. Open-source, agentic and composable commerce and business operating system plugins for EmDash CMS on Astro and Cloudflare Workers: merchant-owned storefronts, catalog and cart (DinkusKit Commerce), online payment processing and Stripe checkout (DinkusKit Payments; Authorize.net gateway adapter setup not in a stable release yet), and order fulfillment software for USPS shipping labels (DinkusKit Ship), with stock ledger (DinkusKit Inventory) planned after v1 alongside standalone plugins for promotions (DinkusKit Coupons) and AI bookkeeping / small business bookkeeping software (DinkusKit Books). Manage your store from the EmDash admin or with the AI agent you choose through the same tools.',
   platformLinks: [
     {
       title: 'DinkusKit Home',

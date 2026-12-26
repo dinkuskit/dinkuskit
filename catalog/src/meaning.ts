@@ -5,6 +5,8 @@
  * the same thing. All of it is optional: with no model or index bound the catalog still
  * answers by words.
  */
+import { isReservedOrPrivateHostname } from '../../src/account/proof-fetch.ts';
+
 export const EMBEDDING_MODEL = '@cf/google/embeddinggemma-2';
 export const VECTOR_DIMENSIONS = 768;
 export const TAXONOMY = 'shopify';
@@ -62,6 +64,14 @@ type PictureResult = { picture: Picture } | { retry: boolean };
 
 /** A usable picture, or whether another scheduled read might recover it. */
 async function fetchPicture(url: string, fetcher: typeof fetch): Promise<PictureResult> {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || isReservedOrPrivateHostname(parsed.hostname)) {
+      return { retry: false };
+    }
+  } catch {
+    return { retry: false };
+  }
   try {
     const response = await fetcher(url, { redirect: 'manual', signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS) });
     if (!response.ok) return { retry: response.status === 408 || response.status === 429 || response.status >= 500 };

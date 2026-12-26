@@ -386,6 +386,9 @@ export async function issueStorePass(input: {
   }
   if (used.window_count > STORE_PASS_LIMIT_PER_MINUTE) return json(429, { error: 'rate_limited' });
   if (used.site_id !== fields.site_id) return json(403, { error: 'site_mismatch' });
+  // The isolated Ship sandbox takes orders from Commerce's key only: it shares the ship:orders
+  // scope, so Ship's own key is refused by name (docs/ship-sandbox-issuer.md).
+  if (isolated && used.plugin !== 'commerce') return json(403, { error: 'scope_not_allowed' });
   // A plugin's key gets only its plugin's passes; only Commerce's reads checkout settings.
   if (!PLUGIN_KEY_SCOPES[used.plugin].includes(fields.scope as string)) return json(403, { error: 'scope_not_allowed' });
 

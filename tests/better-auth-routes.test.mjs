@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   completeLink,
@@ -11,9 +14,30 @@ import {
   takeMail,
   testSecret,
 } from './helpers/merchant-harness.mjs';
+import { startProductionEntry } from './helpers/production-entry.mjs';
 
 const ALICE = 'alice@merchant.example';
 const BOB = 'bob@merchant.example';
+
+/** The built site exactly as it deploys, with its own D1 (tests/helpers/production-entry.mjs). */
+async function withProductionEntry(run) {
+  const persistTo = await mkdtemp(join(tmpdir(), 'dk-late-email-'));
+  let runtime;
+  try {
+    runtime = await startProductionEntry({ persistTo });
+    await run(runtime);
+  } finally {
+    await runtime?.stop();
+    await rm(persistTo, { recursive: true, force: true });
+  }
+}
+/** Ages every waiting link and sign-up, as if its email had taken that long to arrive. */
+async function arrivesAfter(runtime, minutes) {
+  for (const { id, expiresAt } of await runtime.rows('SELECT id, expiresAt FROM verification')) {
+    await runtime.rows('UPDATE verification SET expiresAt = ? WHERE id = ?', new Date(Date.parse(expiresAt) - minutes * 60_000).toISOString(), id);
+  }
+  await runtime.rows('UPDATE dinkuskit_signup_attempt SET expires_at = expires_at - ?', minutes * 60);
+}
 
 test('built workerd Astro routes: signup, isolation, persistence, CSRF, disable', async (t) => {
   const first = await startMerchantTestRuntime();
@@ -117,7 +141,8 @@ test('built workerd Astro routes: signup, isolation, persistence, CSRF, disable'
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           body: `email=${encodeURIComponent(BOB)}`,
         })).status, 303);
-        await request(restarted, new Map(), '/__proof/expire-verification', { method: 'POST', body: '{}' });
+        // No body: the route never reads one, and an unread body can make the dev proxy drop the next request.
+        await request(restarted, new Map(), '/__proof/expire-verification', { method: 'POST' });
         const expired = await completeProofMail(restarted, new Map(), BOB);
         assert.match(expired.headers.get('location') ?? '', /error=/);
       });
@@ -127,6 +152,64 @@ test('built workerd Astro routes: signup, isolation, persistence, CSRF, disable'
   } finally {
     try { await first.worker.stop(); } catch {}
   }
+});
+
+test('an email that arrives late still works for the 15 minutes it promises, then says the link ran out', async () => {
+  await withProductionEntry(async runtime => {
+    const text = async (jar, path) => (await request(runtime, jar, path)).text();
+    const email = 'late-mail@merchant.example', jar = new Map();
+    const mail = await runtime.emailLink(jar, email);
+    assert.match(mail.text, /works once and expires in 15 minutes\./);
+    assert.match(await text(jar, '/account/check-email'), /works once and expires in 15 minutes\./);
+    assert.match(mail.sent.headers.getSetCookie().find(cookie => cookie.startsWith('dk-signup-attempt=')), /; Max-Age=900;/);
+    await arrivesAfter(runtime, 14);
+    assert.equal((await request(runtime, jar, mail.path)).headers.get('location'), `${runtime.origin}/account`);
+    const { organizations } = await (await request(runtime, jar, '/api/account/organizations')).json();
+    assert.equal(organizations.length, 1, 'the sign-up details last as long as the link, so the account gets its business');
+
+    for (const page of ['signup', 'sign-in', 'recover']) {
+      const late = await runtime.emailLink(new Map(), email, page);
+      await arrivesAfter(runtime, 16);
+      const back = new URL((await request(runtime, new Map(), late.path)).headers.get('location'), runtime.origin);
+      assert.equal(back.pathname, `/account/${page}`);
+      assert.match(await text(new Map(), back.pathname + back.search), /role="alert"[^>]*>That link ran out or was already used\. Enter your email to get a new one\.</);
+    }
+    assert.match(await text(new Map(), '/account/sign-in?error=invalid_email'), /role="alert"[^>]*>Enter a valid email\.</);
+    assert.match(await text(new Map(), '/account/signup?error=missing_intake'), /role="alert"[^>]*>Enter your email, a phone number/);
+  });
+});
+
+test('a link that waited 14 minutes works once, and not at all for an account disabled meanwhile', async t => {
+  await withProductionEntry(async runtime => {
+    // Every row that opening a link can add or use up.
+    const written = async () => (await runtime.rows(`SELECT (SELECT COUNT(*) FROM session) AS sessions, (SELECT COUNT(*) FROM "user") AS users,
+      (SELECT COUNT(*) FROM dinkuskit_signup_profile) AS signups, (SELECT COUNT(*) FROM dinkuskit_organization) AS businesses,
+      (SELECT COUNT(*) FROM dinkuskit_signup_attempt WHERE consumed_at IS NOT NULL) AS usedDetails`))[0];
+    const open = async (label, jar, path) => {
+      const before = await written(), response = await request(runtime, jar, path), after = await written();
+      const added = Object.fromEntries(Object.keys(after).map(key => [key, after[key] - before[key]]));
+      const { pathname, search } = new URL(response.headers.get('location'), runtime.origin);
+      const signedIn = response.headers.getSetCookie().some(cookie => /^dk-merchant\.session_token=[^;]/.test(cookie));
+      t.diagnostic(`${label} -> ${pathname}${search} signedIn=${signedIn} added=${JSON.stringify(added)}`);
+      return { to: pathname + search, signedIn, added };
+    };
+    const refused = error => ({ to: `/account/signup?error=${error}`, signedIn: false, added: { sessions: 0, users: 0, signups: 0, businesses: 0, usedDetails: 0 } });
+
+    const owner = new Map(), mail = await runtime.emailLink(owner, 'late-once@merchant.example');
+    await arrivesAfter(runtime, 14);
+    assert.deepEqual(await open('first use, 14 minutes late', owner, mail.path), { to: '/account', signedIn: true, added: { sessions: 1, users: 1, signups: 1, businesses: 1, usedDetails: 1 } });
+    assert.deepEqual(await open('same link again, same browser', owner, mail.path), refused('INVALID_TOKEN'));
+    assert.deepEqual(await open('same link again, another browser', new Map(), mail.path), refused('INVALID_TOKEN'));
+
+    // Signed up on a laptop but opened on a phone: a login with no business, which its owner may disable.
+    const email = 'late-disabled@merchant.example', phone = new Map();
+    assert.equal((await open('opened on another device', phone, (await runtime.emailLink(new Map(), email)).path)).signedIn, true);
+    const waiting = await runtime.emailLink(phone, email);
+    await request(runtime, phone, '/account', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'action=disable' });
+    assert.deepEqual(await runtime.rows('SELECT a.disabled FROM dinkuskit_account a JOIN "user" u ON u.id = a.user_id WHERE u.email = ?', email), [{ disabled: 1 }]);
+    await arrivesAfter(runtime, 14);
+    assert.deepEqual(await open('account disabled after the email was sent', phone, waiting.path), refused('failed_to_create_session'));
+  });
 });
 
 test('production worker does not expose proof routes', async () => {

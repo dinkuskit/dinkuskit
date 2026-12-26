@@ -1629,3 +1629,106 @@ test('large shop, category and meaning-candidate lists together keep every state
   assert.ok(sink.max < 100, `most values bound to one statement: ${sink.max}`);
   assert.ok(sink.queries.every(query => query.placeholders < 100), 'no statement carries 100 placeholders');
 });
+
+test('catalog feed parsing and image indexing block private, loopback, and reserved hosts', async () => {
+  const PROBE_IMAGE_URLS = [
+    'https://127.0.0.1/probe.png',
+    'https://169.254.169.254/probe.png',
+    'https://[::1]/probe.png',
+    'https://[::ffff:127.0.0.1]/probe.png',
+    'https://[::ffff:169.254.169.254]/probe.png',
+    'https://[::]/probe.png',
+    'https://[fe81::1]/probe.png',
+    'https://[64:ff9b::127.0.0.1]/probe.png',
+    'https://internal.local/probe.png',
+    'https://service.internal/probe.png',
+    'https://intranet/probe.png',
+  ];
+  const publicCdn = 'https://cdn.public-example.test/media/hat.png';
+  const merchantOrigin = 'https://merchant.example';
+  const feed = feedFor(merchantOrigin, 'Merchant Example', [
+    {
+      id: 'private-only',
+      sku: 'PRIV',
+      title: 'Private Probe Product',
+      canonicalUrl: `${merchantOrigin}/products/private-only`,
+      description: 'Carries only private image URLs.',
+      imageUrls: PROBE_IMAGE_URLS,
+      price: usd(1500),
+      availability: { status: 'in_stock', sellable: true },
+    },
+    {
+      id: 'mixed-cdn',
+      sku: 'MIX',
+      title: 'Mixed CDN Product',
+      canonicalUrl: `${merchantOrigin}/products/mixed-cdn`,
+      description: 'Carries private and public image URLs.',
+      imageUrls: [PROBE_IMAGE_URLS[0], publicCdn, PROBE_IMAGE_URLS[3]],
+      price: usd(2000),
+      availability: { status: 'in_stock', sellable: true },
+    },
+  ]);
+
+  const parsed = parseAgentCatalogFeed(feed, merchantOrigin);
+  assert.equal(parsed.offers.length, 2);
+  assert.deepEqual(parsed.offers[0].images, []);
+  assert.deepEqual(parsed.offers[1].images, [publicCdn]);
+
+  const db = await catalogDb();
+  const meaning = fakeMeaning();
+  const fetchedUrls = [];
+  const stubFetcher = async (address) => {
+    fetchedUrls.push(String(address));
+    if (String(address) === `${merchantOrigin}/feeds/agent-catalog.json`) {
+      return new Response(JSON.stringify(feed), { status: 200 });
+    }
+    if (String(address) === publicCdn) {
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      });
+    }
+    throw new Error(`unexpected fetch: ${address}`);
+  };
+
+  await refreshCatalog(db, [{ siteId: 'site-merchant', siteOrigin: merchantOrigin }], stubFetcher, 1700000000, meaning);
+  assert.deepEqual(
+    fetchedUrls.filter(url => PROBE_IMAGE_URLS.includes(url)),
+    [],
+    'zero outbound fetches to private/reserved image URLs',
+  );
+  assert.ok(fetchedUrls.includes(publicCdn), 'public CDN image URL is still fetched');
+
+  const storedRows = await db.prepare('SELECT store_product_id, images FROM catalog_offer WHERE site_id = ?').bind('site-merchant').all();
+  for (const row of storedRows.results) {
+    const urls = JSON.parse(row.images);
+    for (const probe of PROBE_IMAGE_URLS) {
+      assert.ok(!urls.includes(probe), `private image URL leaked into catalog_offer: ${probe}`);
+    }
+  }
+
+  // Defense-in-depth: pre-existing private image URL already in catalog_offer is never fetched during indexing.
+  await db.prepare('UPDATE catalog_offer SET images = ? WHERE site_id = ? AND store_product_id = ?')
+    .bind(JSON.stringify(['https://[::ffff:127.0.0.1]/preexisting.png']), 'site-merchant', 'private-only')
+    .run();
+  await db.prepare('DELETE FROM catalog_vector WHERE offer_id LIKE ?').bind('site-merchant|%').run();
+  const preExistingFetches = [];
+  await refreshCatalog(db, [{ siteId: 'site-merchant', siteOrigin: merchantOrigin }], async (address) => {
+    if (String(address) === `${merchantOrigin}/feeds/agent-catalog.json`) {
+      return new Response('unchanged', { status: 304 });
+    }
+    preExistingFetches.push(String(address));
+    if (String(address) === publicCdn) {
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      });
+    }
+    throw new Error(`unexpected preexisting fetch: ${address}`);
+  }, 1700000600, meaning);
+  assert.deepEqual(
+    preExistingFetches.filter(url => url.includes('preexisting.png')),
+    [],
+    'fetchPicture refuses pre-existing private image rows without calling fetch',
+  );
+});

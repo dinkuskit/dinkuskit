@@ -160,6 +160,20 @@ export function denyUnredeemedConnections(db: D1Database, siteId: string, servic
     WHERE site_id = ? AND service = ? AND status = 'approved' AND changes() > 0`).bind(siteId, service);
 }
 
+/**
+ * Undoes a Finish setup approved but then refused at pickup, so nothing the owner was not told
+ * about stays on: its connection ends, and so does the service grant if this attempt made it.
+ * An approval since then has already ended the connection, and keeps its grant.
+ */
+export async function endRefusedFinish(db: D1Database, input: { connectionId: string; siteId: string; service: string; madeGrant: boolean }): Promise<void> {
+  await db.batch([
+    db.prepare("UPDATE dinkuskit_store_connection SET status = 'denied' WHERE connection_id = ? AND status = 'approved'").bind(input.connectionId),
+    ...(input.madeGrant ? [
+      db.prepare('DELETE FROM dinkuskit_service_grant WHERE changes() > 0 AND site_id = ? AND service = ? AND revoked = 0').bind(input.siteId, input.service),
+    ] : []),
+  ]);
+}
+
 export type InsertStoreConnectionResult = 'ok' | 'owner_unavailable' | 'too_many_pending';
 
 export async function insertStoreConnection(
@@ -418,6 +432,8 @@ export async function denyOwnedStoreConnection(
   return 'not_owner';
 }
 
+/** The Commerce key a Connect that registers no store needs, checked inside its write. Binds the site ID. */
+const COMMERCE_CONNECTED_SQL = "EXISTS (SELECT 1 FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = 'commerce')";
 /** Whether the store's Commerce plugin has its key from Connect. */
 export async function commerceConnected(db: D1Database, siteId: string): Promise<boolean> {
   return Boolean(await db.prepare("SELECT 1 AS ok FROM dinkuskit_plugin_key WHERE site_id = ? AND plugin = 'commerce'").bind(siteId).first());
@@ -439,7 +455,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
   bootstrapOwner?: BootstrapOwnerInput;
   /** Already-loaded connection row, avoiding a redundant lookup if another Connect pruned it after expiry. */
   preloadedConnection?: StoreConnection;
-}): Promise<{ ok: true } | { ok: false; reason: string }> {
+}): Promise<{ ok: true; /** Set when this approval created the service's grant. */ madeGrant?: true } | { ok: false; reason: string }> {
   const grant = input.grant ?? true, registersStore = input.registersStore ?? true;
   // Finish setup (store-connect-approve-once-125) approves for the owner, who is not on the
   // page, so it cannot need the business to be the one they have open. It never registers a store.
@@ -452,7 +468,9 @@ export async function approveConnectionAndBind(db: D1Database, input: {
   // Finish setup approves without the owner, so the owner's latest word must win inside the same
   // write: a Disconnect (tombstone) or any revoked grant for this plugin refuses it
   // (connect-finish-setup-disconnect-137). Only the owner's own Approve can bring it back.
+  // The store must also still have a connected plugin, or its last Disconnect would be undone.
   const ownerWordStands = ownerPresent ? '' : `
+          AND EXISTS (SELECT 1 FROM dinkuskit_plugin_key WHERE site_id = ?)
           AND NOT EXISTS (SELECT 1 FROM dinkuskit_plugin_disconnect WHERE site_id = ? AND plugin = ?)
           AND NOT EXISTS (SELECT 1 FROM dinkuskit_service_grant WHERE site_id = ? AND service = ? AND revoked = 1)`;
   const now = nowSeconds();
@@ -562,7 +580,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
               AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND a.disabled = 0${singleOrgGuard}${hostedOrgGuard})
           ${input.singleOrganization
             ? `AND ${PASS_SERVICE_OWNER_TABLE_GUARD} AND ${NO_FOREIGN_PENDING_SQL}`
-            : ''}${ownerWordStands}`)
+            : ''}${ownerWordStands}${registersStore ? '' : ` AND ${COMMERCE_CONNECTED_SQL}`}`)
         .bind(
           attemptStatus, input.subject, input.organizationId, now, input.siteId, input.service,
           input.connectionId, expiresAt, input.subject, input.siteId, input.siteOrigin, input.service,
@@ -572,7 +590,8 @@ export async function approveConnectionAndBind(db: D1Database, input: {
             : [input.siteId, input.siteOrigin, input.subject]),
           input.siteId, input.service, input.organizationId, input.subject, input.actorUserId,
           ...(input.singleOrganization ? [input.organizationId, input.organizationId] : []),
-          ...(ownerPresent ? [] : [input.siteId, input.service, input.siteId, input.service]),
+          ...(ownerPresent ? [] : [input.siteId, input.siteId, input.service, input.siteId, input.service]),
+          ...(registersStore ? [] : [input.siteId]),
         );
   const bootstrapStatements = boot ? [
     db.prepare(`INSERT OR IGNORE INTO "user" (id, name, email, emailVerified, createdAt, updatedAt)
@@ -603,7 +622,7 @@ export async function approveConnectionAndBind(db: D1Database, input: {
       .bind(boot.userId, boot.organizationId, now, boot.organizationId, boot.userId, ...attemptConnArgs),
   ] : [];
   let batchResults: { meta?: { changes?: number } }[];
-  let grantStatementIndex = -1;
+  let grantStatementIndex = -1, newGrantIndex = -1;
   try {
     const statements: ReturnType<D1Database['prepare']>[] = [
       approveUpdate,
@@ -613,6 +632,11 @@ export async function approveConnectionAndBind(db: D1Database, input: {
         .bind(input.siteId, input.siteOrigin, input.subject, now, ...attemptConnArgs)] : []),
     ];
     if (writesGrant) {
+      // Creates the grant only if there is none, so this same write knows whether it made it.
+      newGrantIndex = statements.length;
+      statements.push(db.prepare(`INSERT OR IGNORE INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at)
+        SELECT ?, ?, 0, ?, NULL WHERE ${attemptConnGuard}`)
+        .bind(input.siteId, input.service, now, ...attemptConnArgs));
       grantStatementIndex = statements.length;
       statements.push(db.prepare(`INSERT INTO dinkuskit_service_grant (site_id, service, revoked, granted_at, revoked_at)
         SELECT ?, ?, 0, MAX(?, COALESCE((SELECT consented_at FROM dinkuskit_store_connection WHERE connection_id = ?), 0)), NULL WHERE ${attemptConnGuard}
@@ -676,25 +700,27 @@ export async function approveConnectionAndBind(db: D1Database, input: {
     }
     return { ok: false, reason: 'approval_failed' };
   }
-  if (!grant) return { ok: true };
-  if (grantStatementIndex >= 0 && (batchResults[grantStatementIndex]?.meta?.changes ?? 0) > 0) return { ok: true };
+  const done = newGrantIndex >= 0 && (batchResults[newGrantIndex]?.meta?.changes ?? 0) > 0 ? { ok: true, madeGrant: true } as const : { ok: true } as const;
+  if (!grant) return done;
+  if (grantStatementIndex >= 0 && (batchResults[grantStatementIndex]?.meta?.changes ?? 0) > 0) return done;
   const bound = await loadActiveBinding(db, input.siteId, input.service);
   if (!bound || bound.accountSubject !== input.subject || bound.siteOrigin !== input.siteOrigin || bound.revoked) return { ok: false, reason: 'approval_failed' };
-  return { ok: true };
+  return done;
 }
 /**
  * Marks an approved connection used. With `grant`, the service's grant must still be on.
  * With `key`, the plugin's new key is saved in the same batch, replacing its earlier one,
- * and only if this call is the one that redeemed the connection.
+ * and only if this call is the one that redeemed the connection. With `needsCommerce`,
+ * Commerce must still be connected.
  */
 export async function redeemStoreConnection(db: D1Database, input: {
   connectionId: string; subject: string; siteId: string; siteOrigin: string; service: string;
-  grant?: boolean; key?: { plugin: string; hash: string; createdByUserId: string };
+  grant?: boolean; needsCommerce?: boolean; key?: { plugin: string; hash: string; createdByUserId: string };
   /** When set (self-hosted pass service), atomically scopes redemption to this sole organization in D1. */
   expectedOrganizationId?: string;
   /** When set (self-hosted pass service), atomically requires this configured owner user ID to remain the active owner. */
   expectedOwnerUserId?: string;
-}): Promise<'ok' | 'already_redeemed' | 'expired_token' | 'owner_unavailable' | 'not_approved'> {
+}): Promise<'ok' | 'already_redeemed' | 'expired_token' | 'owner_unavailable' | 'connect_commerce_first' | 'not_approved'> {
   const grant = input.grant ?? true;
   const store = grant
     ? `EXISTS (SELECT 1 FROM dinkuskit_store_identity i JOIN dinkuskit_service_grant g ON g.site_id = i.site_id
@@ -725,7 +751,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
       AND EXISTS (SELECT 1 FROM dinkuskit_organization o JOIN dinkuskit_account a ON a.user_id = o.owner_user_id
         JOIN dinkuskit_membership m ON m.organization_id = o.organization_id AND m.user_id = o.owner_user_id
         WHERE o.authority_subject = ?${orgMatch} AND o.status = 'active' AND o.admission_status IN ('legacy', 'admitted') AND a.disabled = 0 AND m.role = 'owner' AND m.status = 'active')
-      AND ${store}`)
+      AND ${store}${input.needsCommerce ? ` AND ${COMMERCE_CONNECTED_SQL}` : ''}`)
     .bind(
       nowSeconds(), input.connectionId, input.subject, input.service, input.siteId, input.siteOrigin, Date.now(),
       ...(input.expectedOrganizationId ? [input.expectedOrganizationId, input.expectedOrganizationId, input.expectedOrganizationId] : []),
@@ -734,6 +760,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
         ? [input.expectedOrganizationId, ...(input.expectedOwnerUserId ? [input.expectedOwnerUserId, input.expectedOwnerUserId] : [])]
         : []),
       input.siteId, input.siteOrigin, input.subject, ...(grant ? [input.service] : []),
+      ...(input.needsCommerce ? [input.siteId] : []),
     );
   const key = input.key && db.prepare(`INSERT INTO dinkuskit_plugin_key
       (site_id, plugin, key_hash, created_by_user_id, created_at, last_used_at, window_start, window_count)
@@ -789,6 +816,7 @@ export async function redeemStoreConnection(db: D1Database, input: {
       .bind(row.expiresAt).first<{ expired: number }>();
     if (Date.now() >= row.expiresAt || Number(expiredRow?.expired ?? 0) === 1) return 'expired_token';
   }
+  if (input.needsCommerce && !await commerceConnected(db, input.siteId)) return 'connect_commerce_first';
   return 'not_approved';
 }
 export async function listPublicJwks(db: D1Database): Promise<{ keys: JsonWebKey[] }> {

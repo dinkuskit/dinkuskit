@@ -222,6 +222,14 @@ test('sandbox machine passes require registered site, expected generation, TEST 
     const request = { site_id: SITE, audience: SHIP_SANDBOX_AUDIENCE, scope: 'ship:orders', generation: REGISTRATION.generation };
     const send = (body, registration = f.registration) => issueStorePass({ db: f.db, authorization: `Bearer ${key}`, body, registration, privateJwkJson: f.privateJwkJson });
     const ok = await send(request); assert.equal(ok.status, 200); await sandboxClaims(f, await ok.json(), 'ship:orders');
+    // Ship's own key has ship:orders for hosted Ship, never for the isolated sandbox.
+    const shipKey = await pluginKey(f, SITE, 'ship');
+    const own = await issueStorePass({ db: f.db, authorization: `Bearer ${shipKey}`, body: request, registration: f.registration, privateJwkJson: f.privateJwkJson });
+    assert.deepEqual([own.status, await own.json()], [403, { error: 'scope_not_allowed' }]);
+    for (const scope of ['ship:orders', 'ship:admin']) {
+      const production = await issueStorePass({ db: f.db, authorization: `Bearer ${shipKey}`, body: { site_id: SITE, scope, audience: 'dinkus-ship' }, registration: f.registration, privateJwkJson: f.privateJwkJson });
+      assert.deepEqual([production.status, await production.json()], [403, { error: 'ship_recipient_mismatch' }], `a sandbox store gets no hosted ${scope} pass`);
+    }
     for (const body of [
       { ...request, site_id: OTHER_SITE }, { ...request, generation: 'old-generation' },
       { ...request, scope: 'ship:labels' }, { ...request, recipient: 'ship-sandbox' },

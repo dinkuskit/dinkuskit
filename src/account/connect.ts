@@ -4,7 +4,7 @@ import {
   type RegisteredStoreService, type StoreService,
 } from './config.ts';
 import {
-  approveConnectionAndBind, commerceConnected, denyOwnedStoreConnection,
+  approveConnectionAndBind, commerceConnected, denyOwnedStoreConnection, endRefusedFinish,
   insertStoreConnection, isMissingPassServiceOwnerTableError, loadActiveBinding,
   loadMerchantAccountBySubject, loadStoreConnection, NO_FOREIGN_PENDING_SQL,
   PASS_SERVICE_OWNER_TABLE_GUARD, persistPublicJwk, redeemStoreConnection,
@@ -26,18 +26,25 @@ const json = (status: number, body: unknown, extra: Record<string, string> = {})
 const randomId = () => crypto.randomUUID();
 const isChallenge = (value: string) => /^[A-Za-z0-9_-]{43,128}$/.test(value);
 
+/**
+ * The registered installation, or null. A self-hosted pass service registers only the one
+ * store it is configured for, so there Ship at any other address still needs Commerce first.
+ */
 function findRegistered(
   clientId: unknown,
   service: unknown,
   siteOrigin: string,
   callbackUri: unknown,
-  extra?: readonly RegisteredStoreService[],
-  disableHostedServices?: readonly StoreService[],
+  extra: readonly RegisteredStoreService[] | undefined,
+  disableHostedServices: readonly StoreService[] | undefined,
+  selfHosted: boolean,
 ): RegisteredStoreService | null {
-  return resolveRegisteredInstallation(clientId, service, siteOrigin, callbackUri, {
+  const registered = resolveRegisteredInstallation(clientId, service, siteOrigin, callbackUri, {
     extraRegistered: extra,
     disableHostedServices,
   });
+  if (!registered?.registersStore || !selfHosted) return registered;
+  return { ...registered, registersStore: extra?.some(item => item.registersStore && item.exactOrigin === siteOrigin) ?? false };
 }
 
 function isClientWithExtra(clientId: unknown, service: unknown, extra?: readonly RegisteredStoreService[]): boolean {
@@ -76,11 +83,11 @@ export async function startStoreConnection(
   const origin = parseCanonicalSiteOrigin(input.site_origin, options);
   if (!origin.ok) return json(400, { error: origin.reason });
   if (options.allowExactOrigin && origin.origin !== options.allowExactOrigin) return json(400, { error: 'test_origin_not_admitted' });
-  const registered = findRegistered(input.client_id, input.service, origin.origin, input.callback_uri, options.extraRegistered, options.disableHostedServices);
+  const registered = findRegistered(input.client_id, input.service, origin.origin, input.callback_uri, options.extraRegistered, options.disableHostedServices, Boolean(options.expectedOrganizationId));
   if (!registered) return json(400, { error: 'invalid_callback' });
   const expectedCallback = `${origin.origin}${registered.callbackPath}`;
   const existing = await db.prepare('SELECT site_id FROM dinkuskit_store_identity WHERE site_origin = ?').bind(origin.origin).first<{ site_id: string }>();
-  // Commerce registers the store; the others connect only once Commerce has.
+  // Commerce or Ship registers the store; Payments connects only once Commerce has.
   if (!registered.registersStore && (!existing || !await commerceConnected(db, existing.site_id))) return json(409, { error: 'connect_commerce_first' });
   const siteId = existing?.site_id ?? randomId();
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(siteId)) return json(400, { error: 'invalid_site_id' });
@@ -118,7 +125,7 @@ export async function exchangeStoreConnectionToken(input: {
   if (typeof body.client_id !== 'string' || typeof body.connection_id !== 'string' || typeof body.code_verifier !== 'string') return json(400, { error: 'invalid_request' });
   const connection = await loadStoreConnection(input.db, body.connection_id);
   if (!connection) return json(400, { error: 'invalid_grant' });
-  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
+  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices, Boolean(input.expectedOrganizationId));
   if (connection.protocolVersion !== STORE_CONNECTION_PROTOCOL_VERSION) return json(400, { error: 'unsupported_protocol' });
   if (!registered || body.client_id !== connection.clientId) return json(400, { error: 'invalid_client' });
   if (Date.now() >= connection.expiresAt) return json(400, { error: 'expired_token' });
@@ -162,15 +169,17 @@ export async function exchangeStoreConnectionToken(input: {
   }
   // The plugin's own store key goes back once, in this answer, and is never shown to anyone.
   const storeKey = registered.plugin ? newStoreKey() : null;
+  // needsCommerce again here: Commerce may have been disconnected, or a self-hosted store's setting removed, since the Approve.
   const redeemed = await redeemStoreConnection(input.db, {
     connectionId: connection.connectionId, subject: connection.accountSubject, siteId: connection.siteId, siteOrigin: connection.siteOrigin,
-    service: connection.service, grant: registered.grants, expectedOrganizationId: input.expectedOrganizationId,
+    service: connection.service, grant: registered.grants, needsCommerce: !registered.registersStore, expectedOrganizationId: input.expectedOrganizationId,
     expectedOwnerUserId: input.expectedOwnerUserId,
     ...(storeKey && registered.plugin ? { key: { plugin: registered.plugin, hash: await hashKey(storeKey), createdByUserId: account.userId } } : {}),
   });
   if (redeemed === 'already_redeemed') return json(400, { error: 'already_redeemed' });
   if (redeemed === 'owner_unavailable') return json(403, { error: 'owner_unavailable' });
   if (redeemed === 'expired_token') return json(400, { error: 'expired_token' });
+  if (redeemed === 'connect_commerce_first') return json(409, { error: 'connect_commerce_first' });
   if (redeemed !== 'ok') return json(400, { error: 'invalid_grant' });
   const key = storeKey ? { store_key: storeKey } : {};
   if (!prepared) return json(200, { ...key, site_id: connection.siteId });
@@ -263,7 +272,7 @@ export async function consentStoreConnection(input: {
   if (mismatch) return { ok: false, reason: mismatch, status: 403 };
   if (proof.receipt.expires_at > Date.now() + CONNECTION_MAX_LIFETIME_MS) return { ok: false, reason: 'proof_expires_too_far', status: 403 };
   if (Date.now() >= connection.expiresAt) return { ok: false, reason: 'expired_token', status: 400 };
-  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
+  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices, Boolean(input.singleOrganization));
   if (!registered) return { ok: false, reason: 'invalid_client', status: 400 };
   const approved = await approveConnectionAndBind(input.db, {
     connectionId: connection.connectionId, subject: authoritySubject, organizationId: input.organizationId,
@@ -407,7 +416,7 @@ export async function lookupStoreConnection(
   const origin = parseCanonicalSiteOrigin(input.site_origin, options);
   if (!origin.ok) return json(400, { error: origin.reason });
   if (options.allowExactOrigin && origin.origin !== options.allowExactOrigin) return json(400, { error: 'test_origin_not_admitted' });
-  const registered = findRegistered(input.client_id, input.service, origin.origin, input.callback_uri, options.extraRegistered, options.disableHostedServices);
+  const registered = findRegistered(input.client_id, input.service, origin.origin, input.callback_uri, options.extraRegistered, options.disableHostedServices, Boolean(options.expectedOrganizationId));
   if (!registered) return json(400, { error: 'invalid_callback' });
   const joinable = await joinableStore(db, origin.origin, registered, options.expectedOrganizationId, options.expectedOwnerUserId);
   if (!joinable.ok && joinable.reason === 'owner_unavailable') return json(403, { error: 'owner_unavailable' });
@@ -443,7 +452,7 @@ export async function finishStoreSetup(input: {
   } else if (connection.organizationId?.startsWith(SELF_HOSTED_ORG_PREFIX)) {
     return json(403, { error: 'organization_forbidden' });
   }
-  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices);
+  const registered = findRegistered(connection.clientId, connection.service, connection.siteOrigin, connection.callbackUri, input.extraRegistered, input.disableHostedServices, Boolean(input.expectedOrganizationId));
   if (!registered || body.client_id !== connection.clientId) return json(400, { error: 'invalid_client' });
   if (Date.now() >= connection.expiresAt) return json(400, { error: 'expired_token' });
   // The verifier first: only the plugin that started this connection may finish it.
@@ -499,6 +508,8 @@ export async function finishStoreSetup(input: {
     expectedOrganizationId: input.expectedOrganizationId,
     expectedOwnerUserId: input.expectedOwnerUserId,
   });
+  // Refused after the approval, like Commerce disconnected in between: undo it, or it could be picked up later without the owner's notice.
+  if (!answer.ok) await endRefusedFinish(input.db, { connectionId: connection.connectionId, siteId: connection.siteId, service: connection.service, madeGrant: approved.madeGrant === true });
   if (answer.ok && store.ownerEmail && input.noticeEmail) {
     const name = PLUGIN_NAMES[registered.plugin!] ?? registered.plugin!;
     const stores = `${input.baseUrl.replace(/\/$/, '')}/account/sites`;

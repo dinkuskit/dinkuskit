@@ -1,11 +1,11 @@
 ---
 import Site from '../../layouts/Site.astro';
 import { submitMagicLinkForm } from '../../account/actions.ts';
-import { safeAccountPath } from '../../account/config.ts';
+import { accountFormError, safeAccountPath } from '../../account/config.ts';
 
 export const prerender = false;
 if (Astro.request.method === 'POST') return submitMagicLinkForm(Astro, 'recovery');
-const error = Astro.url.searchParams.get('error');
+const error = accountFormError(Astro.url.searchParams.get('error'), 'Enter a valid email.');
 const callbackURL = safeAccountPath(Astro.url.searchParams.get('callbackURL'), '');
 const signinHref = callbackURL ? `/account/sign-in?callbackURL=${encodeURIComponent(callbackURL)}` : '/account/sign-in';
 ---
@@ -14,7 +14,7 @@ const signinHref = callbackURL ? `/account/sign-in?callbackURL=${encodeURICompon
     <p class="eyebrow">Merchant account</p>
     <h1>Recover your account</h1>
     <p class="lead">If the account exists and is active, a single-use recovery link will be sent.</p>
-    {error ? <p class="account-error" role="alert">Enter a valid email.</p> : null}
+    {error ? <p class="account-error" role="alert">{error}</p> : null}
     <form method="post" action="/account/recover" class="account-form">
       {callbackURL ? <input type="hidden" name="callbackURL" value={callbackURL} /> : null}
       <label for="email">Email</label>

@@ -1,8 +1,21 @@
 # Getting started with EmDash and DinkusKit
 
-This is setup guidance for people who already plan to run an EmDash site. It is not an installer, storefront, or account service.
+This page helps you choose how to start: a new store, or an EmDash site on its own.
 
-## Install EmDash
+## Start a new store
+
+`npm create @dinkuskit@latest` makes an EmDash site with Commerce, Payments and Email already in it. You deploy it to your own Cloudflare account and paste your own Stripe or Authorize.net keys in the store admin:
+
+```sh
+npm create @dinkuskit@latest my-store
+cd my-store
+pnpm dev          # try it on your computer
+pnpm run deploy   # put it on your Cloudflare account
+```
+
+These steps need `@dinkuskit/create` `0.2.0` or newer. Read [Run your own store](self-hosting.md#before-you-start) first: it says which releases are published and what has been tested, and has the full steps.
+
+## Start with EmDash alone
 
 Official installation: [Create your first EmDash site](https://docs.emdashcms.com/getting-started/).
 
@@ -14,18 +27,24 @@ Official themes are complete Astro templates, not a runtime theme pack. See [The
 
 ## Inventory is coming soon
 
-Hosted Inventory is coming soon and is **not** a prerequisite for Commerce. When it exists, stock stays in EmDash. Inventory self-hosting is not part of the pass-service guide. Neither hosted Inventory nor a self-hosted Inventory path is provisioned on this website today.
+Hosted Inventory is coming soon and is **not** a prerequisite for Commerce. When it exists, stock stays in EmDash. Neither hosted Inventory nor a self-hosted Inventory path is provisioned on this website today.
 
-## Hosted and self-host paths
+## What uses a DinkusKit account
 
-dinkuskit.com hosts accounts for stores that connect there. To run the services yourself, start with the [Self-hosting release checks](self-hosting.md#before-you-provision-anything) before provisioning Workers. The pass service can be tested locally even before compatible plugin releases are available. Pricing, billing, trial length, and rollout timing for hosted plans are undecided. This site does not sell a plan or collect payment details.
+| Store | DinkusKit account and Connect |
+| --- | --- |
+| New store with its own payment keys | Not needed |
+| Store on Commerce `0.9.0`, Payments `0.6.1` or earlier | Needed for payments |
+| Any store using Ship for labels | Needed for Ship, even if you [run Ship yourself](self-hosting.md#optional-run-ship-yourself) |
 
-## Commerce and Template Store
+Commerce and Payments each have one Registry listing for all of these stores. Pricing, billing, trial length, and rollout timing for hosted plans are undecided. This site does not sell a plan or collect payment details.
 
-Commerce and the Template Store will be released together as a verified pair. You can try the interactive storefront in the playground: each visitor gets their own throwaway store with a synthetic catalog to test browsing and cart behavior. Checkout shows as unavailable, so no real purchases can be made. Template Store setup guidance is available for the development source pilot, while released installable packages and artifacts remain pending.
+## Try the demo
 
-- **Try the demo**: [https://playground.dinkuskit.com/](https://playground.dinkuskit.com/) (your own throwaway playground store with a synthetic catalog for browse and cart testing; checkout shows as unavailable)
-- **Template setup**: [https://github.com/dinkuskit/template-store/blob/main/docs/v1-setup.md](https://github.com/dinkuskit/template-store/blob/main/docs/v1-setup.md) (development source pilot documentation; no released installer or package artifact exists)
+You can try the storefront in the playground: each visitor gets their own throwaway store with a synthetic catalog to test browsing and cart behavior. Checkout shows as unavailable, so no real purchases can be made.
+
+- **Try the demo**: [https://playground.dinkuskit.com/](https://playground.dinkuskit.com/)
+- **Template setup**: [https://github.com/dinkuskit/template-store/blob/main/docs/v1-setup.md](https://github.com/dinkuskit/template-store/blob/main/docs/v1-setup.md) (for working on the Store Starter from source)
 
 ### Operator note on content persistence
 

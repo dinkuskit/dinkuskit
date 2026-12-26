@@ -8,10 +8,11 @@ import { startStoreConnection, consentStoreConnection, exchangeStoreConnectionTo
 import { createLocalTestKeys } from '../src/account/jwt.ts';
 import { cancelPluginKey, disconnectPlugin, hashKey, issueStorePass, listStoreSetup, newStoreKey, setOwnerService } from '../src/account/store-passes.ts';
 import { saveCommerceSettings, serveCommerceSettings } from '../src/account/commerce-settings.ts';
-import { REGISTERED_STORE_SERVICES } from '../src/account/config.ts';
+import { PLUGIN_KEY_SCOPES, REGISTERED_STORE_SERVICES } from '../src/account/config.ts';
+import { createLocalJWKSet, jwtVerify } from 'jose';
 
 // Connect to DinkusKit (store-connect-080 to 084): each plugin's Connect hands it its own
-// store key; Commerce connects first and registers the store.
+// store key. Commerce or Ship registers the store; Payments waits for Commerce.
 const STORE = 'https://store.example.test';
 const installs = {
   commerce: { client: 'dinkus-commerce-emdash', service: 'commerce', callback: '/_emdash/admin/plugins/r_gshdrqaldna3r7sn/settings' },
@@ -51,9 +52,9 @@ async function start(f, install, origin = STORE) {
   const body = await response.json();
   return { request, response, body, verifier, receipt: { version: 2, connection_id: body.connection_id, challenge: body.challenge, client_id: reg.client, service: reg.service, site_id: body.site_id, site_origin: origin, callback_uri: origin + reg.callback, code_challenge: request.code_challenge, expires_at: body.expires_at } };
 }
-async function consent(f, c, user = 'alice') {
+async function consent(f, c, user = 'alice', proofFetch = async () => ({ ok: true, transport: 'simulation', receipt: c.receipt })) {
   const merchant = f.merchant(user);
-  return consentStoreConnection({ db: f.db, merchant, organizationId: merchant.organizationId, connectionId: c.body.connection_id, action: 'approve', proofFetch: async () => ({ ok: true, transport: 'simulation', receipt: c.receipt }) });
+  return consentStoreConnection({ db: f.db, merchant, organizationId: merchant.organizationId, connectionId: c.body.connection_id, action: 'approve', proofFetch });
 }
 async function exchange(f, c) {
   const response = await exchangeStoreConnectionToken({ db: f.db, jwtPrivateJwk: JSON.stringify(f.keys.privateJwk), proofFetch: async () => ({ ok: true, transport: 'simulation', receipt: c.receipt }), body: { client_id: c.request.client_id, connection_id: c.body.connection_id, code_verifier: c.verifier } });
@@ -83,7 +84,7 @@ test('Commerce and Ship registrations match their EmDash Registry IDs, stable an
     const id = await makeRegistryPluginId('did:plc:ekk4pjmkh3k3ql2kfoex3qt4', slug);
     const reg = REGISTERED_STORE_SERVICES.find(item => item.callbackPath === `/_emdash/admin/plugins/${id}/${page}`);
     assert.ok(reg, slug);
-    assert.deepEqual([reg.clientId, reg.proofPath, reg.grants, reg.registersStore], [client, `/_emdash/api/plugins/${id}/store-proof`, false, slug.startsWith('dinkus-commerce')]);
+    assert.deepEqual([reg.clientId, reg.proofPath, reg.grants, reg.registersStore], [client, `/_emdash/api/plugins/${id}/store-proof`, false, true]);
   }
 });
 
@@ -103,12 +104,10 @@ test('Commerce connects first: it registers the store and gets its own key, with
   } finally { f.close(); }
 });
 
-test('Payments and Ship wait for Commerce, then each plugin and beta gets its own key', async () => {
+test('Payments waits for Commerce, then each plugin and beta gets its own key', async () => {
   const f = await fixture(); try {
-    for (const install of ['ship', 'payments']) {
-      const early = await start(f, install);
-      assert.deepEqual([early.response.status, early.body], [409, { error: 'connect_commerce_first' }], `${install} waits for Commerce`);
-    }
+    const early = await start(f, 'payments');
+    assert.deepEqual([early.response.status, early.body], [409, { error: 'connect_commerce_first' }], 'Payments waits for Commerce');
     const commerce = await connect(f, 'commerce-beta');
     const payments = await connect(f, 'payments');
     assert.equal(payments.issued.body.site_id, commerce.body.site_id, 'Payments joins the store Commerce registered');
@@ -123,12 +122,15 @@ test('Payments and Ship wait for Commerce, then each plugin and beta gets its ow
   } finally { f.close(); }
 });
 
-test('Ship approval refuses a store whose Commerce was disconnected after Connect started', async () => {
+test('when Commerce is disconnected after Connect started, Payments approval is refused and Ship still connects', async () => {
   const f = await fixture(); try {
     const commerce = await connect(f, 'commerce');
+    const payments = await start(f, 'payments'); assert.equal(payments.response.status, 200);
     const ship = await start(f, 'ship'); assert.equal(ship.response.status, 200);
     assert.equal(await disconnectPlugin(f.db, { subject: 'org-a', siteId: commerce.body.site_id, organizationId: 'a', actorUserId: 'alice', plugin: 'commerce' }), true);
-    assert.deepEqual(await consent(f, ship), { ok: false, reason: 'connect_commerce_first', status: 409 });
+    assert.deepEqual(await consent(f, payments), { ok: false, reason: 'connect_commerce_first', status: 409 });
+    assert.equal((await consent(f, ship)).ok, true);
+    assert.equal((await exchange(f, ship)).body.site_id, commerce.body.site_id);
   } finally { f.close(); }
 });
 
@@ -159,7 +161,9 @@ test('each plugin key gets only its own plugin\'s passes', async () => {
     await check(paymentsKey, 'ship:orders', 'dinkus-ship', refused);
     await check(shipKey, 'ship:admin', 'dinkus-ship', ok);
     await check(shipKey, 'payments:checkout', 'dinkus-payments', refused);
-    await check(shipKey, 'ship:orders', 'dinkus-ship', refused);
+    await check(shipKey, 'ship:orders', 'dinkus-ship', ok);
+    await check(shipKey, 'commerce:settings', 'dinkuskit', refused);
+    await check(shipKey, 'coupons:checkout', 'dinkus-coupons', refused);
     // A key pasted before Connect still has its row, but gets nothing (store-connect-no-paste-082).
     const legacy = newStoreKey();
     f.sqlite.prepare('INSERT INTO dinkuskit_store_key (site_id,key_hash,created_by_user_id,created_at,last_used_at,window_start,window_count) VALUES (?, ?, ?, 1, NULL, 0, 0)').run(siteId, await hashKey(legacy), 'alice');
@@ -372,4 +376,263 @@ test('the approval write itself refuses Finish setup once the owner disconnected
       assert.equal((await exchange(f, c)).status, 200);
     }
   } finally { f.close(); }
+});
+
+// ship-registers-store-20261222: Ship registers a store itself, with the same checks as Commerce.
+const nothingBound = (f, message) => {
+  for (const table of ['dinkuskit_store_identity', 'dinkuskit_service_grant', 'dinkuskit_plugin_key']) assert.equal(count(f, table), 0, `${message}: ${table}`);
+};
+
+for (const install of ['ship', 'ship-beta']) {
+  test(`${install} connects a brand-new store with no Commerce, and its key gets only Ship's passes`, async () => {
+    const f = await fixture(); try {
+      const ship = await connect(f, install);
+      const siteId = ship.body.site_id;
+      assert.deepEqual(Object.keys(ship.issued.body).sort(), ['site_id', 'store_key']);
+      assert.equal(ship.issued.body.site_id, siteId);
+      assert.deepEqual(f.sqlite.prepare('SELECT site_id, site_origin, account_subject FROM dinkuskit_store_identity').all(), [{ site_id: siteId, site_origin: STORE, account_subject: 'org-a' }]);
+      assert.deepEqual(f.sqlite.prepare('SELECT site_id, plugin FROM dinkuskit_plugin_key').all(), [{ site_id: siteId, plugin: 'ship' }], 'Commerce was never connected');
+      assert.deepEqual(f.sqlite.prepare('SELECT site_id, service, revoked FROM dinkuskit_service_grant').all(), [{ site_id: siteId, service: 'ship', revoked: 0 }]);
+      assert.deepEqual([...PLUGIN_KEY_SCOPES.ship].sort(), ['ship:admin', 'ship:orders', 'store:connection']);
+      const key = ship.issued.body.store_key, pass = trader(f, siteId);
+      for (const scope of ['ship:admin', 'ship:orders']) {
+        const traded = await pass(key, scope, 'dinkus-ship'); assert.equal(traded.status, 200, scope);
+        const { payload } = await jwtVerify(traded.body.access_token, createLocalJWKSet({ keys: [f.keys.publicJwk] }), { issuer: 'https://dinkuskit.com/account', audience: 'dinkus-ship' });
+        assert.deepEqual([payload.sub, payload.site_id, payload.site_origin, payload.scope], ['org-a', siteId, STORE, scope], 'one scope per pass, for this store only');
+      }
+      for (const [scope, audience] of [['payments:checkout', 'dinkus-payments'], ['commerce:settings', 'dinkuskit'], ['coupons:checkout', 'dinkus-coupons']]) {
+        assert.deepEqual(await pass(key, scope, audience), { status: 403, body: { error: 'scope_not_allowed' } }, scope);
+      }
+      assert.deepEqual(await trader(f, 'another-site')(key, 'ship:orders', 'dinkus-ship'), { status: 403, body: { error: 'site_mismatch' } });
+    } finally { f.close(); }
+  });
+}
+
+test('on a store Ship registered, Payments still waits for Commerce, and Commerce joins the same store', async () => {
+  const f = await fixture(); try {
+    const ship = await connect(f, 'ship');
+    const early = await start(f, 'payments');
+    assert.deepEqual([early.response.status, early.body], [409, { error: 'connect_commerce_first' }]);
+    const commerce = await connect(f, 'commerce'), payments = await connect(f, 'payments');
+    assert.deepEqual([commerce.body.site_id, payments.body.site_id], [ship.body.site_id, ship.body.site_id]);
+    assert.equal(count(f, 'dinkuskit_store_identity'), 1, 'no duplicate store');
+    assert.equal((await trader(f, ship.body.site_id)(ship.issued.body.store_key, 'ship:orders', 'dinkus-ship')).status, 200, 'the Ship key is untouched');
+  } finally { f.close(); }
+});
+
+test('Ship joins a store Commerce registered, for its owner only', async () => {
+  const f = await fixture(); try {
+    const commerce = await connect(f, 'commerce');
+    const attempt = await start(f, 'ship');
+    assert.equal(attempt.body.site_id, commerce.body.site_id);
+    assert.deepEqual(await consent(f, attempt, 'bob'), { ok: false, reason: 'ownership_conflict', status: 409 });
+    assert.equal(count(f, "dinkuskit_plugin_key WHERE plugin = 'ship'"), 0); assert.equal(count(f, 'dinkuskit_service_grant'), 0);
+    const ship = await connect(f, 'ship');
+    assert.equal(ship.issued.body.site_id, commerce.body.site_id);
+    assert.deepEqual(f.sqlite.prepare('SELECT site_id, account_subject FROM dinkuskit_store_identity').all(), [{ site_id: commerce.body.site_id, account_subject: 'org-a' }]);
+  } finally { f.close(); }
+});
+
+test('two first Connects for one new address, approved in turn: one store wins, and the other business gets nothing', async () => {
+  for (const [first, second] of [['ship', 'commerce'], ['commerce', 'ship'], ['ship', 'ship-beta']]) {
+    const f = await fixture(); try {
+      const mine = await start(f, first), theirs = await start(f, second), late = await start(f, second);
+      assert.notEqual(mine.body.site_id, theirs.body.site_id, 'neither knows the store yet');
+      assert.equal((await consent(f, mine)).ok, true);
+      assert.deepEqual(await consent(f, theirs, 'bob'), { ok: false, reason: 'origin_id_conflict', status: 409 }, `${second} after ${first}, another business`);
+      assert.deepEqual(await consent(f, late), { ok: false, reason: 'origin_id_conflict', status: 409 }, 'even the owner starts again, so the store never has two IDs');
+      assert.notEqual((await exchange(f, theirs)).status, 200);
+      assert.deepEqual(f.sqlite.prepare('SELECT site_id, account_subject FROM dinkuskit_store_identity').all(), [{ site_id: mine.body.site_id, account_subject: 'org-a' }]);
+      assert.equal(count(f, 'dinkuskit_service_grant WHERE site_id <> ?', mine.body.site_id), 0);
+      assert.equal((await connect(f, second)).issued.body.site_id, mine.body.site_id, 'a fresh Connect joins the store that won');
+    } finally { f.close(); }
+  }
+});
+
+test('a Ship Connect with a failed or mismatched store check, or no approved business, registers nothing', async () => {
+  const f = await fixture(); try {
+    const failed = await start(f, 'ship');
+    assert.equal((await consent(f, failed, 'alice', async () => ({ ok: false, reason: 'proof_unavailable' }))).ok, false);
+    nothingBound(f, 'no proof');
+    for (const change of [{ site_id: 'other-site' }, { site_origin: 'https://other.example.test' }, { challenge: 'other' }, { client_id: 'dinkus-commerce-emdash' }, { service: 'commerce' }, { code_challenge: 'c'.repeat(43) }, { callback_uri: STORE + installs['ship-beta'].callback }]) {
+      const c = await start(f, 'ship');
+      assert.equal((await consent(f, c, 'alice', async () => ({ ok: true, transport: 'simulation', receipt: { ...c.receipt, ...change } }))).ok, false, JSON.stringify(change));
+      assert.equal((await exchange(f, c)).status, 400);
+      nothingBound(f, JSON.stringify(change));
+    }
+    const wrongCallback = await startStoreConnection(f.db, { ...failed.request, callback_uri: STORE + installs.commerce.callback }, 'https://dinkuskit.com');
+    assert.deepEqual([wrongCallback.status, await wrongCallback.json()], [400, { error: 'invalid_callback' }]);
+    for (const sql of ["UPDATE dinkuskit_organization SET status = 'suspended' WHERE organization_id = 'a'", "UPDATE dinkuskit_organization SET status = 'active', admission_status = 'pending_operator' WHERE organization_id = 'a'"]) {
+      f.sqlite.prepare(sql).run();
+      assert.equal((await consent(f, await start(f, 'ship'))).ok, false, sql);
+      nothingBound(f, sql);
+    }
+  } finally { f.close(); }
+});
+
+test('Finish setup never registers a store for Ship: the first Connect always needs the owner', async () => {
+  const f = await fixture(); try {
+    const c = await start(f, 'ship');
+    const finished = await finishWhile(f, c, async () => {});
+    assert.deepEqual([finished.status, finished.body], [409, { error: 'owner_approval_required' }]);
+    nothingBound(f, 'finish');
+    await connect(f, 'ship');
+    const commerce = await finishWhile(f, await start(f, 'commerce'), async () => {});
+    assert.equal(commerce.status, 200, 'once the owner approved Ship, Commerce joins with Finish setup');
+    const siteId = commerce.body.site_id;
+    assert.equal(await disconnectPlugin(f.db, { subject: 'org-a', siteId, organizationId: 'a', actorUserId: 'alice', plugin: 'ship' }), true);
+    const again = await finishWhile(f, await start(f, 'ship'), async () => {});
+    assert.deepEqual([again.status, again.body], [409, { error: 'owner_approval_required' }], 'a disconnected Ship needs the owner again');
+  } finally { f.close(); }
+});
+
+test('a Ship key issued earlier sends orders with no new Connect; reconnect, Disconnect and a cut-off stop both Ship scopes', async () => {
+  const f = await fixture(); try {
+    const { site_id: siteId } = (await connect(f, 'ship')).body;
+    // As a Connect before this change saved it: a plugin name and a hash, no scopes.
+    const old = newStoreKey();
+    f.sqlite.prepare("UPDATE dinkuskit_plugin_key SET key_hash = ? WHERE site_id = ? AND plugin = 'ship'").run(await hashKey(old), siteId);
+    const pass = trader(f, siteId), scopes = ['ship:admin', 'ship:orders'];
+    const all = async (key, expected) => { for (const scope of scopes) { const r = await pass(key, scope, 'dinkus-ship'); assert.deepEqual([r.status, r.body.error], expected, scope); } };
+    await all(old, [200, undefined]);
+    const fresh = (await connect(f, 'ship')).issued.body.store_key;
+    await all(old, [401, 'invalid_store_key']); await all(fresh, [200, undefined]);
+    f.sqlite.prepare("UPDATE dinkuskit_service_grant SET revoked = 1, revoked_by = 'operator' WHERE service = 'ship'").run();
+    await all(fresh, [403, 'service_cut_off']);
+    assert.equal((await consent(f, await start(f, 'ship'))).reason, 'grant_revoked', 'Connect cannot undo a cut-off');
+    f.sqlite.prepare("UPDATE dinkuskit_service_grant SET revoked = 0, revoked_by = NULL WHERE service = 'ship'").run();
+    assert.equal(await disconnectPlugin(f.db, { subject: 'org-a', siteId, organizationId: 'a', actorUserId: 'alice', plugin: 'ship' }), true);
+    await all(fresh, [401, 'invalid_store_key']);
+  } finally { f.close(); }
+});
+
+test('two first Connects approved at the same moment: the approval write lets only one register the store', async () => {
+  for (const [slow, fast] of [['ship', 'commerce'], ['commerce', 'ship'], ['ship-beta', 'ship']]) {
+    for (const user of ['alice', 'bob']) {
+      const f = await fixture(); try {
+        const loser = await start(f, slow), winner = await start(f, fast);
+        // The winner commits after the loser's checks saw no store, just before the loser's write.
+        const batch = f.db.batch; let raced = false;
+        f.db.batch = async queries => {
+          if (!raced) { raced = true; assert.equal(count(f, 'dinkuskit_store_identity'), 0); assert.equal((await consent(f, winner)).ok, true); }
+          return batch(queries);
+        };
+        assert.deepEqual(await consent(f, loser, user), { ok: false, reason: 'approval_failed', status: 409 }, `${slow} by ${user}`);
+        assert.equal(raced, true);
+        assert.equal((await exchange(f, loser)).status, 400);
+        assert.deepEqual(f.sqlite.prepare('SELECT site_id, account_subject FROM dinkuskit_store_identity').all(), [{ site_id: winner.body.site_id, account_subject: 'org-a' }]);
+        assert.equal(count(f, 'dinkuskit_service_grant WHERE site_id <> ?', winner.body.site_id), 0);
+        assert.equal(count(f, 'dinkuskit_plugin_key'), 0);
+        assert.equal((await exchange(f, winner)).status, 200);
+      } finally { f.close(); }
+    }
+  }
+});
+
+test('Payments approved, then Commerce disconnected: no key or pass until Commerce is back', async () => {
+  const f = await fixture(); try {
+    const { site_id: siteId } = (await connect(f, 'commerce')).body;
+    const commerceOff = () => disconnectPlugin(f.db, { subject: 'org-a', siteId, organizationId: 'a', actorUserId: 'alice', plugin: 'commerce' });
+    const payments = await start(f, 'payments'); assert.equal((await consent(f, payments)).ok, true);
+    assert.equal(await commerceOff(), true);
+    assert.deepEqual(await exchange(f, payments), { status: 409, body: { error: 'connect_commerce_first' } });
+    assert.equal(count(f, "dinkuskit_plugin_key WHERE plugin = 'payments'"), 0);
+    await connect(f, 'commerce');
+    const finishing = await start(f, 'payments');
+    const finished = await finishWhile(f, finishing, commerceOff);
+    assert.deepEqual([finished.status, finished.body], [409, { error: 'owner_approval_required' }], 'Finish setup is refused too');
+    assert.equal(count(f, "dinkuskit_plugin_key WHERE plugin = 'payments'"), 0);
+  } finally { f.close(); }
+});
+
+test('a Disconnect of the store\'s only plugin while another one finishes setup stops it: no key, and Ship stays off', async () => {
+  for (const [only, joining] of [['ship', 'commerce'], ['commerce', 'ship']]) {
+    const f = await fixture(); try {
+      const { site_id: siteId } = (await connect(f, only)).body;
+      const raced = await finishWhile(f, await start(f, joining), () => disconnectPlugin(f.db, { subject: 'org-a', siteId, organizationId: 'a', actorUserId: 'alice', plugin: only }));
+      assert.deepEqual([raced.status, raced.body], [409, { error: 'owner_approval_required' }], joining);
+      assert.equal(count(f, 'dinkuskit_plugin_key'), 0);
+      assert.equal(count(f, 'dinkuskit_service_grant WHERE revoked = 0'), 0);
+    } finally { f.close(); }
+  }
+});
+
+test('Commerce disconnected inside a Payments approval or pickup: the write itself refuses it', async () => {
+  // Runs `during` once, just before (or just after) the write whose SQL contains `marker`.
+  const around = (f, marker, when, during) => {
+    const { prepare, batch } = f.db; let armed = false, raced = false;
+    f.db.prepare = sql => { if (!raced && sql.includes(marker)) armed = true; return prepare(sql); };
+    f.db.batch = async queries => {
+      if (!armed || raced) return batch(queries);
+      raced = true;
+      if (when === 'before') await during();
+      const results = await batch(queries);
+      if (when === 'after') await during();
+      return results;
+    };
+    return () => raced;
+  };
+  const APPROVE = 'SET status = ?, account_subject = ?', REDEEM = "SET status = 'redeemed'";
+  for (const [step, marker, when] of [['approve', APPROVE, 'before'], ['pickup', REDEEM, 'before'], ['finish', APPROVE, 'after'], ['finish', REDEEM, 'before']]) {
+    const f = await fixture(); try {
+      const { site_id: siteId } = (await connect(f, 'commerce')).body;
+      const c = await start(f, 'payments');
+      if (step === 'pickup') assert.equal((await consent(f, c)).ok, true);
+      const raced = around(f, marker, when, () => disconnectPlugin(f.db, { subject: 'org-a', siteId, organizationId: 'a', actorUserId: 'alice', plugin: 'commerce' }));
+      if (step === 'approve') assert.deepEqual(await consent(f, c), { ok: false, reason: 'approval_failed', status: 409 });
+      if (step === 'pickup') assert.deepEqual(await exchange(f, c), { status: 409, body: { error: 'connect_commerce_first' } });
+      if (step === 'finish') {
+        const finished = await finishWhile(f, c, async () => {});
+        assert.deepEqual([finished.status, finished.body], [409, { error: 'connect_commerce_first' }]);
+        assert.equal(count(f, 'dinkuskit_service_grant'), 0, 'Payments is not left on');
+        await connect(f, 'commerce');
+        assert.deepEqual(await exchange(f, c), { status: 400, body: { error: 'access_denied' } }, 'it cannot be picked up later without the owner knowing');
+      }
+      assert.equal(raced(), true, step);
+      assert.equal(count(f, "dinkuskit_plugin_key WHERE plugin = 'payments'"), 0, step);
+      if (step === 'approve') assert.equal(count(f, 'dinkuskit_service_grant'), 0);
+    } finally { f.close(); }
+  }
+});
+
+test('a refused Finish setup keeps a grant the owner already gave', async () => {
+  const f = await fixture(); try {
+    const { site_id: siteId } = (await connect(f, 'commerce')).body;
+    const payments = await connect(f, 'payments');
+    assert.equal((await cancelPluginKey({ db: f.db, authorization: `Bearer ${payments.issued.body.store_key}`, body: { site_id: siteId } })).status, 200, 'uninstalled: the grant stays');
+    const c = await start(f, 'payments');
+    const { batch } = f.db; let approvals = 0;
+    f.db.batch = async queries => {
+      const results = await batch(queries);
+      if (approvals++ === 0) await disconnectPlugin({ ...f.db, batch }, { subject: 'org-a', siteId, organizationId: 'a', actorUserId: 'alice', plugin: 'commerce' });
+      return results;
+    };
+    assert.equal((await finishWhile(f, c, async () => {})).status, 409);
+    assert.equal(count(f, "dinkuskit_service_grant WHERE service = 'payments' AND revoked = 0"), 1);
+    assert.equal(count(f, "dinkuskit_store_connection WHERE connection_id = ? AND status = 'denied'", c.body.connection_id), 1);
+  } finally { f.close(); }
+});
+
+test('a refused Finish setup never undoes another approval of the same plugin that landed while it waited or after it', async () => {
+  for (const when of ['during the store check', 'after its approval']) {
+    const f = await fixture(); try {
+      const { site_id: siteId } = (await connect(f, 'commerce')).body;
+      const refused = await start(f, 'payments'), other = await start(f, 'payments');
+      const approveOther = async () => { assert.equal((await consent(f, other)).ok, true); assert.equal((await exchange(f, other)).status, 200); };
+      const { batch } = f.db; let mine = false;
+      f.db.batch = async queries => {
+        const results = await batch(queries);
+        if (mine) {
+          mine = false;
+          if (when === 'after its approval') await approveOther();
+          await disconnectPlugin({ ...f.db, batch }, { subject: 'org-a', siteId, organizationId: 'a', actorUserId: 'alice', plugin: 'commerce' });
+        }
+        return results;
+      };
+      const finished = await finishWhile(f, refused, async () => { if (when === 'during the store check') await approveOther(); mine = true; });
+      assert.notEqual(finished.status, 200, when);
+      assert.equal(count(f, "dinkuskit_plugin_key WHERE plugin = 'payments'"), 1, when);
+      assert.equal(count(f, "dinkuskit_service_grant WHERE service = 'payments' AND revoked = 0"), 1, `${when}: the connected plugin keeps its grant`);
+    } finally { f.close(); }
+  }
 });

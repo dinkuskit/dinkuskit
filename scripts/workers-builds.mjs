@@ -1,4 +1,4 @@
-// Cloudflare Workers Builds entry point for dinkuskit.com (DEPLOY.md,
+// Cloudflare Workers Builds entry point for dinkuskit.com (docs/DEPLOY.md,
 // "Deploy from Cloudflare Workers Builds"). It refuses to build unless the
 // checkout is exactly the branch, commit and account the Worker's build
 // variables name, then runs the same production build as the Mac deploy.
@@ -9,7 +9,7 @@ import { resolve } from "node:path";
 const root = resolve(import.meta.dirname, "..");
 
 // Production builds always carry the Ask DinkusGuide pilot; a build without it
-// removes the bubble and closes its routes (DEPLOY.md).
+// removes the bubble and closes its routes (docs/DEPLOY.md).
 export const productionBuildEnv = Object.freeze({
   DINKUS_GUIDE_PILOT: "true",
   DINKUS_GUIDE_PLUGIN_ID: "dinkusguide-chat",

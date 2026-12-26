@@ -74,7 +74,7 @@ export async function runAgentTestScenario(runtime) {
   assert.equal(approval.status, 303); assert.equal(approval.headers.get('location'), callback);
   assert.equal((await exchange()).status, 200, 'simulated store proof accepted after real consent');
   assert.equal((await exchange()).status, 400, 'store exchange cannot replay');
-  // Ship turns on when the Ship plugin connects (store-connect-ship-on-at-setup-126), after Commerce.
+  // Ship turns on when the Ship plugin connects (store-connect-ship-on-at-setup-126).
   const connectPlugin = async (service, installedId, page) => {
     const flow = pkce(); const client = `dinkus-${service}-emdash`;
     const back = `${AGENT_STORE_ORIGIN}/_emdash/admin/plugins/${installedId}/${page}`;

@@ -47,6 +47,23 @@ In the Cloudflare dashboard, onboard `dinkuskit.com` to Email Sending so the
 worker can send from `accounts@dinkuskit.com`. Without it, sign-up answers
 `email_unavailable` and nobody can create an account.
 
+**If account emails arrive late:** the worker hands each email to Cloudflare
+before it answers the form, so the wait comes after that. Open the late email
+in Email Service's [Activity log](https://developers.cloudflare.com/email-service/observability/logs/)
+and compare when it was sent with its delivery attempts:
+
+- **A `4xx` answer, then a retry:** the recipient's provider is slowing the
+  mail down. For Gmail, check `dinkuskit.com` in
+  [Postmaster Tools](https://postmaster.google.com/).
+- **A late first attempt:** Cloudflare held it, which it can do to a sender
+  with a [low reputation](https://developers.cloudflare.com/email-service/concepts/email-lifecycle/).
+  Ask Cloudflare support.
+- **Delivered right away:** the wait is in the recipient's mailbox, such as the
+  spam folder or a mail app that syncs slowly.
+
+Links work for 15 minutes (`EMAIL_LINK_EXPIRES_IN_SECONDS` in
+`src/account/config.ts`). Raise that only if the attempts show longer waits.
+
 ### 3. Secrets
 
 Never put these values in `wrangler.jsonc`, `.env`, source, or this document.
@@ -265,7 +282,7 @@ search, a token sent with a cookie and the closed paths get 404.
 ## Ask DinkusGuide chat bubble (optional)
 
 The "Ask DinkusGuide" bubble (decision `dinkusguide-pilot-098`,
-[docs/dinkusguide-pilot.md](docs/dinkusguide-pilot.md)) answers visitors'
+[docs/dinkusguide-pilot.md](dinkusguide-pilot.md)) answers visitors'
 questions from public DinkusKit and EmDash docs. It is off until a build turns
 it on. Going live takes four pieces, in this order:
 
@@ -506,7 +523,8 @@ curl --include --silent https://dinkuskit.com/_emdash
 Then click through once by hand:
 
 1. Open `https://dinkuskit.com/account/signup`, sign up, and open the emailed link.
-2. On a test store with the Payments plugin from the Registry, press Connect.
+2. On a test store with Payments 0.6.1 or earlier from the Registry, press Connect.
+   Later Payments releases have no Connect step.
    The plugin sends you to
    `https://dinkuskit.com/account/connect?connection_id=<pending-connection-id>`.
    The `connection_id` comes from the plugin; never replace it with a fixed value.

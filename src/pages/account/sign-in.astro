@@ -1,11 +1,11 @@
 ---
 import Site from '../../layouts/Site.astro';
 import { submitMagicLinkForm } from '../../account/actions.ts';
-import { safeAccountPath } from '../../account/config.ts';
+import { accountFormError, safeAccountPath } from '../../account/config.ts';
 
 export const prerender = false;
 if (Astro.request.method === 'POST') return submitMagicLinkForm(Astro, 'signin');
-const error = Astro.url.searchParams.get('error');
+const error = accountFormError(Astro.url.searchParams.get('error'), 'Enter a valid email.');
 const callbackURL = safeAccountPath(Astro.url.searchParams.get('callbackURL'), '');
 const signupHref = callbackURL ? `/account/signup?callbackURL=${encodeURIComponent(callbackURL)}` : '/account/signup';
 const recoverHref = callbackURL ? `/account/recover?callbackURL=${encodeURIComponent(callbackURL)}` : '/account/recover';
@@ -15,7 +15,7 @@ const recoverHref = callbackURL ? `/account/recover?callbackURL=${encodeURICompo
     <p class="eyebrow">Merchant account</p>
     <h1>Sign in</h1>
     <p class="lead">Use the email for your DinkusKit account. This does not sign you into the website editor.</p>
-    {error ? <p class="account-error" role="alert">Enter a valid email.</p> : null}
+    {error ? <p class="account-error" role="alert">{error}</p> : null}
     <form method="post" action="/account/sign-in" class="account-form">
       {callbackURL ? <input type="hidden" name="callbackURL" value={callbackURL} /> : null}
       <label for="email">Email</label>

@@ -57,9 +57,10 @@ jobs:
 
   versions:
     name: Check plugin articles against their releases
-    # Twice a month and by hand. A release presses Docs from a plugin release;
-    # this catches one that did not. One issue per article that is behind.
-    if: github.event_name != 'push'
+    # Twice a month and by hand, after publish finishes so a release publish
+    # does not race this check and open a false behind-release issue.
+    needs: publish
+    if: ${{ !cancelled() && github.event_name != 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

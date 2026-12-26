@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { docsSite } from '../src/docs/site.ts';
 import { NotLiveYet, behindReleases, exportVersionScope, fillRelease, releaseBase, releaseDateText, releaseUpdate, scopeVersion, tagVersion } from '../src/docs/releases.ts';
@@ -125,4 +126,11 @@ test('the version scope is read from a live Markdown export', () => {
   const markdown = '# Commerce\n\nSummary.\n\nAudience: Store owners\nProduct: DinkusKit Commerce\nVersion scope: Commerce 0.6.0\nLast updated: 2026-10-25\nCanonical URL: https://dinkuskit.com/docs/reference/commerce\n\nBody.\n';
   assert.equal(exportVersionScope(markdown), 'Commerce 0.6.0');
   assert.equal(exportVersionScope('# No scope\n'), null);
+});
+
+test('docs-publish checks plugin versions only after publishing finishes', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/docs-publish.yml', import.meta.url), 'utf8');
+  const versionsJob = workflow.slice(workflow.indexOf('\n  versions:\n'));
+  assert.match(versionsJob, /\n    needs: publish\n/, 'versions must wait for publish so release publishes cannot race it');
+  assert.match(versionsJob, /\n    if: \$\{\{ !cancelled\(\) && github\.event_name != 'push' \}\}\n/, 'versions still runs after a failed publish on dispatch/schedule and stays off on push');
 });

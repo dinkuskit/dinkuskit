@@ -68,8 +68,10 @@ The Payments guides cover [Stripe](https://github.com/dinkuskit/payments/blob/ma
 ## 4. Check it
 
 1. In **Products**, add a product with a name, SKU and regular price, and publish its page. A draft stays off the shop.
-2. If the product ships, save a shipping rate in **Store > Commerce settings**.
-3. Signed in as an Administrator, open `/_emdash/api/dinkus/health` on your store. `checkoutOpen` should be `true`. If it is not, `banners` says what to fix.
+2. If the product ships, open **Store > Commerce settings** and save both forms:
+   - Under **Shipping rate**, enter a flat rate (`0` for free shipping) and press **Save shipping rate**.
+   - Under **Merchant store settings**, enter your **Store country** and **Allowed physical shipping destinations**. For a U.S. store shipping within the U.S., enter `US` in both fields. Press **Save merchant settings**.
+3. Signed in as an Administrator, open `/_emdash/api/dinkus/health` on your store. `checkoutOpen` should be `true`. If it is not, `banners` says what to fix. Even when it is `true`, a physical order needs an enabled destination.
 4. Place an order with your provider's test card and find it in **Store > Orders**.
 
 If you put Cloudflare Access in front of the store, add the [bypasses it needs](https://github.com/dinkuskit/template-store/blob/main/starter/docs/DEPLOY.md#rule) so payment notices can arrive.
@@ -105,7 +107,7 @@ Commerce `0.9.0`, Payments `0.6.1` and earlier take payments through DinkusKit's
 
 1. Let open checkouts finish. A payment made on an old payment page after the update does not create an order.
 2. Update Commerce and Payments together, then paste your own keys as in [step 3](#3-add-your-payment-keys). The old connection does not carry over.
-3. If you sell products that ship, save a shipping rate in **Store > Commerce settings**.
+3. If you sell products that ship, save a shipping rate and check your shipping destinations as in [step 4](#4-check-it).
 4. At DinkusKit.com, open **Your stores** and disconnect Commerce and Payments. Leave Ship connected if you use it.
 
 [Shared store connections](shared-store-connections.md) describes the Connect protocol those versions and Ship use.

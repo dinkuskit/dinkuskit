@@ -10,17 +10,9 @@ Your store runs on your own Cloudflare account and takes payments with your own 
 
 ## Before you start
 
-**Check the releases first.** This path is newer than some of the published packages. As of 24 December 2026:
+Use [`@dinkuskit/create`](https://www.npmjs.com/package/@dinkuskit/create) `0.2.0` or newer. Version `0.2.0` ships the deploy command and pins stable Commerce `0.10.0` and Payments `0.7.0`. The scaffold installs the versions it pins; you do not need to install beta or Registry builds separately. An older `0.1.0` scaffold does not have this deploy command or direct payment setup.
 
-| Package | You need | Published |
-| --- | --- | --- |
-| `@dinkuskit/create` | `0.2.0` or newer | `0.1.0`, whose template has no deploy command and no direct payment keys |
-| Commerce | Newer than `0.9.0` | Stable `0.9.0`; beta `0.10.0-beta.2` |
-| Payments | Newer than `0.6.1` | Stable `0.6.1`; beta `0.7.0-beta.2` |
-
-Run `npm view @dinkuskit/create version`. If it prints `0.1.0`, wait for the next release, or work from the [Store Starter source](https://github.com/dinkuskit/template-store/blob/main/docs/v1-setup.md). A store made with `0.2.0` pins the two betas above.
-
-**Test before you sell.** No payment has been made this way yet with a real Stripe or Authorize.net account on a deployed store. Start with test keys.
+**Test before you sell.** No payment has been made this way yet with a real Stripe or Authorize.net account on a deployed store. Start with test keys and complete a test order on your deployed store before switching to live keys.
 
 You also need:
 
@@ -44,18 +36,21 @@ Commerce, Payments and Email come with the store. Do not also install them from 
 
 ## 2. Deploy it
 
+Confirm the target account is on Workers Paid before the first deploy. Then run:
+
 ```sh
 pnpm exec wrangler login
+pnpm run deploy --dry-run
 pnpm run deploy
 ```
 
-Write `pnpm run deploy`: plain `pnpm deploy` is a different pnpm command.
+Write `pnpm run deploy`: plain `pnpm deploy` is a different pnpm command. The dry run shows the account and planned resources, but it does not verify that the account supports Worker Loader.
 
-The deploy creates the store's database, file storage and key-value storage, and writes their ids to `wrangler.jsonc`. Commit that file, because the next deploy uses it to find your store's data. It holds nothing secret.
+The deploy creates the store's database, file storage and key-value storage, and writes their IDs to `wrangler.jsonc`. Commit that file, because the next deploy uses it to find your store's data. It holds nothing secret. If Cloudflare refuses the Worker Loader upload because the account is on the Free plan, enable Workers Paid on that account and rerun the deploy from the same directory. Keep `wrangler.jsonc` so the retry reuses the resources already created.
 
 Keep the one-minute cron trigger in that file. It finds payments whose notice was lost and whose shopper never came back.
 
-On a new store the command also prints a one-time link. Open it to make the first admin account.
+Run the first deploy in an interactive terminal, not CI, to receive the one-time link for creating the first admin account.
 
 ## 3. Add your payment keys
 
@@ -73,17 +68,19 @@ The Payments guides cover [Stripe](https://github.com/dinkuskit/payments/blob/ma
 ## 4. Check it
 
 1. In **Products**, add a product with a name, SKU and regular price, and publish its page. A draft stays off the shop.
-2. If the product ships, save a shipping rate in **Store > Commerce settings**.
-3. Signed in as an Administrator, open `/_emdash/api/dinkus/health` on your store. `checkoutOpen` should be `true`. If it is not, `banners` says what to fix.
+2. If the product ships, open **Store > Commerce settings** and save both forms:
+   - Under **Shipping rate**, enter a flat rate (`0` for free shipping) and press **Save shipping rate**.
+   - Under **Merchant store settings**, enter your **Store country** and **Allowed physical shipping destinations**. For a U.S. store shipping within the U.S., enter `US` in both fields. Press **Save merchant settings**.
+3. Signed in as an Administrator, open `/_emdash/api/dinkus/health` on your store. `checkoutOpen` should be `true`. If it is not, `banners` says what to fix. Even when it is `true`, a physical order needs an enabled destination.
 4. Place an order with your provider's test card and find it in **Store > Orders**.
 
-If you put Cloudflare Access in front of the store, add the [bypasses it needs](https://github.com/dinkuskit/template-store/blob/main/docs/DEPLOY.md#rule) so payment notices can arrive.
+If you put Cloudflare Access in front of the store, add the [bypasses it needs](https://github.com/dinkuskit/template-store/blob/main/starter/docs/DEPLOY.md#rule) so payment notices can arrive.
 
 ## One Registry listing
 
 Commerce has one Registry listing, `dinkus-commerce`, and Payments has one, `dinkus-payments`. Each covers every store, whether or not it uses DinkusKit's hosted services. There is no separate self-hosted listing to look for.
 
-The Store Starter already includes both plugins. If you add them to a site you built another way, your store's own code must carry messages between them. The Store Starter's [host package](https://github.com/dinkuskit/template-store/tree/main/packages/host) does this, and the Payments guide lists [what a store needs](https://github.com/dinkuskit/payments/blob/main/docs/DEPLOY.md#a-store-no-payments-server-to-deploy).
+The Store Starter already includes both plugins. If you add them to a site you built another way, your store's own code must carry messages between them. The Store Starter's [host package](https://www.npmjs.com/package/@dinkuskit/host) does this, and the Payments guide lists [what a store needs](https://github.com/dinkuskit/payments/blob/main/docs/DEPLOY.md#a-store-no-payments-server-to-deploy).
 
 ## Optional: run Ship yourself
 
@@ -110,7 +107,7 @@ Commerce `0.9.0`, Payments `0.6.1` and earlier take payments through DinkusKit's
 
 1. Let open checkouts finish. A payment made on an old payment page after the update does not create an order.
 2. Update Commerce and Payments together, then paste your own keys as in [step 3](#3-add-your-payment-keys). The old connection does not carry over.
-3. If you sell products that ship, save a shipping rate in **Store > Commerce settings**.
+3. If you sell products that ship, save a shipping rate and check your shipping destinations as in [step 4](#4-check-it).
 4. At DinkusKit.com, open **Your stores** and disconnect Commerce and Payments. Leave Ship connected if you use it.
 
 [Shared store connections](shared-store-connections.md) describes the Connect protocol those versions and Ship use.

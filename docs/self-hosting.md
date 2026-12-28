@@ -12,7 +12,7 @@ Your store runs on your own Cloudflare account and takes payments with your own 
 
 Use [`@dinkuskit/create`](https://www.npmjs.com/package/@dinkuskit/create) `0.2.0` or newer. Version `0.2.0` ships the deploy command and pins stable Commerce `0.10.0` and Payments `0.7.0`. The scaffold installs the versions it pins; you do not need to install beta or Registry builds separately. An older `0.1.0` scaffold does not have this deploy command or direct payment setup.
 
-**Test before you sell.** Start with test keys and complete a test order on your deployed store before switching to live keys.
+**Test before you sell.** No payment has been made this way yet with a real Stripe or Authorize.net account on a deployed store. Start with test keys and complete a test order on your deployed store before switching to live keys.
 
 You also need:
 

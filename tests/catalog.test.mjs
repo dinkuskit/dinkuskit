@@ -576,8 +576,23 @@ function memoryIndex(seed = []) {
   return {
     held,
     async upsert(vectors) { for (const vector of vectors) held.set(vector.id, vector); },
-    async query(vector, { topK }) {
-      const matches = [...held.values()].map(row => ({ id: row.id, score: cosine(vector, row.values), metadata: row.metadata }))
+    async query(vector, options = {}) {
+      const topK = options?.topK ?? 5;
+      const includeMetadata = options?.returnMetadata === 'all';
+      const includeValues = options?.returnValues === true;
+      if ((includeMetadata || includeValues) && topK > 50) {
+        throw new Error(`Vectorize query topK ${topK} exceeds max 50 when returnMetadata='all' or returnValues=true`);
+      }
+      if (topK > 100) {
+        throw new Error(`Vectorize query topK ${topK} exceeds max 100`);
+      }
+      const matches = [...held.values()]
+        .map(row => ({
+          id: row.id,
+          score: cosine(vector, row.values),
+          ...(includeMetadata ? { metadata: row.metadata } : {}),
+          ...(includeValues ? { values: row.values } : {}),
+        }))
         .filter(match => match.score > 0).sort((a, b) => b.score - a.score).slice(0, topK);
       return { matches };
     },
@@ -2211,7 +2226,7 @@ test('fake-clock freshness across 599s, 600s, 601s, and 24h on every read path p
     .bind('edited-full', 'edited-text', 'site-alpha|hat').run();
   const vecValues = (await meaning.products.getByIds([hatVec.vector_id]))[0].values;
   let rejectedCount = 0;
-  const semanticHits = await nearestProducts(db, meaning, Array.from(vecValues), 10, {
+  const semanticHits = await nearestProducts(db, meaning, Array.from(vecValues), 100, {
     now: 1599,
     onRejected: count => { rejectedCount += count; },
   });
@@ -2464,4 +2479,51 @@ test('imageBytesCap requeues without cursor overshoot, abandoned staged IDs clea
     nowMs: () => renewMs,
   });
   assert.deepEqual([renewRes.indexed, renewRes.stopReason], [4, 'complete'], 'lease renewal sustains multi-slice indexing past initial lease duration');
+});
+
+test('Vectorize query limits are enforced and nearestProducts queries topK=100 without returnMetadata', async () => {
+  const index = memoryIndex([{ id: 'v1', values: ideaVector('hat'), metadata: { hash: 'h1' } }]);
+  await assert.rejects(() => index.query(ideaVector('hat'), { topK: 100, returnMetadata: 'all' }), /exceeds max 50/);
+  await assert.rejects(() => index.query(ideaVector('hat'), { topK: 51, returnMetadata: 'all' }), /exceeds max 50/);
+  await assert.rejects(() => index.query(ideaVector('hat'), { topK: 51, returnValues: true }), /exceeds max 50/);
+  await assert.rejects(() => index.query(ideaVector('hat'), { topK: 101 }), /exceeds max 100/);
+
+  const okMeta = await index.query(ideaVector('hat'), { topK: 50, returnMetadata: 'all' });
+  assert.equal(okMeta.matches[0].metadata?.hash, 'h1');
+  const okTop100 = await index.query(ideaVector('hat'), { topK: 100 });
+  assert.equal(okTop100.matches.length, 1);
+  assert.equal(okTop100.matches[0].metadata, undefined);
+
+  const db = await catalogDb(), meaning = fakeMeaning();
+  await refreshCatalog(db, [stores[0]], pictureFetcher({ [ALPHA]: alphaFeed() }), 1000, meaning);
+  const hat = (await call(db, 'search_catalog', { query: 'wool hat' }, meaning)).products[0];
+  const hatVec = await db.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+  const vecValues = Array.from((await meaning.products.getByIds([hatVec.vector_id]))[0].values);
+
+  let seenOptions = null;
+  const spyProducts = {
+    ...meaning.products,
+    async query(v, opts) {
+      seenOptions = opts;
+      return meaning.products.query(v, opts);
+    },
+  };
+  const hits = await nearestProducts(db, { ...meaning, products: spyProducts }, vecValues, 100, { now: 1100 });
+  assert.deepEqual(seenOptions, { topK: 100 });
+  assert.ok(hits.includes(hat.id), 'nearestProducts hydrates topK=100 matches cleanly without returnMetadata');
+
+  // Defensive metadata hash mismatch check still rejects if a match includes stale metadata.
+  let metaRejected = 0;
+  const metaMismatchProducts = {
+    ...meaning.products,
+    async query() {
+      return { matches: [{ id: hatVec.vector_id, score: 1, metadata: { hash: 'stale-meta-hash' } }] };
+    },
+  };
+  const metaHits = await nearestProducts(db, { ...meaning, products: metaMismatchProducts }, vecValues, 100, {
+    now: 1100,
+    onRejected: count => { metaRejected += count; },
+  });
+  assert.deepEqual(metaHits, []);
+  assert.equal(metaRejected, 1);
 });

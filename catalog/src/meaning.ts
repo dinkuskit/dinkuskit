@@ -1003,7 +1003,7 @@ export async function nearestProducts(
   topK = 100,
   options: NearestProductsOptions = {},
 ): Promise<string[]> {
-  const found = await meaning.products.query(vector, { topK, returnMetadata: 'all' });
+  const found = await meaning.products.query(vector, { topK });
   const ids = found.matches.map(match => match.id);
   if (!ids.length) return [];
   const schema = options.schema ?? await probeCatalogSchema(db);

@@ -14,6 +14,7 @@ import {
   fuseRanks,
   indexCatalogBudgeted,
   nearestProducts,
+  productVector,
   stagedVectorId,
   workersAiEmbedder,
 } from '../catalog/src/meaning.ts';
@@ -3187,4 +3188,101 @@ test('stale refresh failure (seq 10) after newer refresh success (seq 11) does n
   assert.equal(tick1500[0]?.outcome, 'unchanged');
   assert.equal(summaryAt1500.backedOffCount, 0);
   assert.equal(summaryAt1500.unchangedCount, 1);
+});
+
+test('productVector skips a stale cheaper seller to pick another valid seller on the same UPID and keeps 0004->0005 null-hash fallback', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const makeAlpha = (title = 'Wool Trail Hat') => feedFor(ALPHA, 'Alpha Outfitters', [
+    {
+      id: 'hat', sku: 'HAT', title, canonicalUrl: `${ALPHA}/products/hat`,
+      description: 'A warm wool hat with cotton lining for cold trails.',
+      imageUrls: [`${ALPHA}/media/hat.jpg`], price: usd(2500),
+      availability: { status: 'in_stock', sellable: true },
+      brand: 'Northpeak', gtin: '4006381333931',
+    },
+    {
+      id: 'beanie', sku: 'BN', title: 'Trail Beanie', canonicalUrl: `${ALPHA}/products/beanie`,
+      description: 'Knit winter beanie.',
+      price: usd(1900), availability: { status: 'in_stock', sellable: true },
+    },
+  ]);
+  const makeBeta = (title = 'Northpeak Wool Hat') => feedFor(BETA, 'Beta Goods', [
+    {
+      id: 'b-hat', sku: 'BH', title, canonicalUrl: `${BETA}/products/wool-hat`,
+      description: 'Same hat, other shop.',
+      price: usd(2300), availability: { status: 'in_stock', sellable: true },
+      brand: 'Northpeak', gtin: '4006381333931',
+    },
+  ]);
+
+  await refreshCatalog(db, stores, pictureFetcher({ [ALPHA]: makeAlpha(), [BETA]: makeBeta() }), 1000, meaning);
+  clock = 1000;
+
+  const { upid: hatUpid } = await universalProductId({ brand: 'Northpeak', mpn: null, gtin: '4006381333931', siteId: 'site-alpha', storeProductId: 'hat' });
+  const alphaVecRow = await db.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+  const betaVecRow = await db.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-beta|b-hat').first();
+  const alphaValues = Array.from((await meaning.products.getByIds([alphaVecRow.vector_id]))[0].values);
+  const betaValues = Array.from((await meaning.products.getByIds([betaVecRow.vector_id]))[0].values);
+  assert.notDeepEqual(alphaValues, betaValues, 'sellers have distinct vectors so selection is observable');
+
+  // Before any edit, the cheaper seller (site-beta, 2300) is selected.
+  assert.deepEqual(await productVector(db, meaning, hatUpid, { now: 1000 }), betaValues);
+
+  // Edit the cheaper seller's title via feed refresh without running budgeted indexing yet, leaving its old vector hash stale.
+  const betaEdit = await refreshStore(db, stores[1], fetcher({ [BETA]: makeBeta('Northpeak Wool Hat v2 Edited') }), 1050);
+  assert.equal(betaEdit.outcome, 'updated');
+  const betaState = await db.prepare(
+    'SELECT o.full_hash, o.text_hash, v.content_hash FROM catalog_offer o JOIN catalog_vector v ON v.offer_id = o.offer_id WHERE o.offer_id = ?',
+  ).bind('site-beta|b-hat').first();
+  assert.notEqual(betaState.content_hash, betaState.full_hash, 'cheaper seller vector is stale until re-indexed');
+  assert.notEqual(betaState.content_hash, betaState.text_hash);
+
+  // Both SQL branches (with and without `now`) must skip the stale cheaper seller and return the more expensive valid seller's vector.
+  clock = 1050;
+  assert.deepEqual(await productVector(db, meaning, hatUpid, { now: 1050 }), alphaValues, 'freshness-filtered productVector selects valid seller');
+  assert.deepEqual(await productVector(db, meaning, hatUpid), alphaValues, 'unfiltered productVector selects valid seller');
+
+  const similar = await call(db, 'search_catalog', { like: [{ id: hatUpid }] }, meaning);
+  assert.equal(similar.messages, undefined, 'similarity search does not emit not_found when a second seller has a valid vector');
+  assert.deepEqual(similar.products.map(p => p.title), ['Trail Beanie'], 'similarity search returns related products from the valid seller vector');
+
+  // Once BOTH sellers are edited and un-reindexed, productVector returns null and similarity search reports not_found.
+  const alphaEdit = await refreshStore(db, stores[0], fetcher({ [ALPHA]: makeAlpha('Wool Trail Hat v2 Edited') }), 1060);
+  assert.equal(alphaEdit.outcome, 'updated');
+  clock = 1060;
+  assert.equal(await productVector(db, meaning, hatUpid, { now: 1060 }), null);
+  assert.equal(await productVector(db, meaning, hatUpid), null);
+  const bothStale = await call(db, 'search_catalog', { like: [{ id: hatUpid }] }, meaning);
+  assert.deepEqual(bothStale.messages, [{ type: 'info', code: 'not_found', content: hatUpid }]);
+  assert.deepEqual(bothStale.products, []);
+
+  // Verify 0004->0005 migration fallback: rows with NULL full_hash/text_hash remain eligible before backfill,
+  // including when a cheaper seller is edited and a more expensive seller still has NULL hashes.
+  const { db: preDb, sqlite } = await catalogDbPre0005();
+  const upMeaning = fakeMeaning();
+  await refreshCatalog(preDb, stores, pictureFetcher({ [ALPHA]: makeAlpha(), [BETA]: makeBeta() }), 2000, upMeaning);
+  sqlite.exec(await readFile(new URL('../catalog/migrations/0005_decoupled_indexing.sql', import.meta.url), 'utf8'));
+  const upgradedDb = d1(sqlite);
+
+  const upAlphaVecRow = await upgradedDb.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+  const upBetaVecRow = await upgradedDb.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-beta|b-hat').first();
+  const upAlphaValues = Array.from((await upMeaning.products.getByIds([upAlphaVecRow.vector_id]))[0].values);
+  const upBetaValues = Array.from((await upMeaning.products.getByIds([upBetaVecRow.vector_id]))[0].values);
+
+  clock = 2000;
+  assert.deepEqual(await productVector(upgradedDb, upMeaning, hatUpid, { now: 2000 }), upBetaValues, 'null-hash cheaper seller remains selectable right after 0005 upgrade');
+  assert.deepEqual(await productVector(upgradedDb, upMeaning, hatUpid), upBetaValues);
+
+  // Edit cheaper seller so its hashes are non-null and mismatched, while expensive seller still has NULL hashes.
+  await refreshStore(upgradedDb, stores[1], fetcher({ [BETA]: makeBeta('Northpeak Wool Hat Post-Upgrade Edit') }), 2050);
+  const upAlphaOffer = await upgradedDb.prepare('SELECT full_hash, text_hash FROM catalog_offer WHERE offer_id = ?').bind('site-alpha|hat').first();
+  assert.equal(upAlphaOffer.full_hash, null);
+  assert.equal(upAlphaOffer.text_hash, null);
+
+  clock = 2050;
+  assert.deepEqual(await productVector(upgradedDb, upMeaning, hatUpid, { now: 2050 }), upAlphaValues, 'falls through from stale cheaper seller to un-backfilled null-hash seller');
+  assert.deepEqual(await productVector(upgradedDb, upMeaning, hatUpid), upAlphaValues);
+  const upSimilar = await call(upgradedDb, 'search_catalog', { like: [{ id: hatUpid }] }, upMeaning);
+  assert.equal(upSimilar.messages, undefined);
+  assert.deepEqual(upSimilar.products.map(p => p.title), ['Trail Beanie']);
 });

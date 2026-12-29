@@ -1226,25 +1226,25 @@ export async function productVector(
 ): Promise<number[] | null> {
   const schema = options.schema ?? await probeCatalogSchema(db);
   const cutoff = options.now !== undefined ? options.now - FRESH_SECONDS : null;
+  const validHash = schema.hasIndexing
+    ? ' AND (o.full_hash IS NULL OR o.text_hash IS NULL OR v.content_hash = o.full_hash OR v.content_hash = o.text_hash)'
+    : '';
   const sql = cutoff !== null
-    ? `SELECT v.vector_id, v.content_hash${schema.hasIndexing ? ', o.full_hash, o.text_hash' : ''}
+    ? `SELECT v.vector_id
        FROM catalog_vector v
        JOIN catalog_offer o ON o.offer_id = v.offer_id
        JOIN catalog_store s ON s.site_id = o.site_id
-       WHERE o.upid = ? AND v.content_hash != '' AND s.validated_at IS NOT NULL AND s.validated_at >= ?
+       WHERE o.upid = ? AND v.content_hash != '' AND s.validated_at IS NOT NULL AND s.validated_at >= ?${validHash}
        ORDER BY o.price_min, o.offer_id LIMIT 1`
-    : `SELECT v.vector_id, v.content_hash${schema.hasIndexing ? ', o.full_hash, o.text_hash' : ''}
+    : `SELECT v.vector_id
        FROM catalog_vector v
        JOIN catalog_offer o ON o.offer_id = v.offer_id
-       WHERE o.upid = ? AND v.content_hash != ''
+       WHERE o.upid = ? AND v.content_hash != ''${validHash}
        ORDER BY o.price_min, o.offer_id LIMIT 1`;
   const row = cutoff !== null
-    ? await db.prepare(sql).bind(upid, cutoff).first<{ vector_id: string; content_hash: string; full_hash?: string | null; text_hash?: string | null }>()
-    : await db.prepare(sql).bind(upid).first<{ vector_id: string; content_hash: string; full_hash?: string | null; text_hash?: string | null }>();
+    ? await db.prepare(sql).bind(upid, cutoff).first<{ vector_id: string }>()
+    : await db.prepare(sql).bind(upid).first<{ vector_id: string }>();
   if (!row) return null;
-  if (schema.hasIndexing && row.full_hash && row.text_hash && row.content_hash !== row.full_hash && row.content_hash !== row.text_hash) {
-    return null;
-  }
   const values = (await meaning.products.getByIds([row.vector_id]))[0]?.values;
   return values ? Array.from(values) : null;
 }

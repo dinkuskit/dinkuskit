@@ -2,14 +2,15 @@
 import { PortableText } from 'emdash/ui';
 import DocsHeading from './DocsHeading.astro';
 import DocsNavigation from './DocsNavigation.astro';
-import { docsPath, markdownPath, type DocArticle } from '../catalog.ts';
+import { docsPath, markdownPath, searchRecord, type DocArticle, type DocsSite } from '../catalog.ts';
 import { headingAnchors } from '../portable-text.ts';
 import '../docs.css';
 interface Props {
+  site: DocsSite;
   entry: DocArticle;
   entries: DocArticle[];
 }
-const { entry, entries } = Astro.props;
+const { site, entry, entries } = Astro.props;
 const anchors = headingAnchors(entry.body);
 const body = entry.body.map((block, index) => {
   const heading = anchors.get(block._key ?? String(index));
@@ -20,6 +21,11 @@ const headingComponents = Object.fromEntries(['h1', 'h2', 'h3', 'h4', 'h5', 'h6'
 const index = entries.findIndex(item => item.id === entry.id);
 const previous = entries[index - 1];
 const next = entries[index + 1];
+// Only inline the draft-inclusive search corpus in local DEV preview; production
+// HTML never embeds docs-search-data and lazy-loads /docs/search.json instead.
+const devSearchData = import.meta.env.DEV
+  ? JSON.stringify(entries.map(item => searchRecord(site, item))).replace(/</g, '\\u003c')
+  : null;
 ---
 <div class="docs-toolbar">
   <a class="docs-home" href="/docs">Documentation <span aria-hidden="true">/</span></a>
@@ -71,6 +77,7 @@ const next = entries[index + 1];
   <div class="docs-drawer-header"><h2 id="docs-drawer-title">Documentation</h2><button type="button" data-close-docs>Close <span aria-hidden="true">×</span></button></div>
   <div data-drawer-content></div>
 </dialog>
+{devSearchData !== null && <script id="docs-search-data" type="application/json" set:html={devSearchData} />}
 <script>
   import { initDocsSearch } from '../search-client.ts';
   const copy = document.querySelector<HTMLButtonElement>('[data-copy-markdown]');

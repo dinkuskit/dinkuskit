@@ -107,8 +107,11 @@ async function checkDraftPage(server, id, draft) {
   assert.match(response.body, /<h2 id="[a-z0-9-]+">/, `${id}: heading anchors`);
   assert.ok(response.body.includes(`data-copy-markdown="/docs/markdown/${id}.md"`));
   assert.ok(response.body.includes(`href="/docs/markdown/${id}.md">View as Markdown</a>`));
-  assert.equal(response.body.includes('docs-search-data'), false, `${id}: no inline search script`);
-  assert.equal(response.body.includes('"canonicalUrl"'), false, `${id}: no inline search corpus`);
+  const inlineMatch = response.body.match(/<script id="docs-search-data" type="application\/json">([\s\S]*?)<\/script>/);
+  assert.ok(inlineMatch, `${id}: development preview includes inline DEV search data`);
+  const inlineRecords = JSON.parse(inlineMatch[1]);
+  assert.equal(inlineRecords.length, ARTICLES.length, `${id}: development inline search includes all visible articles`);
+  assert.ok(inlineRecords.some(item => item.id === id), `${id}: development inline search includes current article`);
   const markdown = await page(server, `/docs/markdown/${id}.md`);
   assert.equal(markdown.status, 200, `development Markdown: ${id}`);
   assert.equal(markdown.headers.get('content-type'), 'text/markdown; charset=utf-8');
@@ -141,6 +144,28 @@ async function assertHeaderTouchTargets(browser, server, viewport) {
     console.log('PASS header browser: mobile motion and theme targets are at least 44px and taps near their edges select only that control');
   } finally {
     await page.close();
+  }
+}
+
+async function assertDevDraftSearchBrowser(server) {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(10_000);
+    let searchFetches = 0;
+    page.on('request', req => {
+      if (new URL(req.url()).pathname === '/docs/search.json') searchFetches++;
+    });
+    assert.equal((await page.goto(`${server.base}/docs/start-here`)).status(), 200);
+    const search = page.getByRole('searchbox', { name: 'Search documentation' });
+    await search.click();
+    await search.fill('test order');
+    const result = page.locator('#docs-search-results').getByRole('link', { name: 'Complete and verify a test order' });
+    await result.waitFor();
+    assert.equal(searchFetches, 0, 'development draft search uses inline DEV corpus without fetching /docs/search.json');
+    console.log('PASS development browser: draft-aware search finds unpublished drafts without fetching /docs/search.json');
+  } finally {
+    await browser.close();
   }
 }
 
@@ -295,6 +320,7 @@ try {
   assert.equal(corpus.llms.status, 404, 'llms.txt waits for a published article');
   assert.equal(corpus.llmsFull.status, 404, 'llms-full.txt waits for a published article');
   await assertDocsMcp(development, false);
+  await assertDevDraftSearchBrowser(development);
   console.log('PASS development: the seed loads 13 drafts, previewed with noindex/no-store and kept out of search, llms.txt and the docs MCP');
 
   // The one-time import: remove the collection, then rebuild it and the drafts through the EmDash API.

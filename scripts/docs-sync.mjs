@@ -38,8 +38,9 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { markdownPath, searchRecord } from '../src/docs/catalog.ts';
 import { docsSite } from '../src/docs/site.ts';
@@ -197,7 +198,117 @@ function blockTextRuns(blocks = []) {
   return runs;
 }
 
-function pageShowsArticle(html, article) {
+const SAFE_ABSOLUTE_URL_RE = /^(https?:|mailto:|tel:)/i;
+const SITE_RELATIVE_HREF_RE = /^(\/(?![/\\])|#)/;
+const URL_BASE = new URL('https://emdash.invalid/');
+const KNOWN_DECORATORS = ['strong', 'em', 'code', 'underline', 'strike-through'];
+
+function sanitizeLinkHref(url) {
+  if (typeof url !== 'string' || !url) return '#';
+  for (const ch of url) {
+    const code = ch.codePointAt(0);
+    if (code !== undefined && (code <= 0x1f || code === 0x7f)) return '#';
+  }
+  if (SAFE_ABSOLUTE_URL_RE.test(url)) return URL.canParse(url) ? url : '#';
+  if (!SITE_RELATIVE_HREF_RE.test(url)) return '#';
+  try {
+    return new URL(url, URL_BASE).origin === URL_BASE.origin ? url : '#';
+  } catch {
+    return '#';
+  }
+}
+
+function sortMarksByOccurrences(span, index, children) {
+  if (!span || span._type !== 'span' || !Array.isArray(span.marks) || !span.marks.length) return [];
+  const marks = span.marks.slice();
+  const occurrences = Object.create(null);
+  for (const mark of marks) {
+    occurrences[mark] = 1;
+    for (let siblingIndex = index + 1; siblingIndex < children.length; siblingIndex++) {
+      const sibling = children[siblingIndex];
+      if (sibling && sibling._type === 'span' && Array.isArray(sibling.marks) && sibling.marks.includes(mark)) {
+        occurrences[mark]++;
+      } else {
+        break;
+      }
+    }
+  }
+  return marks.sort((a, b) => {
+    if (occurrences[a] !== occurrences[b]) return occurrences[b] - occurrences[a];
+    const posA = KNOWN_DECORATORS.indexOf(a);
+    const posB = KNOWN_DECORATORS.indexOf(b);
+    return posA === posB ? a.localeCompare(b) : posA - posB;
+  });
+}
+
+function spanLinkHrefs(children = [], markDefs = []) {
+  if (!Array.isArray(children) || !children.length) return [];
+  const defs = Array.isArray(markDefs) ? markDefs : [];
+  const hrefs = [];
+  const sortedMarks = children.map((span, index) => sortMarksByOccurrences(span, index, children));
+  let openMarks = [];
+  for (let i = 0; i < children.length; i++) {
+    const span = children[i];
+    if (!span) continue;
+    const needed = sortedMarks[i].slice();
+    let keep = 0;
+    while (keep < openMarks.length) {
+      const idx = needed.indexOf(openMarks[keep]);
+      if (idx === -1) break;
+      needed.splice(idx, 1);
+      keep++;
+    }
+    openMarks = openMarks.slice(0, keep);
+    for (const markKey of needed) {
+      openMarks.push(markKey);
+      const def = defs.find(item => item?._key === markKey);
+      if (def?._type === 'link') {
+        hrefs.push(sanitizeLinkHref(def.href));
+      }
+    }
+  }
+  return hrefs;
+}
+
+function blockLinkHrefs(blocks = []) {
+  const hrefs = [];
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue;
+    if (block._type === 'block' && Array.isArray(block.children)) {
+      hrefs.push(...spanLinkHrefs(block.children, block.markDefs));
+    } else if (block._type === 'table' && Array.isArray(block.rows)) {
+      const tableMarkDefs = Array.isArray(block.markDefs) ? block.markDefs : [];
+      for (const row of block.rows) {
+        for (const cell of row?.cells ?? []) {
+          const cellChildren = cell?.content ?? cell?.children ?? [];
+          const cellMarkDefs = Array.isArray(cell?.markDefs) ? [...cell.markDefs, ...tableMarkDefs] : tableMarkDefs;
+          hrefs.push(...spanLinkHrefs(cellChildren, cellMarkDefs));
+        }
+      }
+    }
+  }
+  return hrefs;
+}
+
+function htmlLinkHrefs(html) {
+  const hrefs = [];
+  const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
+  const anchorPattern = /<a\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
+  const attrPattern = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (const [, attrs] of stripped.matchAll(anchorPattern)) {
+    let href = '';
+    for (const [, name, doubleQuoted, singleQuoted, unquoted] of attrs.matchAll(attrPattern)) {
+      if (name.toLowerCase() === 'href') {
+        href = decodeHtml(doubleQuoted ?? singleQuoted ?? unquoted ?? '');
+        break;
+      }
+    }
+    hrefs.push(href);
+  }
+  return hrefs;
+}
+
+export function pageShowsArticle(html, article) {
   const title = html.match(/<h1 id="article-title">([\s\S]*?)<\/h1>/);
   const lead = html.match(/<p class="lead">([\s\S]*?)<\/p>/);
   const version = html.match(/<p class="docs-version">([\s\S]*?)<\/p>/);
@@ -207,7 +318,11 @@ function pageShowsArticle(html, article) {
   if (normalizeHtmlText(lead[1]) !== article.summary.replace(/\s+/g, ' ').trim()) return false;
   if (normalizeHtmlText(version[1]) !== article.versionScope.replace(/\s+/g, ' ').trim()) return false;
   const proseText = normalizeHtmlText(prose[1]);
-  return proseText === blockTextRuns(article.body).join(' ');
+  if (proseText !== blockTextRuns(article.body).join(' ')) return false;
+  const renderedLinks = htmlLinkHrefs(prose[1]);
+  const expectedLinks = blockLinkHrefs(article.body);
+  return renderedLinks.length === expectedLinks.length
+    && renderedLinks.every((href, index) => href === expectedLinks[index]);
 }
 
 /** Does the live entry have every field of this update, and do the article page, Markdown export, search.json and llms.txt show its content? */
@@ -316,7 +431,7 @@ async function pull(base, article, dir) {
   console.log(`Wrote ${relative(process.cwd(), target)} from ${base.origin}${markdownPath(article)}. Edit it, then open a PR.`);
 }
 
-const readUpdate = path => existsSync(path) ? parseUpdate(readFileSync(path, 'utf8'), relative(values.dir, path)) : undefined;
+const readUpdate = (path, dir) => existsSync(path) ? parseUpdate(readFileSync(path, 'utf8'), relative(dir, path)) : undefined;
 
 /** A plugin's stable release: its date, and the tag's files from --from or a fresh clone. */
 async function release(site, plugin, tag, from, dir, wait) {
@@ -338,7 +453,7 @@ async function release(site, plugin, tag, from, dir, wait) {
       const sourcePath = join(checkout, PLUGIN_ARTICLE_DIR, `${article}.md`);
       if (!existsSync(sourcePath)) throw new Error(`${repository} ${tag} has no ${PLUGIN_ARTICLE_DIR}/${article}.md`);
       const target = join(dir, `${article}.md`);
-      const previous = readUpdate(target);
+      const previous = readUpdate(target, dir);
       const source = readFileSync(sourcePath, 'utf8');
       // The previous release's update may still be on its way to the site (Docs publish runs one at a time).
       const deadline = Date.now() + wait * 1000;
@@ -412,27 +527,29 @@ async function versions(site, reportIssues) {
   return unread.length;
 }
 
-const { positionals, values } = parseArgs({ allowPositionals: true, options: {
-  url: { type: 'string' }, dir: { type: 'string', default: 'docs/updates' }, report: { type: 'boolean', default: false }, from: { type: 'string' }, wait: { type: 'string', default: '0' },
-} });
-const base = siteOrigin(values.url);
-if (positionals[0] === 'pull' && positionals[1]) {
-  await pull(base, positionals[1], values.dir);
-} else if (positionals[0] === 'publish') {
-  const results = await publishAll(base, values.dir);
-  if (sourceCommit()) console.log(`Update files from ${sourceCommit()}`);
-  for (const result of results) console.log(`${result.outcome.toUpperCase()} ${result.article}${result.reason ? `: ${result.reason}` : ''}${result.revision ? ` (revision ${result.revision})` : ''}`);
-  if (!results.length) console.log(`No update files in ${values.dir}`);
-  const problems = results.filter(result => result.outcome === 'problem').length;
-  if (values.report) await report(results);
-  if (problems && !values.report) process.exit(1);
-} else if (positionals[0] === 'release' && positionals[1] && positionals[2]) {
-  const wait = Number(values.wait);
-  if (!Number.isFinite(wait) || wait < 0) throw new Error('--wait takes a number of seconds');
-  await release(base, positionals[1], positionals[2], values.from, values.dir, wait);
-} else if (positionals[0] === 'versions') {
-  if (await versions(base, values.report)) process.exit(1);
-} else {
-  console.error('Usage: docs-sync.mjs pull <article id> [--url <origin>] | publish [--url <origin>] [--report] | release <plugin> <tag> [--from <checkout>] [--wait <seconds>] [--url <origin>] | versions [--url <origin>] [--report]');
-  process.exit(2);
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const { positionals, values } = parseArgs({ allowPositionals: true, options: {
+    url: { type: 'string' }, dir: { type: 'string', default: 'docs/updates' }, report: { type: 'boolean', default: false }, from: { type: 'string' }, wait: { type: 'string', default: '0' },
+  } });
+  const base = siteOrigin(values.url);
+  if (positionals[0] === 'pull' && positionals[1]) {
+    await pull(base, positionals[1], values.dir);
+  } else if (positionals[0] === 'publish') {
+    const results = await publishAll(base, values.dir);
+    if (sourceCommit()) console.log(`Update files from ${sourceCommit()}`);
+    for (const result of results) console.log(`${result.outcome.toUpperCase()} ${result.article}${result.reason ? `: ${result.reason}` : ''}${result.revision ? ` (revision ${result.revision})` : ''}`);
+    if (!results.length) console.log(`No update files in ${values.dir}`);
+    const problems = results.filter(result => result.outcome === 'problem').length;
+    if (values.report) await report(results);
+    if (problems && !values.report) process.exit(1);
+  } else if (positionals[0] === 'release' && positionals[1] && positionals[2]) {
+    const wait = Number(values.wait);
+    if (!Number.isFinite(wait) || wait < 0) throw new Error('--wait takes a number of seconds');
+    await release(base, positionals[1], positionals[2], values.from, values.dir, wait);
+  } else if (positionals[0] === 'versions') {
+    if (await versions(base, values.report)) process.exit(1);
+  } else {
+    console.error('Usage: docs-sync.mjs pull <article id> [--url <origin>] | publish [--url <origin>] [--report] | release <plugin> <tag> [--from <checkout>] [--wait <seconds>] [--url <origin>] | versions [--url <origin>] [--report]');
+    process.exit(2);
+  }
 }

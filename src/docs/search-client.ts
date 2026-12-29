@@ -1,6 +1,7 @@
 import { searchDocs, type SearchArticle } from './search.ts';
 
 export const DOCS_SEARCH_ENDPOINT = '/docs/search.json';
+export const DOCS_SEARCH_INLINE_ELEMENT_ID = 'docs-search-data';
 export const DOCS_SEARCH_LOADING_MESSAGE = 'Loading documentation search…';
 export const DOCS_SEARCH_ERROR_MESSAGE = 'Search is temporarily unavailable. Try again to retry.';
 export const DOCS_SEARCH_EMPTY_MESSAGE = 'No matching articles. Try product, checkout, or add-on.';
@@ -48,6 +49,8 @@ export interface SearchElementLike {
 
 export interface SearchDocumentLike {
   activeElement?: unknown;
+  getElementById?(id: string): { textContent: string | null } | null;
+  querySelector?(selector: string): { textContent: string | null } | null;
   createElement(tag: 'li'): SearchElementLike;
   createElement(tag: 'a'): SearchLinkLike;
   createElement(tag: 'span'): SearchElementLike;
@@ -75,6 +78,8 @@ export interface DocsSearchElements {
 
 export interface DocsSearchOptions {
   loader?: SearchIndexLoader;
+  fetcher?: SearchFetcher;
+  initialData?: SearchArticle[] | null;
   doc?: SearchDocumentLike;
   openDrawer?: () => void;
   isModalBlocked?: () => boolean;
@@ -94,16 +99,50 @@ function isSearchArticle(value: unknown): value is SearchArticle {
   );
 }
 
+function isSearchArticleList(value: unknown): value is SearchArticle[] {
+  return Array.isArray(value) && value.every(isSearchArticle);
+}
+
+/**
+ * Parses and validates an inline DEV search corpus payload, returning `null`
+ * if the payload is absent, malformed, or contains unsafe article URLs.
+ */
+export function parseInlineSearchIndex(raw: string | null | undefined): SearchArticle[] | null {
+  if (!raw) return null;
+  try {
+    const payload: unknown = JSON.parse(raw);
+    return isSearchArticleList(payload) ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads the DEV-only `#docs-search-data` script element when present so local
+ * draft previews remain searchable without exposing drafts on `/docs/search.json`.
+ */
+export function readInlineSearchIndex(doc: SearchDocumentLike | null | undefined): SearchArticle[] | null {
+  if (!doc) return null;
+  const element = typeof doc.getElementById === 'function'
+    ? doc.getElementById(DOCS_SEARCH_INLINE_ELEMENT_ID)
+    : typeof doc.querySelector === 'function'
+      ? doc.querySelector(`#${DOCS_SEARCH_INLINE_ELEMENT_ID}`)
+      : null;
+  return parseInlineSearchIndex(element?.textContent);
+}
+
 /**
  * Deduplicates concurrent fetches of `/docs/search.json`, caches the resolved
  * index in memory, and clears rejected in-flight promises so transient errors
- * can retry cleanly.
+ * can retry cleanly. When valid `initialData` is supplied (local DEV inline
+ * corpus), it seeds the cache and skips network fetches entirely.
  */
 export function createSearchIndexLoader(
   fetcher: SearchFetcher = globalThis.fetch.bind(globalThis),
   endpoint = DOCS_SEARCH_ENDPOINT,
+  initialData: SearchArticle[] | null = null,
 ): SearchIndexLoader {
-  let cached: SearchArticle[] | null = null;
+  let cached: SearchArticle[] | null = isSearchArticleList(initialData) ? initialData : null;
   let inFlight: Promise<SearchArticle[]> | null = null;
 
   return {
@@ -127,7 +166,7 @@ export function createSearchIndexLoader(
             throw new Error(`Docs search index failed: HTTP ${response.status}`);
           }
           const payload: unknown = await response.json();
-          if (!Array.isArray(payload) || !payload.every(isSearchArticle)) {
+          if (!isSearchArticleList(payload)) {
             throw new Error('Docs search index response is invalid');
           }
           cached = payload;
@@ -179,8 +218,11 @@ export function initDocsSearch(
   options: DocsSearchOptions = {},
 ): { loader: SearchIndexLoader } {
   const { input, results, status, nav, search } = elements;
-  const loader = options.loader ?? createSearchIndexLoader();
   const doc = options.doc ?? (document as unknown as SearchDocumentLike);
+  const inlineData = options.initialData !== undefined
+    ? (isSearchArticleList(options.initialData) ? options.initialData : null)
+    : readInlineSearchIndex(doc);
+  const loader = options.loader ?? createSearchIndexLoader(options.fetcher, DOCS_SEARCH_ENDPOINT, inlineData);
 
   let renderSeq = 0;
   let lastFailed = false;

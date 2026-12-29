@@ -8,9 +8,12 @@ import { searchDocs } from '../src/docs/search.ts';
 import {
   DOCS_SEARCH_EMPTY_MESSAGE,
   DOCS_SEARCH_ERROR_MESSAGE,
+  DOCS_SEARCH_INLINE_ELEMENT_ID,
   DOCS_SEARCH_LOADING_MESSAGE,
   createSearchIndexLoader,
   initDocsSearch,
+  parseInlineSearchIndex,
+  readInlineSearchIndex,
 } from '../src/docs/search-client.ts';
 import { compareParagraph, randomParagraph } from './docs-markdown-fuzz.mjs';
 
@@ -232,7 +235,7 @@ test('the seed defines the docs collection and holds the thirteen articles as dr
   }
 });
 
-function fakeSearchDom(articles) {
+function fakeSearchDom(articles, { inlineJson = null } = {}) {
   const listeners = new Map();
   const docListeners = new Map();
   const makeNode = tag => ({
@@ -260,8 +263,10 @@ function fakeSearchDom(articles) {
   const status = { textContent: '' };
   const nav = { hidden: false };
   const search = { hidden: true };
+  const inlineElement = inlineJson === null ? null : { textContent: inlineJson };
   const doc = {
     activeElement: null,
+    getElementById(id) { return id === DOCS_SEARCH_INLINE_ELEMENT_ID ? inlineElement : null; },
     createElement: tag => makeNode(tag),
     addEventListener(type, fn) { docListeners.set(type, [...(docListeners.get(type) ?? []), fn]); },
     dispatchKeydown(overrides) {
@@ -444,4 +449,65 @@ test('initDocsSearch lazy-loads on interaction, ignores stale races, handles sho
   assert.equal(dom.doc.dispatchKeydown({ key: 'k', ctrlKey: true, target: { tagName: 'BODY' } }), true);
   assert.equal(dom.input.focused, 2);
   assert.equal(fetches, 2);
+});
+
+test('initDocsSearch uses inline DEV draft corpus without fetching /docs/search.json and falls back when invalid', async () => {
+  const draftCorpus = [
+    { id: 'draft-guide', title: 'Draft preview guide', summary: 'Unpublished local draft.', url: '/docs/draft-guide', text: 'Local draft walkthrough.' },
+    { id: 'start-here', title: 'Start here', summary: 'Choose your path.', url: '/docs/start-here', text: 'Published overview.' },
+  ];
+
+  // Valid inline DEV corpus seeds the loader and never fetches /docs/search.json.
+  const devDom = fakeSearchDom(draftCorpus, { inlineJson: JSON.stringify(draftCorpus) });
+  assert.deepEqual(readInlineSearchIndex(devDom.doc), draftCorpus);
+  let devFetches = 0;
+  const { loader: devLoader } = initDocsSearch(
+    { input: devDom.input, results: devDom.results, status: devDom.status, nav: devDom.nav, search: devDom.search },
+    {
+      doc: devDom.doc,
+      fetcher: async () => {
+        devFetches++;
+        throw new Error('inline DEV corpus must not trigger network fetch');
+      },
+    },
+  );
+  assert.deepEqual(devLoader.peek(), draftCorpus);
+  devDom.input.dispatch('focus');
+  devDom.doc.dispatchKeydown({ key: '/', target: { tagName: 'BODY' } });
+  devDom.input.value = 'draft preview';
+  devDom.input.dispatch('input');
+  assert.equal(devFetches, 0, 'inline DEV corpus never fetches /docs/search.json');
+  assert.equal(devDom.results.hidden, false);
+  assert.equal(devDom.status.textContent, '1 article found');
+  assert.equal(devDom.results.children[0].children[0].href, '/docs/draft-guide');
+  assert.equal(devDom.results.children[0].children[0].textContent, 'Draft preview guide');
+
+  // Malformed or unsafe inline payloads are ignored and fall back cleanly to lazy fetch.
+  assert.equal(parseInlineSearchIndex(null), null);
+  assert.equal(parseInlineSearchIndex('{invalid json'), null);
+  assert.equal(parseInlineSearchIndex(JSON.stringify([{ ...draftCorpus[0], url: 'javascript:alert(1)' }])), null);
+
+  const fallbackCorpus = [draftCorpus[1]];
+  const badDom = fakeSearchDom(fallbackCorpus, {
+    inlineJson: JSON.stringify([{ ...draftCorpus[0], url: '//evil.example/draft' }]),
+  });
+  let fallbackFetches = 0;
+  const { loader: fallbackLoader } = initDocsSearch(
+    { input: badDom.input, results: badDom.results, status: badDom.status, nav: badDom.nav, search: badDom.search },
+    {
+      doc: badDom.doc,
+      fetcher: async url => {
+        assert.equal(url, '/docs/search.json');
+        fallbackFetches++;
+        return { ok: true, status: 200, json: async () => fallbackCorpus };
+      },
+    },
+  );
+  assert.equal(fallbackLoader.peek(), null);
+  badDom.input.value = 'start here';
+  badDom.input.dispatch('input');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(fallbackFetches, 1);
+  assert.equal(badDom.status.textContent, '1 article found');
+  assert.equal(badDom.results.children[0].children[0].href, '/docs/start-here');
 });

@@ -10,8 +10,9 @@ import StartPrerequisites from './StartPrerequisites.astro';
 import StartSteps from './StartSteps.astro';
 import { CONTENT_UNAVAILABLE_DESCRIPTION, CONTENT_UNAVAILABLE_HEADING, CONTENT_UNAVAILABLE_MESSAGE, CONTENT_UNAVAILABLE_TITLE, safeSiteOrHttpUrl, type StoredPageResult } from '../lib/stored-content.ts';
 import { loadContentPage } from '../lib/load-page.ts';
+import type { SiteShellData } from '../lib/site-shell.ts';
 
-interface Props { slug: string; signedInAs?: string | null; loaded?: StoredPageResult }
+interface Props { slug: string; signedInAs?: string | null; loaded?: StoredPageResult; shell?: SiteShellData }
 // A database that has not imported the page yet (or has no row for this slug)
 // is entry null. Callers pass `loaded` from top-level page frontmatter so 503
 // status is set before Astro begins streaming.
@@ -31,7 +32,7 @@ const secondaryAction = {
   href: safeSiteOrHttpUrl(page?.secondary_action_href),
 };
 ---
-<Site title={page?.title ?? CONTENT_UNAVAILABLE_TITLE} description={page?.description ?? CONTENT_UNAVAILABLE_DESCRIPTION}>
+<Site title={page?.title ?? CONTENT_UNAVAILABLE_TITLE} description={page?.description ?? CONTENT_UNAVAILABLE_DESCRIPTION} shell={Astro.props.shell}>
   {page ? (
     <div class:list={['content-page', { 'content-split': split }]}>
       <div class="fx-wash" data-fx-wash aria-hidden="true"></div>

@@ -174,11 +174,11 @@ async function assertDocsBrowser(server) {
       await page.keyboard.press('Tab');
       await assertFocused(search, 'Tab reaches search');
     };
-    assert.equal((await page.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
     let searchFetches = 0;
     page.on('request', req => {
       if (new URL(req.url()).pathname === '/docs/search.json') searchFetches++;
     });
+    assert.equal((await page.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
     assert.equal(searchFetches, 0, 'page load does not fetch /docs/search.json');
     await open();
     await page.keyboard.type('test');

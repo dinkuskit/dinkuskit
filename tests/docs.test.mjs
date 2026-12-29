@@ -316,6 +316,57 @@ test('createSearchIndexLoader deduplicates concurrent loads, caches, and clears 
   assert.equal(calls, 2, 'cached index prevents further fetches');
 });
 
+test('createSearchIndexLoader recovers from synchronous fetcher throws and rejects unsafe article URLs', async () => {
+  const sample = [{ id: 'start-here', title: 'Start here', summary: 'First steps.', url: '/docs/start-here', text: 'Welcome.' }];
+  let calls = 0;
+  const loader = createSearchIndexLoader(() => {
+    calls++;
+    if (calls === 1) throw new Error('sync transport error');
+    if (calls === 2) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => [{ ...sample[0], url: 'javascript:alert(1)' }],
+      });
+    }
+    if (calls === 3) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => [{ ...sample[0], url: '//evil.example/docs/start-here' }],
+      });
+    }
+    if (calls === 4) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => [{ ...sample[0], url: 'https://evil.example/docs/start-here' }],
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => sample });
+  });
+
+  await assert.rejects(() => loader.load(), /sync transport error/);
+  assert.equal(calls, 1);
+  assert.equal(loader.peek(), null);
+
+  await assert.rejects(() => loader.load(), /Docs search index response is invalid/);
+  assert.equal(calls, 2);
+  assert.equal(loader.peek(), null);
+
+  await assert.rejects(() => loader.load(), /Docs search index response is invalid/);
+  assert.equal(calls, 3);
+  assert.equal(loader.peek(), null);
+
+  await assert.rejects(() => loader.load(), /Docs search index response is invalid/);
+  assert.equal(calls, 4);
+  assert.equal(loader.peek(), null);
+
+  assert.deepEqual(await loader.load(), sample);
+  assert.equal(calls, 5);
+  assert.equal(loader.peek(), sample);
+});
+
 test('initDocsSearch lazy-loads on interaction, ignores stale races, handles shortcuts, and retries after failures', async () => {
   const corpus = [
     { id: 'store-owners/test-order', title: 'Complete and verify a test order', summary: 'Place a test order.', url: '/docs/store-owners/test-order', text: 'Checkout verification.' },

@@ -88,6 +88,8 @@ function isSearchArticle(value: unknown): value is SearchArticle {
     && typeof record.title === 'string'
     && typeof record.summary === 'string'
     && typeof record.url === 'string'
+    && record.url.startsWith('/')
+    && !record.url.startsWith('//')
     && typeof record.text === 'string'
   );
 }
@@ -112,9 +114,15 @@ export function createSearchIndexLoader(
       if (cached !== null) return Promise.resolve(cached);
       if (inFlight !== null) return inFlight;
 
-      const request = (async () => {
-        try {
-          const response = await fetcher(endpoint, { headers: { accept: 'application/json' } });
+      let responsePromise: Promise<Pick<Response, 'ok' | 'status' | 'json'>>;
+      try {
+        responsePromise = Promise.resolve(fetcher(endpoint, { headers: { accept: 'application/json' } }));
+      } catch (error) {
+        return Promise.reject(error);
+      }
+
+      const request = responsePromise
+        .then(async response => {
           if (!response.ok) {
             throw new Error(`Docs search index failed: HTTP ${response.status}`);
           }
@@ -124,10 +132,10 @@ export function createSearchIndexLoader(
           }
           cached = payload;
           return cached;
-        } finally {
-          inFlight = null;
-        }
-      })();
+        })
+        .finally(() => {
+          if (inFlight === request) inFlight = null;
+        });
 
       inFlight = request;
       return request;

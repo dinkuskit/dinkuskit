@@ -153,11 +153,17 @@ async function reconcile(api, update, path) {
   return { outcome: 'published', revision: done.data?.item?.liveRevisionId ?? null };
 }
 
-const HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", '#x27': "'", '#x2F': '/' };
-const decodeHtml = value => value.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot);/g, (full, entity) => {
+const HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'", '#x27': "'", '#x2F': '/' };
+const decodeHtml = value => value.replace(/&(#(?:[xX][0-9a-fA-F]+|[0-9]+)|amp|lt|gt|quot|apos);/g, (full, entity) => {
   if (Object.hasOwn(HTML_ENTITIES, entity)) return HTML_ENTITIES[entity];
-  if (entity.startsWith('#x')) return String.fromCodePoint(Number.parseInt(entity.slice(2), 16));
-  if (entity.startsWith('#')) return String.fromCodePoint(Number.parseInt(entity.slice(1), 10));
+  if (entity.startsWith('#x') || entity.startsWith('#X')) {
+    const codePoint = Number.parseInt(entity.slice(2), 16);
+    return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : full;
+  }
+  if (entity.startsWith('#')) {
+    const codePoint = Number.parseInt(entity.slice(1), 10);
+    return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : full;
+  }
   return full;
 });
 const normalizeHtmlText = value =>
@@ -182,7 +188,7 @@ function blockTextRuns(blocks = []) {
     } else if (block._type === 'table' && Array.isArray(block.rows)) {
       for (const row of block.rows) {
         for (const cell of row?.cells ?? []) {
-          const text = (cell?.children ?? []).map(child => child?.text ?? '').join('').replace(/\s+/g, ' ').trim();
+          const text = (cell?.content ?? cell?.children ?? []).map(child => child?.text ?? '').join('').replace(/\s+/g, ' ').trim();
           if (text) runs.push(text);
         }
       }
@@ -201,13 +207,7 @@ function pageShowsArticle(html, article) {
   if (normalizeHtmlText(lead[1]) !== article.summary.replace(/\s+/g, ' ').trim()) return false;
   if (normalizeHtmlText(version[1]) !== article.versionScope.replace(/\s+/g, ' ').trim()) return false;
   const proseText = normalizeHtmlText(prose[1]);
-  let cursor = 0;
-  for (const run of blockTextRuns(article.body)) {
-    const found = proseText.indexOf(run, cursor);
-    if (found < 0) return false;
-    cursor = found + run.length;
-  }
-  return true;
+  return proseText === blockTextRuns(article.body).join(' ');
 }
 
 /** Does the live entry have every field of this update, and do the article page, Markdown export, search.json and llms.txt show its content? */

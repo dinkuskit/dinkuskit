@@ -3,7 +3,16 @@ import { isProtectedAccountPath, MerchantUnavailableError, safeAccountPath, seeO
 import { getMerchantEnv } from './account/bindings.ts';
 import { createMerchantRuntime } from './account/auth.ts';
 import { resolveLogin, resolveMerchantForLogin } from './account/session.ts';
+import { applyCacheControlHeaders, PRIVATE_NO_STORE_CACHE_CONTROL } from './cache-control.ts';
 import { canonicalRedirect } from './seo.ts';
+
+const ASTRO_COOKIES_SYMBOL = Symbol.for('astro.cookies');
+
+function copyAstroCookies(from: Response, to: Response): Response {
+  const astroCookies = Reflect.get(from, ASTRO_COOKIES_SYMBOL);
+  if (astroCookies !== undefined) Reflect.set(to, ASTRO_COOKIES_SYMBOL, astroCookies);
+  return to;
+}
 
 function setHeaderSafe(response: Response, name: string, value: string): Response {
   try {
@@ -12,11 +21,11 @@ function setHeaderSafe(response: Response, name: string, value: string): Respons
   } catch {
     const headers = new Headers(response.headers);
     headers.set(name, value);
-    return new Response(response.body, {
+    return copyAstroCookies(response, new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
       headers,
-    });
+    }));
   }
 }
 
@@ -41,19 +50,32 @@ function applySeoHeaders(url: URL, response: Response): Response {
 export const onRequest = defineMiddleware(async (context, next) => {
   context.locals.merchant = null;
   context.locals.login = null;
-  if (context.request.method === 'GET' || context.request.method === 'HEAD') {
-    const redirect = canonicalRedirect(context.url, context.request);
-    if (redirect) return Response.redirect(redirect.toString(), 308);
-  }
   let sessionCookies: string[] = [];
   const finish = async (promise: Promise<Response> | Response) => {
-    const response = applySeoHeaders(context.url, await promise);
-    if (!sessionCookies.length) return response;
-    const headers = new Headers(response.headers);
-    headers.set('Cache-Control', 'private, no-store');
-    for (const cookie of sessionCookies) headers.append('Set-Cookie', cookie);
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    let response = applySeoHeaders(context.url, await promise);
+    if (sessionCookies.length) {
+      const headers = new Headers(response.headers);
+      headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
+      for (const cookie of sessionCookies) headers.append('Set-Cookie', cookie);
+      return copyAstroCookies(response, new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      }));
+    }
+    response = applyCacheControlHeaders({
+      request: context.request,
+      url: context.url,
+      locals: context.locals as { user?: unknown; login?: unknown; merchant?: unknown; __playgroundDb?: unknown },
+      cookies: context.cookies,
+      sessionCookiesCount: sessionCookies.length,
+    }, response, setHeaderSafe);
+    return response;
   };
+  if (context.request.method === 'GET' || context.request.method === 'HEAD') {
+    const redirect = canonicalRedirect(context.url, context.request);
+    if (redirect) return finish(Response.redirect(redirect.toString(), 308));
+  }
   const { pathname } = context.url;
   // Better Auth owns /api/auth responses, and the public JWKS must not send merchant cookies.
   if (pathname !== '/account' && !pathname.startsWith('/account/')) return finish(next());

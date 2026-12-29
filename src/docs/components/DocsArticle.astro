@@ -2,15 +2,14 @@
 import { PortableText } from 'emdash/ui';
 import DocsHeading from './DocsHeading.astro';
 import DocsNavigation from './DocsNavigation.astro';
-import { docsPath, markdownPath, searchRecord, type DocArticle, type DocsSite } from '../catalog.ts';
+import { docsPath, markdownPath, type DocArticle } from '../catalog.ts';
 import { headingAnchors } from '../portable-text.ts';
 import '../docs.css';
 interface Props {
-  site: DocsSite;
   entry: DocArticle;
   entries: DocArticle[];
 }
-const { site, entry, entries } = Astro.props;
+const { entry, entries } = Astro.props;
 const anchors = headingAnchors(entry.body);
 const body = entry.body.map((block, index) => {
   const heading = anchors.get(block._key ?? String(index));
@@ -21,7 +20,6 @@ const headingComponents = Object.fromEntries(['h1', 'h2', 'h3', 'h4', 'h5', 'h6'
 const index = entries.findIndex(item => item.id === entry.id);
 const previous = entries[index - 1];
 const next = entries[index + 1];
-const searchData = JSON.stringify(entries.map(item => searchRecord(site, item))).replace(/</g, '\\u003c');
 ---
 <div class="docs-toolbar">
   <a class="docs-home" href="/docs">Documentation <span aria-hidden="true">/</span></a>
@@ -33,7 +31,7 @@ const searchData = JSON.stringify(entries.map(item => searchRecord(site, item)))
     <div id="docs-browser">
       <div class="docs-search" hidden>
         <label for="docs-search-input">Search documentation</label>
-        <input id="docs-search-input" type="search" placeholder="Search docs…" autocomplete="off" maxlength="160" aria-controls="docs-search-results" />
+        <input id="docs-search-input" type="search" placeholder="Search docs…" autocomplete="off" maxlength="160" aria-controls="docs-search-results" aria-keyshortcuts="/ Control+K Meta+K" />
         <p class="docs-search-status" role="status" aria-live="polite"></p>
         <ul id="docs-search-results" class="docs-search-results" hidden></ul>
       </div>
@@ -73,10 +71,8 @@ const searchData = JSON.stringify(entries.map(item => searchRecord(site, item)))
   <div class="docs-drawer-header"><h2 id="docs-drawer-title">Documentation</h2><button type="button" data-close-docs>Close <span aria-hidden="true">×</span></button></div>
   <div data-drawer-content></div>
 </dialog>
-<script id="docs-search-data" type="application/json" set:html={searchData} />
 <script>
-  import { searchDocs } from '../search.ts';
-  import type { SearchArticle } from '../search.ts';
+  import { initDocsSearch } from '../search-client.ts';
   const copy = document.querySelector<HTMLButtonElement>('[data-copy-markdown]');
   const copyStatus = document.querySelector<HTMLElement>('.docs-copy-status');
   if (copy && copyStatus && navigator.clipboard?.write && 'ClipboardItem' in window) {
@@ -106,45 +102,36 @@ const searchData = JSON.stringify(entries.map(item => searchRecord(site, item)))
   const status = document.querySelector<HTMLElement>('.docs-search-status');
   const nav = document.querySelector<HTMLElement>('.docs-navigation');
   const search = document.querySelector<HTMLElement>('.docs-search');
-  const data: SearchArticle[] = JSON.parse(document.querySelector('#docs-search-data')?.textContent ?? '[]');
-  if (input && results && status && nav && search) {
-    search.hidden = false;
-    input.addEventListener('input', () => {
-      const query = input.value.trim();
-      results.replaceChildren();
-      nav.hidden = query.length > 0;
-      results.hidden = query.length === 0;
-      status.textContent = '';
-      if (!query) return;
-      const matches = searchDocs(data, query);
-      status.textContent = matches.length ? `${matches.length} article${matches.length === 1 ? '' : 's'} found` : 'No matching articles. Try product, checkout, or add-on.';
-      for (const item of matches) {
-        const li = document.createElement('li');
-        const link = document.createElement('a');
-        const summary = document.createElement('span');
-        link.href = item.url;
-        link.textContent = item.title;
-        summary.textContent = item.summary;
-        li.append(link, summary);
-        results.append(li);
-      }
-    });
-  }
   const menu = document.querySelector<HTMLButtonElement>('.docs-menu-button');
   const drawer = document.querySelector<HTMLDialogElement>('#docs-drawer');
   const browser = document.querySelector<HTMLElement>('#docs-browser');
   const sidebar = document.querySelector<HTMLElement>('.docs-sidebar');
   const drawerContent = document.querySelector<HTMLElement>('[data-drawer-content]');
-  if (menu && drawer && browser && sidebar && drawerContent && typeof drawer.showModal === 'function') {
-    const narrow = window.matchMedia('(max-width: 900px)');
+  const narrow = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 900px)') : null;
+  const openDrawer = () => {
+    if (!menu || !drawer || !browser || !drawerContent || !narrow?.matches || drawer.open || typeof drawer.showModal !== 'function') {
+      return;
+    }
+    drawerContent.append(browser);
+    drawer.showModal();
+    document.body.classList.add('docs-drawer-open');
+    menu.setAttribute('aria-expanded', 'true');
+  };
+  if (input && results && status && nav && search) {
+    initDocsSearch(
+      { input, results, status, nav, search },
+      {
+        openDrawer,
+        isModalBlocked: () => document.querySelector('dialog[open]:not(#docs-drawer)') !== null,
+      },
+    );
+  }
+  if (menu && drawer && browser && sidebar && drawerContent && narrow && typeof drawer.showModal === 'function') {
     let sidebarFocus: HTMLElement | null = null;
     menu.hidden = !narrow.matches;
     sidebar.hidden = narrow.matches;
     menu.addEventListener('click', () => {
-      drawerContent.append(browser);
-      drawer.showModal();
-      document.body.classList.add('docs-drawer-open');
-      menu.setAttribute('aria-expanded', 'true');
+      openDrawer();
       drawer.querySelector<HTMLButtonElement>('[data-close-docs]')?.focus();
     });
     drawer.addEventListener('close', () => {

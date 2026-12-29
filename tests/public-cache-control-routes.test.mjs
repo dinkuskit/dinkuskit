@@ -73,7 +73,22 @@ test('workerd public SSR routes emit safe edge Cache-Control and fail closed on 
         assert.equal(res.status, 200, `${method} ${path} status`);
         assert.equal(res.headers.get('cache-control'), PUBLIC_SSR_CACHE_CONTROL, `${method} ${path} Cache-Control`);
         assert.equal(res.headers.has('set-cookie'), false, `${method} ${path} no Set-Cookie`);
-        await res.body?.cancel();
+        if (method === 'GET' && path === '/docs/store-owners/test-order') {
+          const html = await res.text();
+          assert.equal(html.includes('docs-search-data'), false, 'docs HTML must not embed docs-search-data');
+          assert.equal(html.includes('"canonicalUrl"'), false, 'docs HTML must not embed inline search corpus');
+        } else if (method === 'GET' && path === '/docs/search.json') {
+          assert.match(res.headers.get('content-type') ?? '', /^application\/json\b/i);
+          assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+          const records = await res.json();
+          assert.ok(Array.isArray(records) && records.length === 1);
+          assert.equal(records[0].id, 'store-owners/test-order');
+          assert.equal(records[0].url, '/docs/store-owners/test-order');
+          assert.equal(records[0].canonicalUrl, 'https://dinkuskit.com/docs/store-owners/test-order');
+          assert.match(records[0].text, /What counts as success/);
+        } else {
+          await res.body?.cancel();
+        }
       }
     }
 

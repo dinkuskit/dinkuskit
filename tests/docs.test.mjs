@@ -5,6 +5,13 @@ import { marked } from 'marked';
 import { articleId, articleMarkdown, docsSections, llmsFullText, llmsText, searchRecord, selectArticles } from '../src/docs/catalog.ts';
 import { markdownToPortableText, portableTextToMarkdown, headingAnchors } from '../src/docs/portable-text.ts';
 import { searchDocs } from '../src/docs/search.ts';
+import {
+  DOCS_SEARCH_EMPTY_MESSAGE,
+  DOCS_SEARCH_ERROR_MESSAGE,
+  DOCS_SEARCH_LOADING_MESSAGE,
+  createSearchIndexLoader,
+  initDocsSearch,
+} from '../src/docs/search-client.ts';
 import { compareParagraph, randomParagraph } from './docs-markdown-fuzz.mjs';
 
 const site = { origin: 'https://docs.example', name: 'Example', description: 'Example docs.', sectionPaths: { Reference: 'reference' } };
@@ -223,4 +230,167 @@ test('the seed defines the docs collection and holds the thirteen articles as dr
       if (href.startsWith('/docs/')) assert.ok(ids.has(href.slice('/docs/'.length).split('#')[0]), `${article.id}: unknown article ${href}`);
     }
   }
+});
+
+function fakeSearchDom(articles) {
+  const listeners = new Map();
+  const docListeners = new Map();
+  const makeNode = tag => ({
+    tag,
+    href: '',
+    textContent: '',
+    children: [],
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const input = {
+    value: '',
+    focused: 0,
+    selected: 0,
+    focus() { this.focused++; doc.activeElement = input; },
+    select() { this.selected++; },
+    addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) ?? []), fn]); },
+    dispatch(type, event = {}) { for (const fn of listeners.get(type) ?? []) fn(event); },
+  };
+  const results = {
+    hidden: true,
+    children: [],
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    append(...nodes) { this.children.push(...nodes); },
+  };
+  const status = { textContent: '' };
+  const nav = { hidden: false };
+  const search = { hidden: true };
+  const doc = {
+    activeElement: null,
+    createElement: tag => makeNode(tag),
+    addEventListener(type, fn) { docListeners.set(type, [...(docListeners.get(type) ?? []), fn]); },
+    dispatchKeydown(overrides) {
+      let prevented = false;
+      const event = {
+        key: '',
+        metaKey: false,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        target: null,
+        preventDefault() { prevented = true; event.defaultPrevented = true; },
+        ...overrides,
+      };
+      for (const fn of docListeners.get('keydown') ?? []) fn(event);
+      return prevented;
+    },
+  };
+  return { input, results, status, nav, search, doc, articles };
+}
+
+test('createSearchIndexLoader deduplicates concurrent loads, caches, and clears rejected promises for retry', async () => {
+  const sample = [{ id: 'start-here', title: 'Start here', summary: 'First steps.', url: '/docs/start-here', text: 'Welcome.' }];
+  let calls = 0;
+  let release;
+  const loader = createSearchIndexLoader(async url => {
+    assert.equal(url, '/docs/search.json');
+    calls++;
+    if (calls === 1) return { ok: false, status: 503, json: async () => [] };
+    if (calls === 2) {
+      return await new Promise(resolve => {
+        release = () => resolve({ ok: true, status: 200, json: async () => sample });
+      });
+    }
+    throw new Error('unexpected extra fetch');
+  });
+
+  assert.equal(loader.peek(), null);
+  await assert.rejects(() => loader.load(), /HTTP 503/);
+  assert.equal(loader.peek(), null);
+  assert.equal(calls, 1);
+
+  const first = loader.load();
+  const second = loader.load();
+  assert.equal(first, second, 'concurrent load() calls share one in-flight promise');
+  assert.equal(calls, 2);
+  release();
+  assert.deepEqual(await Promise.all([first, second]), [sample, sample]);
+  assert.equal(loader.peek(), sample);
+  assert.equal(await loader.load(), sample);
+  assert.equal(calls, 2, 'cached index prevents further fetches');
+});
+
+test('initDocsSearch lazy-loads on interaction, ignores stale races, handles shortcuts, and retries after failures', async () => {
+  const corpus = [
+    { id: 'store-owners/test-order', title: 'Complete and verify a test order', summary: 'Place a test order.', url: '/docs/store-owners/test-order', text: 'Checkout verification.' },
+    { id: 'start-here', title: 'Start here', summary: 'Choose your path.', url: '/docs/start-here', text: 'Overview.' },
+  ];
+  let mode = 'fail';
+  let fetches = 0;
+  let resolveSlow;
+  const dom = fakeSearchDom(corpus);
+  const { loader } = initDocsSearch(
+    { input: dom.input, results: dom.results, status: dom.status, nav: dom.nav, search: dom.search },
+    {
+      doc: dom.doc,
+      loader: createSearchIndexLoader(async () => {
+        fetches++;
+        if (mode === 'fail') return { ok: false, status: 503, json: async () => [] };
+        if (mode === 'slow') {
+          return await new Promise(resolve => {
+            resolveSlow = () => resolve({ ok: true, status: 200, json: async () => corpus });
+          });
+        }
+        return { ok: true, status: 200, json: async () => corpus };
+      }),
+    },
+  );
+
+  assert.equal(dom.search.hidden, false);
+  assert.equal(fetches, 0, 'does not fetch on page load');
+
+  // Typing while the endpoint fails shows an accessible status message and leaves nav usable on clear.
+  dom.input.value = 'test';
+  dom.input.dispatch('input');
+  assert.equal(dom.status.textContent, DOCS_SEARCH_LOADING_MESSAGE);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(fetches, 1);
+  assert.equal(dom.status.textContent, DOCS_SEARCH_ERROR_MESSAGE);
+  assert.equal(dom.results.hidden, true);
+  assert.equal(loader.peek(), null);
+
+  // Next interaction retries cleanly after recovery; clearing while in-flight suppresses stale results.
+  mode = 'slow';
+  dom.input.dispatch('click');
+  assert.equal(fetches, 2);
+  assert.equal(dom.status.textContent, DOCS_SEARCH_LOADING_MESSAGE);
+  dom.input.value = '';
+  dom.input.dispatch('input');
+  assert.equal(dom.nav.hidden, false);
+  assert.equal(dom.status.textContent, '');
+  resolveSlow();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(dom.nav.hidden, false, 'stale query does not hide nav after input was cleared');
+  assert.equal(dom.results.children.length, 0);
+
+  // Cached searches render immediately without fetching again.
+  dom.input.value = 'test order';
+  dom.input.dispatch('input');
+  assert.equal(fetches, 2);
+  assert.equal(dom.nav.hidden, true);
+  assert.equal(dom.results.hidden, false);
+  assert.equal(dom.status.textContent, '1 article found');
+  assert.equal(dom.results.children[0].children[0].href, '/docs/store-owners/test-order');
+  assert.equal(dom.results.children[0].children[0].textContent, 'Complete and verify a test order');
+
+  dom.input.value = 'nonexistent';
+  dom.input.dispatch('input');
+  assert.equal(dom.status.textContent, DOCS_SEARCH_EMPTY_MESSAGE);
+  assert.equal(dom.results.hidden, true);
+
+  // Shortcuts: '/' ignores editable targets, triggers outside them; Cmd/Ctrl+K focuses and selects.
+  assert.equal(dom.doc.dispatchKeydown({ key: '/', target: { tagName: 'TEXTAREA' } }), false);
+  assert.equal(dom.doc.dispatchKeydown({ key: '/', target: { tagName: 'DIV', isContentEditable: true } }), false);
+  assert.equal(dom.doc.dispatchKeydown({ key: '/', target: { tagName: 'BODY' } }), true);
+  assert.equal(dom.input.focused, 1);
+  assert.equal(dom.input.selected, 1);
+  assert.equal(dom.doc.dispatchKeydown({ key: 'k', ctrlKey: true, target: { tagName: 'BODY' } }), true);
+  assert.equal(dom.input.focused, 2);
+  assert.equal(fetches, 2);
 });

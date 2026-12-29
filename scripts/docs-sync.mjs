@@ -153,6 +153,63 @@ async function reconcile(api, update, path) {
   return { outcome: 'published', revision: done.data?.item?.liveRevisionId ?? null };
 }
 
+const HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", '#x27': "'", '#x2F': '/' };
+const decodeHtml = value => value.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot);/g, (full, entity) => {
+  if (Object.hasOwn(HTML_ENTITIES, entity)) return HTML_ENTITIES[entity];
+  if (entity.startsWith('#x')) return String.fromCodePoint(Number.parseInt(entity.slice(2), 16));
+  if (entity.startsWith('#')) return String.fromCodePoint(Number.parseInt(entity.slice(1), 10));
+  return full;
+});
+const normalizeHtmlText = value =>
+  decodeHtml(
+    value
+      .replace(/<\/?(?:p|div|h[1-6]|li|ul|ol|blockquote|pre|tr|th|td|br|hr)\b[^>]*>/gi, ' ')
+      .replace(/<[^>]+>/g, ''),
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+function blockTextRuns(blocks = []) {
+  const runs = [];
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue;
+    if (block._type === 'block' && Array.isArray(block.children)) {
+      const text = block.children.map(child => child?.text ?? '').join('').replace(/\s+/g, ' ').trim();
+      if (text) runs.push(text);
+    } else if (block._type === 'code' && typeof block.code === 'string') {
+      const text = block.code.replace(/\s+/g, ' ').trim();
+      if (text) runs.push(text);
+    } else if (block._type === 'table' && Array.isArray(block.rows)) {
+      for (const row of block.rows) {
+        for (const cell of row?.cells ?? []) {
+          const text = (cell?.children ?? []).map(child => child?.text ?? '').join('').replace(/\s+/g, ' ').trim();
+          if (text) runs.push(text);
+        }
+      }
+    }
+  }
+  return runs;
+}
+
+function pageShowsArticle(html, article) {
+  const title = html.match(/<h1 id="article-title">([\s\S]*?)<\/h1>/);
+  const lead = html.match(/<p class="lead">([\s\S]*?)<\/p>/);
+  const version = html.match(/<p class="docs-version">([\s\S]*?)<\/p>/);
+  const prose = html.match(/<div class="docs-prose">([\s\S]*?)<\/div>\s*<nav class="docs-pagination"/);
+  if (!title || !lead || !version || !prose) return false;
+  if (normalizeHtmlText(title[1]) !== article.title.replace(/\s+/g, ' ').trim()) return false;
+  if (normalizeHtmlText(lead[1]) !== article.summary.replace(/\s+/g, ' ').trim()) return false;
+  if (normalizeHtmlText(version[1]) !== article.versionScope.replace(/\s+/g, ' ').trim()) return false;
+  const proseText = normalizeHtmlText(prose[1]);
+  let cursor = 0;
+  for (const run of blockTextRuns(article.body)) {
+    const found = proseText.indexOf(run, cursor);
+    if (found < 0) return false;
+    cursor = found + run.length;
+  }
+  return true;
+}
+
 /** Does the live entry have every field of this update, and do the article page, Markdown export, search.json and llms.txt show its content? */
 async function shows(base, api, update) {
   const stored = await api('GET', `/content/${COLLECTION}/${articleSlug(update.article)}`);
@@ -167,9 +224,7 @@ async function shows(base, api, update) {
   };
   const [page, markdown, search, llms] = await Promise.all([get(`/docs/${update.article}`), get(markdownPath(update.article)), get('/docs/search.json'), get('/llms.txt')]);
   if (page.status !== 200) return `the article page answers HTTP ${page.status}`;
-  const embedded = page.body.match(/id="docs-search-data"[^>]*>([\s\S]*?)<\/script>/);
-  const pageRecord = embedded && JSON.parse(embedded[1]).find(item => item.id === update.article);
-  if (JSON.stringify(pageRecord) !== record) return 'the article page shows different content';
+  if (!pageShowsArticle(page.body, article)) return 'the article page shows different content';
   if (markdown.status !== 200 || exportHash(markdown.body) !== updateHash(docsSite, update)) return 'the Markdown export does not match the update';
   const searchRecordNow = search.status === 200 ? JSON.parse(search.body).find(item => item.id === update.article) : null;
   if (JSON.stringify(searchRecordNow) !== record) return 'search.json does not have the update';

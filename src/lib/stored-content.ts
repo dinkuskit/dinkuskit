@@ -87,6 +87,8 @@ function unavailable() {
 
 // `entry` is whatever getEmDashEntry returned. A missing slug is `{ entry: null }`
 // or no row at all: the same 503 every other CMS page shows. It does not throw.
+export type StoredPageResult = ReturnType<typeof readStoredPage>;
+
 export function readStoredPage(entry: unknown) {
   if (entry == null || typeof entry !== 'object') return unavailable();
   const data = 'data' in entry ? entry.data : undefined;

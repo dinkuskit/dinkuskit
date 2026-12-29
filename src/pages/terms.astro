@@ -1,4 +1,6 @@
 ---
 import ContentPage from '../components/ContentPage.astro';
+import { loadContentPage } from '../lib/load-page.ts';
+const loaded = await loadContentPage('terms', Astro.response);
 ---
-<ContentPage slug="terms" />
+<ContentPage slug="terms" loaded={loaded} />

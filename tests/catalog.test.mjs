@@ -6,9 +6,31 @@ import { parseAgentCatalogFeed, FEED_SCHEMA } from '../catalog/src/feed.ts';
 import { universalProductId } from '../catalog/src/ids.ts';
 import { listListedStores } from '../catalog/src/listing.ts';
 import { handleRpc } from '../catalog/src/mcp.ts';
-import { VECTOR_DIMENSIONS, fuseRanks, nearestProducts, workersAiEmbedder } from '../catalog/src/meaning.ts';
+import {
+  DEFAULT_IMAGE_BYTES_CAP,
+  VECTOR_DIMENSIONS,
+  computeOfferHashes,
+  drainTombstones,
+  fuseRanks,
+  indexCatalogBudgeted,
+  nearestProducts,
+  productVector,
+  stagedVectorId,
+  workersAiEmbedder,
+} from '../catalog/src/meaning.ts';
 import { matchExpression, searchCatalog } from '../catalog/src/search.ts';
-import { expireStale, recheckStores, refreshCatalog, refreshStore, removeStore, storeFeed } from '../catalog/src/sync.ts';
+import {
+  DEFAULT_PHASE2_INDEX_BUDGET_MS,
+  DEFAULT_RECOVERY_PROBE_RESERVE,
+  DEFAULT_RETAINED_BYTES_CAP,
+  FEED_MAX_BYTES,
+  expireStale,
+  recheckStores,
+  refreshCatalog,
+  refreshStore,
+  removeStore,
+  storeFeed,
+} from '../catalog/src/sync.ts';
 import { handleRequest } from '../catalog/src/worker.ts';
 import { categoryText, parseCategories } from '../catalog/scripts/seed-categories.mjs';
 
@@ -54,8 +76,15 @@ function counted(db, sink) {
 
 async function catalogDb() {
   const sqlite = new Database(':memory:');
-  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql', '0004_refresh_order.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
+  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql', '0004_refresh_order.sql', '0005_decoupled_indexing.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
   return d1(sqlite);
+}
+
+/** A catalog database holding migrations 0001-0004 only (before 0005_decoupled_indexing). */
+async function catalogDbPre0005() {
+  const sqlite = new Database(':memory:');
+  for (const file of ['0001_catalog.sql', '0002_meaning_and_categories.sql', '0003_store_category.sql', '0004_refresh_order.sql']) sqlite.exec(await readFile(new URL(`../catalog/migrations/${file}`, import.meta.url), 'utf8'));
+  return { db: d1(sqlite), sqlite };
 }
 
 /** A catalog database as it stands before migration 0004: migrations 0001-0003 only. */
@@ -560,8 +589,23 @@ function memoryIndex(seed = []) {
   return {
     held,
     async upsert(vectors) { for (const vector of vectors) held.set(vector.id, vector); },
-    async query(vector, { topK }) {
-      const matches = [...held.values()].map(row => ({ id: row.id, score: cosine(vector, row.values), metadata: row.metadata }))
+    async query(vector, options = {}) {
+      const topK = options?.topK ?? 5;
+      const includeMetadata = options?.returnMetadata === 'all';
+      const includeValues = options?.returnValues === true;
+      if ((includeMetadata || includeValues) && topK > 50) {
+        throw new Error(`Vectorize query topK ${topK} exceeds max 50 when returnMetadata='all' or returnValues=true`);
+      }
+      if (topK > 100) {
+        throw new Error(`Vectorize query topK ${topK} exceeds max 100`);
+      }
+      const matches = [...held.values()]
+        .map(row => ({
+          id: row.id,
+          score: cosine(vector, row.values),
+          ...(includeMetadata ? { metadata: row.metadata } : {}),
+          ...(includeValues ? { values: row.values } : {}),
+        }))
         .filter(match => match.score > 0).sort((a, b) => b.score - a.score).slice(0, topK);
       return { matches };
     },
@@ -1491,17 +1535,16 @@ test('a transient DB error during the refresh-order probe bubbles cleanly instea
   assert.deepEqual(await snapshot(), before, 'accepted snapshot is untouched');
   assert.equal(await count(), 0);
 
-  // 2. Transient D1 failure on PRAGMA table_info inside storeFeed after a newer refresh committed
-  // must propagate rather than degrading an older refresh to the un-sequenced pre-0004 write path.
-  let releaseSlow;
-  const gateSlow = new Promise((resolve) => { releaseSlow = resolve; });
+  // 2. Transient D1 failure on PRAGMA table_info inside standalone storeFeed after a newer refresh committed
+  // must propagate rather than degrading an older refresh to the un-sequenced pre-0004 write path,
+  // and refreshStore itself only probes schema once per call.
   let pragmaCalls = 0;
   const failOnStoreFeedProbe = {
     prepare(sql) {
       if (sql.includes('PRAGMA table_info(catalog_store)')) {
         pragmaCalls += 1;
-        // Calls 1 (claimRefreshStart) and 2 (refreshStore) succeed; call 3 (inside storeFeed) throws.
-        if (pragmaCalls === 3) {
+        // Call 1 (refreshStore) succeeds; call 2 (direct storeFeed) throws.
+        if (pragmaCalls === 2) {
           return {
             bind() { return this; },
             async first() { throw new Error('D1_ERROR: transient pragma failure'); },
@@ -1514,19 +1557,21 @@ test('a transient DB error during the refresh-order probe bubbles cleanly instea
     },
     batch: (statements) => db.batch(statements),
   };
-  const slow = refreshStore(failOnStoreFeedProbe, stores[0], async () => {
-    await gateSlow;
-    return new Response(JSON.stringify(populated), { status: 200 });
-  }, 1200);
-  await new Promise((resolve) => setImmediate(resolve));
-  const newer = await refreshStore(db, stores[0], fetcher({ [ALPHA]: empty }), 1150);
+  const newer = await refreshStore(failOnStoreFeedProbe, stores[0], fetcher({ [ALPHA]: empty }), 1150);
   assert.equal(newer.outcome, 'unchanged');
+  assert.equal(pragmaCalls, 1, 'standalone refreshStore resolves schema once');
   const afterNewer = await snapshot();
   assert.equal(afterNewer.validated_at, 1150);
 
-  releaseSlow();
+  const parsed = parseAgentCatalogFeed(populated, ALPHA);
   await assert.rejects(
-    () => slow,
+    () => storeFeed(failOnStoreFeedProbe, stores[0], parsed, 'stale-hash', 1200, {
+      feed_hash: before.feed_hash,
+      validated_at: before.validated_at,
+      refresh_seq: 1,
+      accepted_seq: 1,
+      row_generation: 0,
+    }),
     /D1_ERROR: transient pragma failure/,
     'transient PRAGMA error inside storeFeed propagates instead of writing un-sequenced',
   );
@@ -1731,4 +1776,1513 @@ test('catalog feed parsing and image indexing block private, loopback, and reser
     [],
     'fetchPicture refuses pre-existing private image rows without calling fetch',
   );
+
+  // Also test direct budgeted indexing over an existing private image row when index_dirty = 1.
+  await db.prepare('UPDATE catalog_store SET index_dirty = 1 WHERE site_id = ?').bind('site-merchant').run();
+  await indexCatalogBudgeted(db, meaning, async (address) => {
+    preExistingFetches.push(String(address));
+    if (String(address) === publicCdn) {
+      return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { 'content-type': 'image/png' } });
+    }
+    throw new Error(`unexpected direct fetch: ${address}`);
+  }, 1700000700);
+  assert.deepEqual(
+    preExistingFetches.filter(url => url.includes('preexisting.png')),
+    [],
+    'indexCatalogBudgeted refuses private image rows without calling fetch',
+  );
+});
+
+test('schema capability probe runs once per top-level refreshCatalog and recheckStores call and never caches errors', async () => {
+  const db = await catalogDb();
+  const manyStores = Array.from({ length: 12 }, (_, idx) => ({ siteId: `site-s${idx}`, siteOrigin: `https://s${idx}.example` }));
+  const feeds = Object.fromEntries(manyStores.map(store => [
+    store.siteOrigin,
+    feedFor(store.siteOrigin, store.siteId, [
+      { id: 'item', title: `Hat ${store.siteId}`, canonicalUrl: `${store.siteOrigin}/products/item`, description: 'Warm hat.', price: usd(1500), availability: { sellable: true } },
+    ]),
+  ]));
+
+  const sink = { max: 0, queries: [] };
+  const countedDb = counted(db, sink);
+  await refreshCatalog(countedDb, manyStores, fetcher(feeds), 1000);
+  const masterProbes = sink.queries.filter(q => q.sql.includes('sqlite_master')).length;
+  const storePragmaProbes = sink.queries.filter(q => q.sql.includes('PRAGMA table_info(catalog_store)')).length;
+  assert.equal(masterProbes, 1, 'refreshCatalog probes sqlite_master exactly once across 12 stores');
+  assert.equal(storePragmaProbes, 1, 'refreshCatalog probes catalog_store schema exactly once across 12 stores');
+
+  sink.queries.length = 0;
+  await db.prepare('UPDATE catalog_store SET validated_at = 900').run();
+  await recheckStores(countedDb, manyStores, manyStores.map(s => s.siteId), fetcher(feeds), 1050);
+  assert.equal(sink.queries.filter(q => q.sql.includes('sqlite_master')).length, 1, 'recheckStores probes sqlite_master once');
+  assert.equal(sink.queries.filter(q => q.sql.includes('PRAGMA table_info(catalog_store)')).length, 1, 'recheckStores probes catalog_store once');
+
+  // Negative/transient error is never cached: error propagates then next healthy call succeeds.
+  let throwOnce = true;
+  const flakyDb = {
+    prepare(sql) {
+      if (throwOnce && sql.includes('sqlite_master')) {
+        throwOnce = false;
+        return { bind() { return this; }, async first() { throw new Error('D1_TRANSIENT'); }, async all() { throw new Error('D1_TRANSIENT'); }, async run() { throw new Error('D1_TRANSIENT'); } };
+      }
+      return db.prepare(sql);
+    },
+    batch: statements => db.batch(statements),
+  };
+  await assert.rejects(() => refreshCatalog(flakyDb, [manyStores[0]], fetcher(feeds), 1100), /D1_TRANSIENT/);
+  const recovered = await refreshCatalog(flakyDb, [manyStores[0]], fetcher(feeds), 1100);
+  assert.equal(recovered[0].outcome, 'unchanged');
+});
+
+test('feed sync bounds fetch concurrency and retained bytes, serializes D1 replacement batches, and honors admission cutoff', async () => {
+  const db = await catalogDb();
+  const sixStores = Array.from({ length: 6 }, (_, idx) => ({ siteId: `site-c${idx}`, siteOrigin: `https://c${idx}.example` }));
+  const feeds = Object.fromEntries(sixStores.map((store, idx) => [
+    store.siteOrigin,
+    feedFor(store.siteOrigin, `Store ${idx}`, [
+      { id: `p${idx}`, title: `Item ${idx} ${'x'.repeat(200)}`, canonicalUrl: `${store.siteOrigin}/products/p`, description: 'Desc', price: usd(1000 + idx), availability: { sellable: true } },
+    ]),
+  ]));
+
+  let activeFetches = 0, maxActiveFetches = 0;
+  let activeBatches = 0, maxActiveBatches = 0;
+  let fetchDuringBatch = false;
+  const wrappedDb = {
+    prepare: sql => db.prepare(sql),
+    async batch(statements) {
+      activeBatches += 1;
+      maxActiveBatches = Math.max(maxActiveBatches, activeBatches);
+      try {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        return await db.batch(statements);
+      } finally {
+        activeBatches -= 1;
+      }
+    },
+  };
+
+  let fakeNowMs = 0;
+  let summary = null;
+  const results = await refreshCatalog(wrappedDb, sixStores, async (address) => {
+    if (activeBatches > 0) fetchDuringBatch = true;
+    activeFetches += 1;
+    maxActiveFetches = Math.max(maxActiveFetches, activeFetches);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    activeFetches -= 1;
+    return new Response(JSON.stringify(feeds[new URL(address).origin]), { status: 200 });
+  }, 1000, undefined, {
+    feedConcurrency: 3,
+    nowMs: () => fakeNowMs,
+    onSummary: s => { summary = s; },
+  });
+
+  assert.equal(results.length, 6);
+  assert.ok(maxActiveFetches <= 3 && maxActiveFetches >= 2, `bounded concurrent fetches: ${maxActiveFetches}`);
+  assert.equal(maxActiveBatches, 1, 'changed-feed D1 replacement batches are strictly serialized');
+  assert.equal(fetchDuringBatch, false, 'write permit is never held across network fetches');
+  assert.equal(summary.notReachedCount, 0);
+
+  // Wall-time admission cutoff leaves remaining stores unreached without faking validated_at.
+  const dbCutoff = await catalogDb();
+  let tickMs = 0;
+  let cutoffSummary = null;
+  const cutoffResults = await refreshCatalog(dbCutoff, sixStores, async (address) => {
+    tickMs += 60;
+    return new Response(JSON.stringify(feeds[new URL(address).origin]), { status: 200 });
+  }, 2000, undefined, {
+    feedConcurrency: 1,
+    admissionCutoffMs: 120,
+    drainDeadlineMs: 150,
+    nowMs: () => tickMs,
+    onSummary: s => { cutoffSummary = s; },
+  });
+  assert.equal(cutoffResults.length, 2);
+  assert.equal(cutoffSummary.notReachedCount, 4);
+  const storedCount = (await dbCutoff.prepare('SELECT COUNT(*) AS n FROM catalog_store').first()).n;
+  assert.equal(storedCount, 2, 'unreached stores were not faked with validated_at');
+});
+
+test('failure backoff tiers keep failing stores behind healthy stores while bounded recovery probes never starve', async () => {
+  const db = await catalogDb();
+  const healthyList = Array.from({ length: 6 }, (_, idx) => ({ siteId: `site-h${idx}`, siteOrigin: `https://h${idx}.example` }));
+  const badStore = { siteId: 'site-recover', siteOrigin: 'https://recover.example' };
+  const allStores = [...healthyList, badStore];
+  const feeds = Object.fromEntries(healthyList.map(store => [
+    store.siteOrigin,
+    feedFor(store.siteOrigin, store.siteId, [
+      { id: 'hat', title: 'Wool Hat', canonicalUrl: `${store.siteOrigin}/products/hat`, description: 'Warm', price: usd(1000), availability: { sellable: true } },
+    ]),
+  ]));
+
+  // Tick 1 (t=1000): badStore fails; healthy stores succeed.
+  await refreshCatalog(db, allStores, fetcher(feeds), 1000);
+  const seqAfterFail = await db.prepare('SELECT failure_count, backoff_until FROM catalog_store_seq WHERE site_id = ?').bind(badStore.siteId).first();
+  assert.equal(seqAfterFail.failure_count, 1);
+  assert.equal(seqAfterFail.backoff_until, 1240);
+
+  // Backoff survives expireStale when badStore is evicted.
+  await expireStale(db, 1601);
+  const seqAfterEvict = await db.prepare('SELECT failure_count, backoff_until FROM catalog_store_seq WHERE site_id = ?').bind(badStore.siteId).first();
+  assert.equal(seqAfterEvict.failure_count, 1, 'failure backoff survives store eviction');
+
+  // Tick 2 (t=1300): badStore is now an overdue recovery probe (1300 >= 1240) and its origin recovers!
+  // Simulate heavy healthy-tier saturation where cutoff stops after 3 stores:
+  // bounded recovery probe reserve ensures badStore is STILL admitted and recovers instead of starving.
+  feeds[badStore.siteOrigin] = feedFor(badStore.siteOrigin, 'Recovered Shop', [
+    { id: 'hat', title: 'Recovered Hat', canonicalUrl: `${badStore.siteOrigin}/products/hat`, description: 'Back online', price: usd(900), availability: { sellable: true } },
+  ]);
+  for (const h of healthyList) {
+    await db.prepare('INSERT OR REPLACE INTO catalog_store (site_id, site_origin, store_name, feed_hash, read_at, validated_at, changed_at, refresh_seq, accepted_seq) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)')
+      .bind(h.siteId, h.siteOrigin, h.siteId, 'h', 1000, 1000, 1000).run();
+  }
+  let ms = 0;
+  const called = [];
+  const res = await refreshCatalog(db, allStores, async (address) => {
+    const origin = new URL(address).origin;
+    called.push(origin);
+    ms += 35;
+    return new Response(JSON.stringify(feeds[origin]), { status: 200 });
+  }, 1300, undefined, {
+    feedConcurrency: 3,
+    probeReserve: 1,
+    admissionCutoffMs: 100,
+    drainDeadlineMs: 150,
+    nowMs: () => ms,
+  });
+
+  assert.ok(called.includes(badStore.siteOrigin), 'overdue recovery probe was admitted via bounded probe reserve despite healthy-tier saturation');
+  const recovered = res.find(r => r.siteId === badStore.siteId);
+  assert.equal(recovered?.outcome, 'updated');
+  const seqReset = await db.prepare('SELECT failure_count, backoff_until FROM catalog_store_seq WHERE site_id = ?').bind(badStore.siteId).first();
+  assert.deepEqual([seqReset.failure_count, seqReset.backoff_until], [0, 0], 'recovery resets backoff state');
+});
+
+test('decoupled budgeted indexing isolates feed freshness from stalled images, round-robins across ticks, and skips clean stores', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const STALLED = 'https://stalled-images.example', FAST = 'https://fast-shop.example';
+  const stalledProducts = Array.from({ length: 12 }, (_, idx) => ({
+    id: `p-${String(idx).padStart(2, '0')}`,
+    title: `Stalled Hat ${idx}`,
+    canonicalUrl: `${STALLED}/products/${idx}`,
+    description: 'Wool hat',
+    imageUrls: [`${STALLED}/media/${idx}.jpg`],
+    price: usd(1500 + idx),
+    availability: { sellable: true },
+  }));
+  const fastProducts = [
+    { id: 'fast-tee', title: 'Fast Trail Tee', canonicalUrl: `${FAST}/products/tee`, description: 'Cotton tee', price: usd(1800), availability: { sellable: true } },
+  ];
+  const pair = [{ siteId: 'site-stalled', siteOrigin: STALLED }, { siteId: 'site-fast', siteOrigin: FAST }];
+  const feeds = {
+    [STALLED]: feedFor(STALLED, 'Stalled Images', stalledProducts),
+    [FAST]: feedFor(FAST, 'Fast Shop', fastProducts),
+  };
+
+  let imageFetches = 0;
+  let summary1 = null;
+  const res1 = await refreshCatalog(db, pair, async (address) => {
+    const url = String(address);
+    if (url.includes('/media/')) {
+      imageFetches += 1;
+      return new Response(null, { status: 503 });
+    }
+    return new Response(JSON.stringify(feeds[new URL(url).origin]), { status: 200 });
+  }, 1000, meaning, {
+    sliceSize: 4,
+    embeddingBudget: 5,
+    onSummary: s => { summary1 = s; },
+  });
+
+  // Feed sync updated both stores immediately and made offers searchable via FTS5.
+  assert.deepEqual(res1.map(r => [r.outcome, r.products]), [['updated', 12], ['updated', 1]]);
+  clock = 1000;
+  const immediateWordSearch = await call(db, 'search_catalog', { query: 'Stalled Hat 11', pagination: { limit: 20 } }, meaning);
+  assert.ok(immediateWordSearch.products.some(p => p.title === 'Stalled Hat 11'), 'feed offers are searchable by words immediately even before indexing finishes');
+  assert.equal(summary1.indexStopReason, 'embedding_budget');
+  assert.equal(summary1.offersIndexed, 5);
+  assert.ok(summary1.offersPending > 0);
+  // Fast shop (1 offer) got its round-robin slice on tick 1 and became clean!
+  const fastDirty1 = (await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind('site-fast').first()).index_dirty;
+  assert.equal(fastDirty1, 0, 'fast store finished in round-robin despite large stalled store');
+
+  // Tick 2 (t=1300) and Tick 3 (t=1600): remaining slices drain completely; clean fast store has zero scans/embeds.
+  await refreshCatalog(db, pair, async (address) => {
+    if (String(address).includes('/media/')) { imageFetches += 1; return new Response(null, { status: 503 }); }
+    return new Response(JSON.stringify(feeds[new URL(address).origin]), { status: 200 });
+  }, 1300, meaning, { sliceSize: 4, embeddingBudget: 5 });
+  await refreshCatalog(db, pair, async (address) => {
+    if (String(address).includes('/media/')) { imageFetches += 1; return new Response(null, { status: 503 }); }
+    return new Response(JSON.stringify(feeds[new URL(address).origin]), { status: 200 });
+  }, 1600, meaning, { sliceSize: 4, embeddingBudget: 5 });
+
+  const stalledDirty = (await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind('site-stalled').first()).index_dirty;
+  assert.equal(stalledDirty, 0, 'stalled store finished all text-only fallbacks across 3 budgeted ticks');
+
+  // Tick 4 (t=1900): images recover -> due retries finish all image embeddings.
+  await refreshCatalog(db, pair, async (address) => {
+    if (String(address).includes('/media/')) { imageFetches += 1; return new Response('HATPHOTO', { status: 200, headers: { 'content-type': 'image/jpeg' } }); }
+    return new Response(JSON.stringify(feeds[new URL(address).origin]), { status: 200 });
+  }, 1900, meaning);
+
+  // Tick 5 (t=1910): both stores are clean and have zero pending retries -> zero scans/fetches/embeds!
+  const embedsBeforeClean = meaning.calls.embedded;
+  const fetchesBeforeClean = imageFetches;
+  const sinkClean = { max: 0, queries: [] };
+  let cleanSummary = null;
+  await refreshCatalog(counted(db, sinkClean), pair, async (address) => {
+    if (String(address).includes('/media/')) { imageFetches += 1; return new Response(null, { status: 503 }); }
+    return new Response(JSON.stringify(feeds[new URL(address).origin]), { status: 200 });
+  }, 1910, meaning, { onSummary: s => { cleanSummary = s; } });
+
+  assert.equal(meaning.calls.embedded, embedsBeforeClean, 'clean stores incur zero embeddings');
+  assert.equal(imageFetches, fetchesBeforeClean, 'clean stores incur zero image fetches');
+  assert.equal(cleanSummary.offersIndexed, 0);
+  assert.equal(cleanSummary.pendingImageRetries, 0);
+  assert.equal(sinkClean.queries.some(q => q.sql.includes('FROM catalog_offer o LEFT JOIN catalog_vector')), false, 'clean stores incur zero offer indexing scans');
+});
+
+test('rotating cursor survives sustained prefix churn so suffix offers never starve', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const ORIGIN = 'https://churn.example';
+  const store = { siteId: 'site-churn', siteOrigin: ORIGIN };
+  const makeProducts = (tick) => Array.from({ length: 12 }, (_, idx) => ({
+    id: `item-${String(idx).padStart(2, '0')}`,
+    title: idx < 3 ? `Prefix Hat v${tick} #${idx}` : `Suffix Hat #${idx}`,
+    canonicalUrl: `${ORIGIN}/products/${idx}`,
+    description: 'Wool hat',
+    price: usd(1000 + idx),
+    availability: { sellable: true },
+  }));
+
+  // Each tick mutates prefix 00..02 and caps embeddings at 4: cursor must keep advancing to 11.
+  for (let tick = 1; tick <= 4; tick += 1) {
+    const feed = feedFor(ORIGIN, 'Churn Store', makeProducts(tick));
+    await refreshCatalog(db, [store], fetcher({ [ORIGIN]: feed }), 1000 + tick * 300, meaning, {
+      sliceSize: 4,
+      embeddingBudget: 4,
+    });
+  }
+
+  const suffixVectors = (await db.prepare(
+    `SELECT COUNT(*) AS n FROM catalog_vector WHERE site_id = ? AND offer_id >= ? AND content_hash != ''`,
+  ).bind(store.siteId, `${store.siteId}|item-09`).first()).n;
+  assert.equal(suffixVectors, 3, 'all suffix offers (09..11) were indexed despite continuous prefix churn');
+});
+
+test('stale expired-lease vector upsert with staging token cannot overwrite newer revision or leak in Vectorize', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const ORIGIN = 'https://lease.example';
+  const store = { siteId: 'site-lease', siteOrigin: ORIGIN };
+  const feed = feedFor(ORIGIN, 'Lease Shop', [
+    {
+      id: 'hat', title: 'Wool Trail Hat', canonicalUrl: `${ORIGIN}/products/hat`,
+      description: 'Warm hat', imageUrls: [`${ORIGIN}/media/hat.jpg`],
+      price: usd(2000), availability: { sellable: true },
+    },
+  ]);
+
+  await refreshCatalog(db, [store], fetcher({ [ORIGIN]: feed }), 1000);
+  // Check ID cap <= 64 bytes.
+  const idCheck = await stagedVectorId(store.siteId, `${store.siteId}|hat`, 99, 12345, crypto.randomUUID());
+  assert.ok(idCheck.length <= 64, `Vectorize ID length ${idCheck.length} <= 64`);
+
+  // Worker A starts indexing while image returns 503 (text-only), stalls right before D1 commit (`beforePublish`),
+  // and its 1s lease expires while Worker B runs with recovered image!
+  let releaseWorkerA;
+  let workerAPaused;
+  const workerAPausedPromise = new Promise(resolve => { workerAPaused = resolve; });
+  const workerAGate = new Promise(resolve => { releaseWorkerA = resolve; });
+
+  const workerA = indexCatalogBudgeted(db, meaning, async () => new Response(null, { status: 503 }), 1000, {
+    leaseSeconds: 5,
+    beforePublish: async () => {
+      workerAPaused();
+      await workerAGate;
+    },
+  });
+  await workerAPausedPromise;
+
+  // At t=1010, Worker A's lease expired (1005 < 1010). Worker B acquires lease and succeeds with the image!
+  const workerB = await indexCatalogBudgeted(db, meaning, async () => new Response('HATPHOTO', { status: 200, headers: { 'content-type': 'image/jpeg' } }), 1010, {
+    leaseSeconds: 60,
+  });
+  assert.equal(workerB.indexed, 1);
+
+  const hashes = await computeOfferHashes(parseAgentCatalogFeed(feed, ORIGIN).offers[0]);
+  const winner = await db.prepare('SELECT vector_id, content_hash FROM catalog_vector WHERE offer_id = ?').bind(`${store.siteId}|hat`).first();
+  assert.equal(winner.content_hash, hashes.fullHash, 'Worker B published full image hash');
+
+  // Now Worker A wakes up and attempts its D1 publish: fenced out!
+  releaseWorkerA();
+  await workerA;
+
+  const afterStall = await db.prepare('SELECT vector_id, content_hash FROM catalog_vector WHERE offer_id = ?').bind(`${store.siteId}|hat`).first();
+  assert.equal(afterStall.vector_id, winner.vector_id, 'stalled Worker A cannot overwrite Worker B vector_id');
+  assert.equal(afterStall.content_hash, hashes.fullHash, 'stalled Worker A cannot downgrade Worker B content_hash');
+
+  // Worker A's staged ID was tombstoned; draining tombstones after reconcile window cleans it from Vectorize while preserving Winner.
+  assert.equal(meaning.products.held.size, 2, 'delayed Worker A point is temporarily in Vectorize before tombstone sweep');
+  await drainTombstones(db, meaning, 1200);
+  assert.equal(meaning.products.held.size, 1, 'tombstone reconciliation swept stale staged vector');
+  assert.ok(meaning.products.held.has(winner.vector_id), 'active Worker B vector remains untouched');
+});
+
+test('durable tombstone reconciliation survives delayed external upserts and MCP reads never delete remotely', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const feed = feedFor(ALPHA, 'Alpha Outfitters', [
+    { id: 'hat', title: 'Wool Trail Hat', canonicalUrl: `${ALPHA}/products/hat`, description: 'Warm hat', price: usd(2500), availability: { sellable: true } },
+  ]);
+  await refreshCatalog(db, [stores[0]], pictureFetcher({ [ALPHA]: feed }), 1000, meaning);
+  const activeVec = await db.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+  assert.equal(meaning.products.held.size, 1);
+
+  // Simulate an in-flight staged ID alongside the active vector right as MCP expireStale runs at t=1601.
+  const stagedId = 'dko_delayed_staged_attempt_token_123456';
+  await db.prepare('UPDATE catalog_vector SET staged_vector_id = ?, staged_lease_token = ?, staged_at = ? WHERE offer_id = ?')
+    .bind(stagedId, 'lease-1', 1590, 'site-alpha|hat').run();
+
+  let deleteCalls = 0;
+  const originalDelete = meaning.products.deleteByIds.bind(meaning.products);
+  meaning.products.deleteByIds = async (ids) => { deleteCalls += 1; return originalDelete(ids); };
+
+  clock = 1601;
+  await call(db, 'search_catalog', { query: 'hat' }, meaning);
+  assert.equal(deleteCalls, 0, 'MCP read path expireStale never invokes remote deleteByIds');
+
+  // Early tombstone drain at t=1605 deletes activeVec immediately, attempts stagedId, and retains stagedId until reconcile_until (1721).
+  await drainTombstones(db, meaning, 1605);
+  assert.equal(meaning.products.held.size, 0);
+  const retained = await db.prepare('SELECT vector_id, delete_attempts FROM catalog_vector_tombstone WHERE vector_id = ?').bind(stagedId).first();
+  assert.ok(retained && retained.delete_attempts === 1, 'staged tombstone retained across reconcile window');
+
+  // Delayed external upsert lands at t=1615.
+  await meaning.products.upsert([{ id: stagedId, values: ideaVector('hat'), metadata: { site_id: 'site-alpha', hash: 'x' } }]);
+  assert.equal(meaning.products.held.size, 1);
+
+  // Subsequent drain after reconcile_until sweeps the late-arriving vector and removes the tombstone.
+  await drainTombstones(db, meaning, 1730);
+  assert.equal(meaning.products.held.size, 0, 'reconciliation sweep deleted delayed upsert');
+  const remainingTombstones = (await db.prepare('SELECT COUNT(*) AS n FROM catalog_vector_tombstone').first()).n;
+  assert.equal(remainingTombstones, 0);
+});
+
+test('transient image retries remain discoverable after dirty clears while imageless and permanent failures do not, and fixed image URLs trigger immediate work', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const imgTransient = `${ALPHA}/media/transient.jpg`;
+  const imgPermanent = `${ALPHA}/media/leaflet.pdf`;
+  const imgFixed = `${ALPHA}/media/fixed.jpg`;
+
+  const feed = feedFor(ALPHA, 'Alpha Outfitters', [
+    { id: 'imageless', title: 'Imageless Hat', canonicalUrl: `${ALPHA}/products/imageless`, description: 'No image', price: usd(1000), availability: { sellable: true } },
+    { id: 'perm', title: 'Permanent PDF Hat', canonicalUrl: `${ALPHA}/products/perm`, description: 'PDF image', imageUrls: [imgPermanent], price: usd(1100), availability: { sellable: true } },
+    { id: 'trans', title: 'Transient 503 Hat', canonicalUrl: `${ALPHA}/products/trans`, description: '503 image', imageUrls: [imgTransient], price: usd(1200), availability: { sellable: true } },
+  ]);
+
+  let transientCount = 0, permCount = 0, transientReady = false;
+  const customFetch = async (address) => {
+    const url = String(address);
+    if (url === imgTransient) {
+      transientCount += 1;
+      return transientReady ? new Response('HATPHOTO', { headers: { 'content-type': 'image/jpeg' } }) : new Response(null, { status: 503 });
+    }
+    if (url === imgPermanent) {
+      permCount += 1;
+      return new Response('pdf-bytes', { headers: { 'content-type': 'application/pdf' } });
+    }
+    if (url === imgFixed) {
+      return new Response('HATPHOTO', { headers: { 'content-type': 'image/jpeg' } });
+    }
+    return fetcher({ [ALPHA]: feed })(url);
+  };
+
+  await refreshCatalog(db, [stores[0]], customFetch, 1000, meaning);
+  assert.equal((await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind('site-alpha').first()).index_dirty, 0, 'index_dirty cleared');
+
+  const rows = await db.prepare('SELECT offer_id, next_retry_at FROM catalog_vector ORDER BY offer_id').all();
+  const byId = Object.fromEntries(rows.results.map(r => [r.offer_id, r.next_retry_at]));
+  assert.equal(byId['site-alpha|imageless'], null, 'imageless offer has null next_retry_at');
+  assert.equal(byId['site-alpha|perm'], null, 'permanent image failure has null next_retry_at');
+  assert.ok(typeof byId['site-alpha|trans'] === 'number' && byId['site-alpha|trans'] > 1000, 'transient failure has non-null next_retry_at');
+
+  // Tick before next_retry_at: zero image fetches.
+  await refreshCatalog(db, [stores[0]], customFetch, 1050, meaning);
+  assert.equal(transientCount, 1);
+  assert.equal(permCount, 1);
+
+  // Tick at/after next_retry_at (t=1300) with transientReady=true: discovered via retry index even though index_dirty=0!
+  transientReady = true;
+  await refreshCatalog(db, [stores[0]], customFetch, 1300, meaning);
+  assert.equal(transientCount, 2, 'due retry discovered after index_dirty cleared');
+  assert.equal(permCount, 1, 'permanent failure never retried');
+  const transAfter = await db.prepare('SELECT next_retry_at FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|trans').first();
+  assert.equal(transAfter.next_retry_at, null, 'recovered offer clears next_retry_at');
+
+  // Fixing image URL on perm offer without editing text triggers immediate work without waiting for backoff.
+  feed.products[1].imageUrls = [imgFixed];
+  await refreshCatalog(db, [stores[0]], customFetch, 1310, meaning);
+  const permAfter = await db.prepare('SELECT content_hash, attempted_full_hash FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|perm').first();
+  const permOffer = await db.prepare('SELECT full_hash FROM catalog_offer WHERE offer_id = ?').bind('site-alpha|perm').first();
+  assert.equal(permAfter.content_hash, permOffer.full_hash, 'fixed image URL indexed immediately');
+});
+
+test('fake-clock freshness across 599s, 600s, 601s, and 24h on every read path plus stale semantic candidate rejection', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const feed = alphaFeed();
+  await refreshCatalog(db, [stores[0]], pictureFetcher({ [ALPHA]: feed }), 1000, meaning);
+  clock = 1000;
+
+  const hat = (await call(db, 'search_catalog', { query: 'wool hat' }, meaning)).products[0];
+  const hatVec = await db.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+
+  // Stale semantic candidate whose vector_id/hash no longer matches edited offer is rejected by nearestProducts.
+  await db.prepare('UPDATE catalog_offer SET full_hash = ?, text_hash = ? WHERE offer_id = ?')
+    .bind('edited-full', 'edited-text', 'site-alpha|hat').run();
+  const vecValues = (await meaning.products.getByIds([hatVec.vector_id]))[0].values;
+  let rejectedCount = 0;
+  const semanticHits = await nearestProducts(db, meaning, Array.from(vecValues), 100, {
+    now: 1599,
+    onRejected: count => { rejectedCount += count; },
+  });
+  assert.ok(!semanticHits.includes(hat.id), 'stale edited offer is dropped from semantic candidates');
+  assert.ok(rejectedCount >= 1);
+
+  // Restore hashes so 599s/600s/601s/24h read checks test freshness cleanly with cron disabled.
+  const hashes = await computeOfferHashes(parseAgentCatalogFeed(feed, ALPHA).offers[0]);
+  await db.prepare('UPDATE catalog_offer SET full_hash = ?, text_hash = ? WHERE offer_id = ?')
+    .bind(hashes.fullHash, hashes.textHash, 'site-alpha|hat').run();
+
+  const categoriesEnv = {
+    CATALOG_DB: db,
+    MERCHANT_DB: db,
+    AI: { async run(_m, { messages }) { return { data: (await meaning.embed(messages.map(([m]) => ({ text: String(m.content) })))).map(e => ({ embedding: [...e, ...Array(VECTOR_DIMENSIONS - e.length).fill(0)] })) }; } },
+    PRODUCT_INDEX: meaning.products,
+    CATEGORY_INDEX: {
+      ...meaning.categories,
+      async query(v, opts) { return meaning.categories.query(v.slice(0, 3), opts); },
+      async getByIds(ids) { return meaning.categories.getByIds(ids); },
+    },
+  };
+
+  for (const [elapsed, expectedFresh] of [[599, true], [600, true], [601, false], [86400, false]]) {
+    clock = 1000 + elapsed;
+    const searchRes = await call(db, 'search_catalog', { query: 'wool hat' }, meaning);
+    const lookupRes = await call(db, 'lookup_catalog', { ids: [hat.id] }, meaning);
+    const productRes = await call(db, 'get_product', { id: hat.id }, meaning);
+    const catRes = await handleRequest(new Request('https://catalog.dinkuskit.com/api/categories?q=aa-2-17'), categoriesEnv);
+    assert.equal(searchRes.products.length, expectedFresh ? 1 : 0, `search_catalog at ${elapsed}s`);
+    assert.equal(lookupRes.products.length, expectedFresh ? 1 : 0, `lookup_catalog at ${elapsed}s`);
+    assert.equal(Boolean(productRes.product), expectedFresh, `get_product at ${elapsed}s`);
+    assert.equal(catRes.status, 200, `GET /api/categories stays available at ${elapsed}s`);
+  }
+});
+
+test('pre-upgrade 0001-0004 database upgrades cleanly with 0005_decoupled_indexing and preserves existing rows', async () => {
+  const { db: preDb, sqlite } = await catalogDbPre0005();
+  const meaning = fakeMeaning();
+  const feeds = { [ALPHA]: alphaFeed(), [BETA]: betaFeed() };
+
+  // Populate pre-0005 database through the new code (which handles pre-0005 cleanly).
+  await refreshCatalog(preDb, stores, pictureFetcher(feeds), 1000, meaning);
+  const offersBefore = sqlite.prepare('SELECT COUNT(*) AS n FROM catalog_offer').get().n;
+  const vectorsBefore = sqlite.prepare('SELECT COUNT(*) AS n FROM catalog_vector').get().n;
+  const vectorsBeforeRows = sqlite.prepare('SELECT offer_id, vector_id, content_hash FROM catalog_vector ORDER BY offer_id').all();
+  assert.equal(offersBefore, 4);
+  assert.equal(vectorsBefore, 4);
+
+  // Apply additive 0005 migration in place.
+  sqlite.exec(await readFile(new URL('../catalog/migrations/0005_decoupled_indexing.sql', import.meta.url), 'utf8'));
+  const upgradedDb = d1(sqlite);
+
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM catalog_offer').get().n, 4, 'existing offers preserved');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM catalog_store').get().n, 2, 'existing stores preserved');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM catalog_vector WHERE site_id IS NOT NULL').get().n, 4, 'vector site_id backfilled');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM catalog_store WHERE index_dirty = 1').get().n, 2, 'populated stores marked dirty once for hash backfill');
+
+  // Word search, semantic search, similar-to, lookup, and get_product all work immediately before any post-upgrade cron tick.
+  clock = 1000;
+  const preWord = await call(upgradedDb, 'search_catalog', { query: 'wool hat' }, meaning);
+  assert.equal(preWord.products.length, 1, 'word search works immediately after 0005 upgrade');
+  const preSemantic = await call(upgradedDb, 'search_catalog', { query: 'beanie' }, meaning);
+  assert.equal(preSemantic.products.length, 1, 'semantic search works immediately after 0005 upgrade');
+  assert.equal(preSemantic.products[0].id, preWord.products[0].id);
+  const prePhoto = await call(upgradedDb, 'search_catalog', { like: [{ image: { content_type: 'image/jpeg', data: btoa('HATPHOTO') } }] }, meaning);
+  assert.equal(prePhoto.products.length, 1, 'photo semantic lookup works immediately after 0005 upgrade');
+  assert.equal(prePhoto.products[0].id, preWord.products[0].id);
+  const preSimilar = await call(upgradedDb, 'search_catalog', { like: [{ id: preWord.products[0].id }] }, meaning);
+  assert.deepEqual(preSimilar.messages ?? [], [], 'similar-to semantic lookup runs without fallback warnings immediately after 0005 upgrade');
+  assert.ok(!preSimilar.products.some(p => p.id === preWord.products[0].id), 'similar-to excludes source product');
+  const preLookup = await call(upgradedDb, 'lookup_catalog', { ids: [preWord.products[0].id] }, meaning);
+  assert.equal(preLookup.products.length, 1, 'lookup_catalog works immediately after 0005 upgrade');
+  const preDetail = await call(upgradedDb, 'get_product', { id: preWord.products[0].id }, meaning);
+  assert.equal(preDetail.product?.id, preWord.products[0].id, 'get_product works immediately after 0005 upgrade');
+
+  // Next cron tick backfills offer hashes without re-embedding matching vectors or mutating vector IDs!
+  const embedsBefore = meaning.calls.embedded;
+  await refreshCatalog(upgradedDb, stores, pictureFetcher(feeds), 1200, meaning);
+  assert.equal(meaning.calls.embedded, embedsBefore, 'upgraded unchanged offers are backfilled without re-embedding');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE full_hash IS NOT NULL AND text_hash IS NOT NULL').get().n, 4);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM catalog_store WHERE index_dirty = 0').get().n, 2);
+  const vectorsAfterTick1 = sqlite.prepare('SELECT offer_id, vector_id, content_hash FROM catalog_vector ORDER BY offer_id').all();
+  assert.deepEqual(vectorsAfterTick1, vectorsBeforeRows, 'unchanged offers preserve exact pre-upgrade vector IDs and hashes');
+
+  // Subsequent unchanged cron tick incurs zero re-embeddings and zero offer indexing scans.
+  const sinkClean = { max: 0, queries: [] };
+  await refreshCatalog(counted(upgradedDb, sinkClean), stores, pictureFetcher(feeds), 1500, meaning);
+  assert.equal(meaning.calls.embedded, embedsBefore, 'steady-state post-upgrade tick incurs zero re-embeddings');
+  assert.equal(sinkClean.queries.some(q => q.sql.includes('FROM catalog_offer o LEFT JOIN catalog_vector')), false, 'steady-state clean stores skip offer scans');
+
+  // Subsequent tick with 1 edited offer re-embeds ONLY that 1 offer and preserves the other 3 vector IDs cleanly.
+  const editedAlpha = alphaFeed();
+  editedAlpha.products[0].title = 'Wool Trail Hat Revised';
+  await refreshCatalog(upgradedDb, stores, pictureFetcher({ [ALPHA]: editedAlpha, [BETA]: feeds[BETA] }), 1800, meaning);
+  assert.equal(meaning.calls.embedded, embedsBefore + 1, 'only the single edited offer is re-embedded');
+  const vectorsAfterEdit = sqlite.prepare('SELECT offer_id, vector_id FROM catalog_vector ORDER BY offer_id').all();
+  assert.equal(vectorsAfterEdit.length, 4, 'zero data loss after post-upgrade edit');
+  for (const prev of vectorsBeforeRows) {
+    const curr = vectorsAfterEdit.find(row => row.offer_id === prev.offer_id);
+    if (prev.offer_id === 'site-alpha|hat') {
+      assert.notEqual(curr.vector_id, prev.vector_id, 'edited offer publishes a new immutable vector_id');
+    } else {
+      assert.equal(curr.vector_id, prev.vector_id, `unchanged offer ${prev.offer_id} keeps its original vector_id`);
+    }
+  }
+});
+
+test('text-only edits preserve backed-off image retry state and retained-bytes cap + observability warnings work', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const imgUrl = `${ALPHA}/media/slow.jpg`;
+  const feed = feedFor(ALPHA, 'Alpha Outfitters', [
+    { id: 'hat', title: 'Wool Hat v1', canonicalUrl: `${ALPHA}/products/hat`, description: 'Warm hat', imageUrls: [imgUrl], price: usd(1500), availability: { sellable: true } },
+  ]);
+  let imgFetches = 0;
+  const customFetch = async (address) => {
+    if (String(address) === imgUrl) { imgFetches += 1; return new Response(null, { status: 503 }); }
+    return fetcher({ [ALPHA]: feed })(address);
+  };
+  await refreshCatalog(db, [stores[0]], customFetch, 1000, meaning);
+  assert.equal(imgFetches, 1);
+  const beforeEdit = await db.prepare('SELECT retry_count, next_retry_at FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+  assert.equal(beforeEdit.retry_count, 1);
+
+  // Edit title only before next_retry_at: text re-embeds immediately without hitting backed-off image URL, preserving retry state.
+  feed.products[0].title = 'Wool Hat v2';
+  await refreshCatalog(db, [stores[0]], customFetch, 1020, meaning);
+  assert.equal(imgFetches, 1, 'backed-off image URL is not hammered on text-only edit');
+  const afterEdit = await db.prepare('SELECT retry_count, next_retry_at FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+  assert.deepEqual([afterEdit.retry_count, afterEdit.next_retry_at], [beforeEdit.retry_count, beforeEdit.next_retry_at]);
+
+  // Verify retainedBytesCap prevents exceeding memory cap across concurrent feeds.
+  const twoStores = [
+    { siteId: 'site-m1', siteOrigin: 'https://m1.example' },
+    { siteId: 'site-m2', siteOrigin: 'https://m2.example' },
+  ];
+  const bigTitle = 'Big '.repeat(200);
+  const bigFeeds = Object.fromEntries(twoStores.map(s => [
+    s.siteOrigin,
+    feedFor(s.siteOrigin, s.siteId, [
+      { id: 'big', title: bigTitle, canonicalUrl: `${s.siteOrigin}/products/big`, description: 'D'.repeat(2000), price: usd(1000), availability: { sellable: true } },
+    ]),
+  ]));
+  const byteDb = await catalogDb();
+  let inFlight = 0, maxInFlight = 0;
+  await refreshCatalog(byteDb, twoStores, async (address) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    inFlight -= 1;
+    return new Response(JSON.stringify(bigFeeds[new URL(address).origin]), { status: 200 });
+  }, 1000, undefined, {
+    feedConcurrency: 2,
+    retainedBytesCap: 500, // Clamped internally to FEED_MAX_BYTES minimum; ensure pool runs cleanly.
+  });
+  assert.ok(maxInFlight >= 1 && maxInFlight <= 2);
+
+  // Verify observability summary emits stale_warning_480s when a reachable store was validated > 480s ago.
+  await db.prepare('UPDATE catalog_store SET validated_at = 1000 WHERE site_id = ?').bind('site-alpha').run();
+  let summary = null;
+  await refreshCatalog(db, [stores[0]], async () => new Response(null, { status: 503 }), 1500, meaning, {
+    onSummary: s => { summary = s; },
+  });
+  assert.equal(summary.failedCount, 1);
+  assert.equal(summary.maxValidationAgeSec, 500);
+  // While backoff_until (1740) has not expired, store stays excluded from admission.
+  let backedOffSummary = null;
+  await refreshCatalog(db, [stores[0]], async () => { throw new Error('should not fetch before backoff_until'); }, 1600, meaning, {
+    onSummary: s => { backedOffSummary = s; },
+  });
+  assert.equal(backedOffSummary.backedOffCount, 1);
+  assert.equal(backedOffSummary.unchangedCount, 0);
+  // Once backoff_until expires (t=1740), recovery probe succeeds and emits stale_warning_480s when pre-tick age > 480s.
+  await db.prepare('UPDATE catalog_store SET validated_at = 1240 WHERE site_id = ?').bind('site-alpha').run();
+  let recoveredSummary = null;
+  await refreshCatalog(db, [stores[0]], async (address) => {
+    if (String(address) === imgUrl) return new Response(null, { status: 503 });
+    return new Response(JSON.stringify(feed), { status: 200 });
+  }, 1740, meaning, {
+    onSummary: s => { recoveredSummary = s; },
+  });
+  assert.equal(recoveredSummary.unchangedCount, 1);
+  assert.equal(recoveredSummary.warnings.includes('stale_warning_480s'), true, 'pre-tick age > 480s on reachable store emits stale_warning_480s');
+});
+
+test('imageBytesCap requeues without cursor overshoot, abandoned staged IDs clean up on retryStateUpdates, standalone storeFeed marks dirty, and lease expiry/renewal + pending_since work', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const ORIGIN = 'https://cap.example';
+  const store = { siteId: 'site-cap', siteOrigin: ORIGIN };
+  const makeOffers = (count) => Array.from({ length: count }, (_, idx) => ({
+    id: `item-${String(idx).padStart(2, '0')}`,
+    title: `Wool Hat ${idx}`,
+    canonicalUrl: `${ORIGIN}/products/${idx}`,
+    description: 'Warm hat',
+    imageUrls: [`${ORIGIN}/media/${idx}.jpg`],
+    price: usd(1000 + idx),
+    availability: { sellable: true },
+  }));
+
+  // 1. Standalone storeFeed sets index_dirty = 1 and clears pending_since properly.
+  const parsed4 = parseAgentCatalogFeed(feedFor(ORIGIN, 'Cap Store', makeOffers(4)), ORIGIN);
+  await storeFeed(db, store, parsed4, 'h1', 1000);
+  assert.equal((await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind(store.siteId).first()).index_dirty, 1, 'standalone storeFeed marks store dirty');
+
+  // 2. imageBytesCap aborts a slice mid-way, advances cursor only to processed items, and requeues to finish all 4 items.
+  const imgBytes = 'H'.repeat(100);
+  const resCap = await indexCatalogBudgeted(db, meaning, async () => new Response(imgBytes, { status: 200, headers: { 'content-type': 'image/jpeg' } }), 1010, {
+    sliceSize: 4,
+    imageConcurrency: 1,
+    imageBytesCap: 150,
+  });
+  assert.deepEqual([resCap.indexed, resCap.stopReason], [4, 'complete'], 'imageBytesCap requeues and finishes all 4 items');
+  assert.equal((await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind(store.siteId).first()).index_dirty, 0);
+
+  // Verify cursor does NOT overshoot when embeddingBudget truncates a slice mid-way.
+  const dbCursor = await catalogDb(), meaningCursor = fakeMeaning();
+  await storeFeed(dbCursor, store, parsed4, 'h2', 1000);
+  await indexCatalogBudgeted(dbCursor, meaningCursor, async () => new Response('HATPHOTO', { status: 200, headers: { 'content-type': 'image/jpeg' } }), 1010, {
+    sliceSize: 4,
+    embeddingBudget: 2,
+  });
+  const midCursor = (await dbCursor.prepare('SELECT index_cursor FROM catalog_store WHERE site_id = ?').bind(store.siteId).first()).index_cursor;
+  assert.equal(midCursor, `${store.siteId}|item-01`, 'cursor stops at last contiguous processed item without overshooting');
+  const restCursor = await indexCatalogBudgeted(dbCursor, meaningCursor, async () => new Response('HATPHOTO', { status: 200, headers: { 'content-type': 'image/jpeg' } }), 1020, {
+    sliceSize: 4,
+    embeddingBudget: 2,
+  });
+  assert.equal(restCursor.indexed, 2, 'remaining 2 items finish on next budgeted pass');
+
+  // 3. Abandoned staged_vector_id is tombstoned & cleared on retryStateUpdates, and pending_since clears for transient retries.
+  const dbRetry = await catalogDb(), meaningRetry = fakeMeaning();
+  const oneOfferFeed = feedFor(ORIGIN, 'Cap Store', makeOffers(1));
+  let summaryRetry = null;
+  await refreshCatalog(dbRetry, [store], async (address) => {
+    if (String(address).includes('/media/')) return new Response(null, { status: 503 });
+    return new Response(JSON.stringify(oneOfferFeed), { status: 200 });
+  }, 1000, meaningRetry, { onSummary: s => { summaryRetry = s; } });
+  assert.equal(summaryRetry.offersPending, 0, 'transient image retry clears pending_since');
+  assert.equal(summaryRetry.pendingImageRetries, 1);
+
+  const abandonedStage = 'dko_abandoned_stage_retry_state_123456';
+  await meaningRetry.products.upsert([{ id: abandonedStage, values: ideaVector('hat'), metadata: { site_id: store.siteId, hash: 'x' } }]);
+  await dbRetry.prepare('UPDATE catalog_vector SET staged_vector_id = ?, staged_lease_token = ?, staged_at = ?, next_retry_at = 1200 WHERE offer_id = ?')
+    .bind(abandonedStage, 'old-lease', 1005, `${store.siteId}|item-00`).run();
+  await indexCatalogBudgeted(dbRetry, meaningRetry, async () => new Response(null, { status: 503 }), 1300);
+  const vecAfterRetry = await dbRetry.prepare('SELECT staged_vector_id, staged_lease_token, staged_at FROM catalog_vector WHERE offer_id = ?').bind(`${store.siteId}|item-00`).first();
+  assert.deepEqual(vecAfterRetry, { staged_vector_id: null, staged_lease_token: null, staged_at: null }, 'retryStateUpdates clears abandoned staged columns');
+  await drainTombstones(dbRetry, meaningRetry, 1500);
+  assert.equal(meaningRetry.products.held.has(abandonedStage), false, 'abandoned staged vector swept from Vectorize');
+
+  // 4. storeFeed tombstone TOCTOU guard: vector inserted right before storeFeed batch is still tombstoned & deleted when offer is removed.
+  const dbToctou = await catalogDb();
+  await storeFeed(dbToctou, store, parsed4, 'h3', 1000);
+  const emptyParsed = parseAgentCatalogFeed(feedFor(ORIGIN, 'Cap Store', []), ORIGIN);
+  const realBatch = dbToctou.batch.bind(dbToctou);
+  let injected = false;
+  const wrappedToctou = {
+    prepare: sql => dbToctou.prepare(sql),
+    async batch(statements) {
+      if (!injected) {
+        injected = true;
+        await dbToctou.prepare('INSERT INTO catalog_vector (offer_id, site_id, vector_id, content_hash) VALUES (?, ?, ?, ?)')
+          .bind(`${store.siteId}|item-00`, store.siteId, 'dko_raced_in_before_batch', 'h').run();
+      }
+      return realBatch(statements);
+    },
+  };
+  await storeFeed(wrappedToctou, store, emptyParsed, 'h4', 1100);
+  assert.equal((await dbToctou.prepare('SELECT COUNT(*) AS n FROM catalog_vector WHERE site_id = ?').bind(store.siteId).first()).n, 0, 'raced vector row deleted');
+  assert.ok(await dbToctou.prepare('SELECT vector_id FROM catalog_vector_tombstone WHERE vector_id = ?').bind('dko_raced_in_before_batch').first(), 'raced vector ID tombstoned');
+
+  // 5. Lease expiry via elapsed nowMs fences out stalled publish, and lease renewal keeps multi-slice indexing alive.
+  const dbLease = await catalogDb(), meaningLease = fakeMeaning();
+  await storeFeed(dbLease, store, parseAgentCatalogFeed(feedFor(ORIGIN, 'Cap Store', makeOffers(1)), ORIGIN), 'h5', 1000);
+  let fakeMs = 0;
+  const expiredRes = await indexCatalogBudgeted(dbLease, meaningLease, async () => new Response('HATPHOTO', { status: 200, headers: { 'content-type': 'image/jpeg' } }), 1000, {
+    leaseSeconds: 5,
+    nowMs: () => fakeMs,
+    beforePublish: async () => { fakeMs += 10_000; },
+  });
+  assert.equal(expiredRes.indexed, 0, 'expired lease at publish time is fenced out by currentNow()');
+  assert.equal((await dbLease.prepare('SELECT content_hash FROM catalog_vector WHERE offer_id = ?').bind(`${store.siteId}|item-00`).first()).content_hash, '', 'unpublished content_hash stays empty');
+  assert.ok((await dbLease.prepare('SELECT COUNT(*) AS n FROM catalog_vector_tombstone').first()).n >= 1, 'fenced staged ID tombstoned');
+
+  // Lease renewal across multiple slices exceeding initial leaseSeconds.
+  const dbRenew = await catalogDb(), meaningRenew = fakeMeaning();
+  await storeFeed(dbRenew, store, parsed4, 'h6', 1000);
+  let renewMs = 0;
+  const renewRes = await indexCatalogBudgeted(dbRenew, meaningRenew, async () => {
+    renewMs += 8_000;
+    return new Response('HATPHOTO', { status: 200, headers: { 'content-type': 'image/jpeg' } });
+  }, 1000, {
+    sliceSize: 1,
+    leaseSeconds: 20,
+    deadlineMs: 120_000,
+    nowMs: () => renewMs,
+  });
+  assert.deepEqual([renewRes.indexed, renewRes.stopReason], [4, 'complete'], 'lease renewal sustains multi-slice indexing past initial lease duration');
+});
+
+test('Vectorize query limits are enforced and nearestProducts queries topK=100 without returnMetadata', async () => {
+  const index = memoryIndex([{ id: 'v1', values: ideaVector('hat'), metadata: { hash: 'h1' } }]);
+  await assert.rejects(() => index.query(ideaVector('hat'), { topK: 100, returnMetadata: 'all' }), /exceeds max 50/);
+  await assert.rejects(() => index.query(ideaVector('hat'), { topK: 51, returnMetadata: 'all' }), /exceeds max 50/);
+  await assert.rejects(() => index.query(ideaVector('hat'), { topK: 51, returnValues: true }), /exceeds max 50/);
+  await assert.rejects(() => index.query(ideaVector('hat'), { topK: 101 }), /exceeds max 100/);
+
+  const okMeta = await index.query(ideaVector('hat'), { topK: 50, returnMetadata: 'all' });
+  assert.equal(okMeta.matches[0].metadata?.hash, 'h1');
+  const okTop100 = await index.query(ideaVector('hat'), { topK: 100 });
+  assert.equal(okTop100.matches.length, 1);
+  assert.equal(okTop100.matches[0].metadata, undefined);
+
+  const db = await catalogDb(), meaning = fakeMeaning();
+  await refreshCatalog(db, [stores[0]], pictureFetcher({ [ALPHA]: alphaFeed() }), 1000, meaning);
+  const hat = (await call(db, 'search_catalog', { query: 'wool hat' }, meaning)).products[0];
+  const hatVec = await db.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+  const vecValues = Array.from((await meaning.products.getByIds([hatVec.vector_id]))[0].values);
+
+  let seenOptions = null;
+  const spyProducts = {
+    ...meaning.products,
+    async query(v, opts) {
+      seenOptions = opts;
+      return meaning.products.query(v, opts);
+    },
+  };
+  const hits = await nearestProducts(db, { ...meaning, products: spyProducts }, vecValues, 100, { now: 1100 });
+  assert.deepEqual(seenOptions, { topK: 100 });
+  assert.ok(hits.includes(hat.id), 'nearestProducts hydrates topK=100 matches cleanly without returnMetadata');
+
+  // Defensive metadata hash mismatch check still rejects if a match includes stale metadata.
+  let metaRejected = 0;
+  const metaMismatchProducts = {
+    ...meaning.products,
+    async query() {
+      return { matches: [{ id: hatVec.vector_id, score: 1, metadata: { hash: 'stale-meta-hash' } }] };
+    },
+  };
+  const metaHits = await nearestProducts(db, { ...meaning, products: metaMismatchProducts }, vecValues, 100, {
+    now: 1100,
+    onRejected: count => { metaRejected += count; },
+  });
+  assert.deepEqual(metaHits, []);
+  assert.equal(metaRejected, 1);
+});
+
+test('lease is renewed inside slow image collection exceeding lease TTL and stops cleanly if lease is lost', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const ORIGIN = 'https://slow-images.example';
+  const store = { siteId: 'site-slow-img', siteOrigin: ORIGIN };
+  const products = Array.from({ length: 30 }, (_, idx) => ({
+    id: `photo-${String(idx).padStart(2, '0')}`,
+    title: `Wool Hat ${idx}`,
+    canonicalUrl: `${ORIGIN}/products/${idx}`,
+    description: 'Warm hat',
+    imageUrls: [`${ORIGIN}/media/${idx}.jpg`],
+    price: usd(1500 + idx),
+    availability: { sellable: true },
+  }));
+  await storeFeed(db, store, parseAgentCatalogFeed(feedFor(ORIGIN, 'Slow Image Shop', products), ORIGIN), 'slow-h1', 1000);
+
+  let fakeMs = 0;
+  let observedLeaseUntil = 0;
+  const res = await indexCatalogBudgeted(db, meaning, async () => {
+    fakeMs += 8_000; // 30 slow photos * 8s = 240s > 60s lease TTL within a single slice!
+    const row = await db.prepare('SELECT index_lease_until FROM catalog_store WHERE site_id = ?').bind(store.siteId).first();
+    observedLeaseUntil = Math.max(observedLeaseUntil, row?.index_lease_until ?? 0);
+    return new Response('HATPHOTO', { status: 200, headers: { 'content-type': 'image/jpeg' } });
+  }, 1000, {
+    sliceSize: 30,
+    imageConcurrency: 3,
+    leaseSeconds: 60,
+    deadlineMs: 600_000,
+    nowMs: () => fakeMs,
+  });
+
+  assert.equal(res.indexed, 30, 'all 30 slow-photo offers commit cleanly in one slice');
+  assert.equal(res.stopReason, 'complete');
+  assert.ok(observedLeaseUntil > 1060, `lease was renewed mid-image-collection (peak lease_until=${observedLeaseUntil})`);
+  assert.equal((await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind(store.siteId).first()).index_dirty, 0);
+
+  // If the lease is lost mid-image-collection, workers stop cleanly without calling embed or upsert.
+  const dbLost = await catalogDb(), meaningLost = fakeMeaning();
+  await storeFeed(dbLost, store, parseAgentCatalogFeed(feedFor(ORIGIN, 'Slow Image Shop', products.slice(0, 8)), ORIGIN), 'slow-h2', 2000);
+  let lostMs = 0;
+  let fetchedCount = 0;
+  const lostRes = await indexCatalogBudgeted(dbLost, meaningLost, async () => {
+    fetchedCount += 1;
+    lostMs += 35_000; // Exceeds half of 60s lease TTL -> triggers renewal check after fetch.
+    if (fetchedCount === 1) {
+      await dbLost.prepare('UPDATE catalog_store SET index_lease_token = ?, index_lease_until = ? WHERE site_id = ?')
+        .bind('foreign-owner-token', 2500, store.siteId).run();
+    }
+    return new Response('HATPHOTO', { status: 200, headers: { 'content-type': 'image/jpeg' } });
+  }, 2000, {
+    sliceSize: 8,
+    imageConcurrency: 1,
+    leaseSeconds: 60,
+    deadlineMs: 600_000,
+    nowMs: () => lostMs,
+  });
+  assert.equal(lostRes.indexed, 0, 'lost lease prevents staging/publishing');
+  assert.equal(fetchedCount, 1, 'image collection stopped immediately after lease loss');
+  assert.equal(meaningLost.calls.embedded, 0, 'embedder is not called after lease loss during image collection');
+});
+
+test('stores with unexpired feed backoff are excluded from admission even when healthy work finishes early, and probed once due', async () => {
+  const db = await catalogDb();
+  const healthyA = { siteId: 'site-ha', siteOrigin: 'https://ha.example' };
+  const healthyB = { siteId: 'site-hb', siteOrigin: 'https://hb.example' };
+  const backedOffStore = { siteId: 'site-backoff', siteOrigin: 'https://backoff.example' };
+  const list = [healthyA, healthyB, backedOffStore];
+  const feeds = Object.fromEntries(list.map(store => [
+    store.siteOrigin,
+    feedFor(store.siteOrigin, store.siteId, [
+      { id: 'hat', title: `Hat ${store.siteId}`, canonicalUrl: `${store.siteOrigin}/products/hat`, description: 'Warm hat', price: usd(1500), availability: { sellable: true } },
+    ]),
+  ]));
+
+  const now = 2000;
+  await db.prepare(
+    'INSERT INTO catalog_store_seq (site_id, refresh_seq, accepted_seq, generation, failure_count, backoff_until, last_probe_at) VALUES (?, 4, 0, 0, 4, ?, ?)',
+  ).bind(backedOffStore.siteId, now + 900, now - 300).run();
+
+  const fetchedAt2000 = [];
+  let summaryAt2000 = null;
+  await refreshCatalog(db, list, async (address) => {
+    const origin = new URL(address).origin;
+    fetchedAt2000.push(origin);
+    return new Response(JSON.stringify(feeds[origin]), { status: 200 });
+  }, now, undefined, {
+    probeReserve: DEFAULT_RECOVERY_PROBE_RESERVE,
+    onSummary: s => { summaryAt2000 = s; },
+  });
+  assert.deepEqual(fetchedAt2000.sort(), [healthyA.siteOrigin, healthyB.siteOrigin], 'unexpired backoff store is NOT fetched even when healthy work finishes early');
+  assert.equal(summaryAt2000.backedOffCount, 1);
+  assert.equal(summaryAt2000.notReachedCount, 0);
+
+  // Still excluded 1 second before backoff_until expires.
+  const fetchedAt2899 = [];
+  await refreshCatalog(db, list, async (address) => {
+    const origin = new URL(address).origin;
+    fetchedAt2899.push(origin);
+    return new Response(JSON.stringify(feeds[origin]), { status: 200 });
+  }, now + 899);
+  assert.equal(fetchedAt2899.includes(backedOffStore.siteOrigin), false, 'still excluded at backoff_until - 1');
+
+  // Once now >= backoff_until, store IS probed and recovers.
+  const fetchedAt2900 = [];
+  let summaryAt2900 = null;
+  const resAt2900 = await refreshCatalog(db, list, async (address) => {
+    const origin = new URL(address).origin;
+    fetchedAt2900.push(origin);
+    return new Response(JSON.stringify(feeds[origin]), { status: 200 });
+  }, now + 900, undefined, {
+    probeReserve: DEFAULT_RECOVERY_PROBE_RESERVE,
+    onSummary: s => { summaryAt2900 = s; },
+  });
+  assert.equal(fetchedAt2900.includes(backedOffStore.siteOrigin), true, 'store is probed once now >= backoff_until');
+  assert.equal(resAt2900.find(r => r.siteId === backedOffStore.siteId)?.outcome, 'updated');
+  assert.equal(summaryAt2900.backedOffCount, 0);
+  const seqAfter = await db.prepare('SELECT failure_count, backoff_until FROM catalog_store_seq WHERE site_id = ?').bind(backedOffStore.siteId).first();
+  assert.deepEqual([seqAfter.failure_count, seqAfter.backoff_until], [0, 0]);
+});
+
+test('concurrent feed reads pre-reserve FEED_MAX_BYTES so 4x 8 MiB feeds never exceed 24 MiB cap', async () => {
+  const db = await catalogDb();
+  const fourStores = Array.from({ length: 4 }, (_, idx) => ({
+    siteId: `site-8m-${idx}`,
+    siteOrigin: `https://eight-meg-${idx}.example`,
+  }));
+  const payloadByOrigin = new Map();
+  for (const store of fourStores) {
+    const base = feedFor(store.siteOrigin, store.siteId, [
+      { id: 'item', title: `Big Hat ${store.siteId}`, canonicalUrl: `${store.siteOrigin}/products/item`, description: 'Warm hat', price: usd(2000), availability: { sellable: true } },
+    ]);
+    const shellLen = JSON.stringify({ ...base, pad: '' }).length;
+    const padLen = FEED_MAX_BYTES - shellLen;
+    const json = JSON.stringify({ ...base, pad: 'p'.repeat(padLen) });
+    assert.equal(json.length, FEED_MAX_BYTES, 'each synthetic feed is exact 8 MiB');
+    payloadByOrigin.set(store.siteOrigin, json);
+  }
+
+  let reservedBytes = 0;
+  let retainedBytes = 0;
+  let peakTotalBytes = 0;
+  let activeStores = 0;
+  let maxActiveStores = 0;
+  const activeRetainedBySite = new Map();
+
+  const wrappedDb = {
+    prepare: sql => db.prepare(sql),
+    async batch(statements) {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      const res = await db.batch(statements);
+      // Release retained bytes once this store's batch finishes (mirrors refreshStore finally).
+      for (const [siteId, bytes] of activeRetainedBySite) {
+        if (bytes > 0) {
+          activeRetainedBySite.delete(siteId);
+          retainedBytes -= bytes;
+          activeStores -= 1;
+          break;
+        }
+      }
+      return res;
+    },
+  };
+
+  const results = await refreshCatalog(wrappedDb, fourStores, async (address) => {
+    const origin = new URL(address).origin;
+    const siteId = fourStores.find(s => s.siteOrigin === origin).siteId;
+    const body = payloadByOrigin.get(origin);
+    reservedBytes += FEED_MAX_BYTES;
+    activeStores += 1;
+    maxActiveStores = Math.max(maxActiveStores, activeStores);
+    peakTotalBytes = Math.max(peakTotalBytes, reservedBytes + retainedBytes);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    reservedBytes -= FEED_MAX_BYTES;
+    retainedBytes += body.length;
+    activeRetainedBySite.set(siteId, body.length);
+    peakTotalBytes = Math.max(peakTotalBytes, reservedBytes + retainedBytes);
+    return new Response(body, { status: 200 });
+  }, 1000, undefined, {
+    feedConcurrency: 4,
+    retainedBytesCap: DEFAULT_RETAINED_BYTES_CAP,
+  });
+
+  assert.equal(results.length, 4);
+  assert.ok(results.every(r => r.outcome === 'updated'), 'all four 8 MiB feeds update cleanly');
+  assert.ok(peakTotalBytes <= DEFAULT_RETAINED_BYTES_CAP, `peak in-flight + retained bytes (${peakTotalBytes}) <= 24 MiB (${DEFAULT_RETAINED_BYTES_CAP})`);
+  assert.ok(maxActiveStores <= 3, `at most 3 concurrent 8 MiB feeds admitted within 24 MiB cap (got ${maxActiveStores})`);
+});
+
+test('concurrent image fetches pre-reserve image byte budget so 3x 4 MiB photos stay within 8 MiB cap and respect smaller caps', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const ORIGIN = 'https://big-photos.example';
+  const store = { siteId: 'site-big-photos', siteOrigin: ORIGIN };
+  const products = Array.from({ length: 3 }, (_, idx) => ({
+    id: `img-${String(idx).padStart(2, '0')}`,
+    title: `Wool Hat ${idx}`,
+    canonicalUrl: `${ORIGIN}/products/${idx}`,
+    description: 'Warm hat',
+    imageUrls: [`${ORIGIN}/media/${idx}.jpg`],
+    price: usd(1500 + idx),
+    availability: { sellable: true },
+  }));
+  await storeFeed(db, store, parseAgentCatalogFeed(feedFor(ORIGIN, 'Big Photo Shop', products), ORIGIN), 'bp-h1', 1000);
+
+  const fourMiB = new Uint8Array(4 * 1024 * 1024).fill(0x41);
+  let sliceReserved = 0;
+  let sliceRetained = 0;
+  let peakSliceBytes = 0;
+  let activeFetches = 0;
+  let maxConcurrentFetches = 0;
+  const fetchedUrlsSlice1 = [];
+  let publishCount = 0;
+
+  // Pass 1: embeddingBudget=2 stops after Slice 1 so we can inspect pending state + cursor directly.
+  const pass1 = await indexCatalogBudgeted(db, meaning, async (address) => {
+    fetchedUrlsSlice1.push(String(address));
+    sliceReserved += fourMiB.byteLength;
+    activeFetches += 1;
+    maxConcurrentFetches = Math.max(maxConcurrentFetches, activeFetches);
+    peakSliceBytes = Math.max(peakSliceBytes, sliceReserved + sliceRetained);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    sliceReserved -= fourMiB.byteLength;
+    sliceRetained += fourMiB.byteLength;
+    activeFetches -= 1;
+    peakSliceBytes = Math.max(peakSliceBytes, sliceReserved + sliceRetained);
+    return new Response(fourMiB, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+  }, 1000, {
+    sliceSize: 3,
+    imageConcurrency: 3,
+    imageBytesCap: DEFAULT_IMAGE_BYTES_CAP,
+    embeddingBudget: 2,
+    beforePublish: async () => { publishCount += 1; },
+  });
+
+  assert.equal(pass1.indexed, 2, 'first slice indexes 2 offers (8 MiB total)');
+  assert.equal(publishCount, 1);
+  assert.ok(peakSliceBytes <= DEFAULT_IMAGE_BYTES_CAP, `peak reserved + retained (${peakSliceBytes}) <= 8 MiB (${DEFAULT_IMAGE_BYTES_CAP})`);
+  assert.ok(maxConcurrentFetches <= 2, `at most 2 concurrent 4 MiB fetches allowed under 8 MiB cap (got ${maxConcurrentFetches})`);
+  assert.equal(fetchedUrlsSlice1.length, 2, '3rd 4 MiB photo was NOT fetched in slice 1');
+  const storeAfterSlice1 = await db.prepare('SELECT index_dirty, index_cursor FROM catalog_store WHERE site_id = ?').bind(store.siteId).first();
+  assert.equal(storeAfterSlice1.index_dirty, 1, 'store remains dirty for excess 3rd offer');
+  assert.equal(storeAfterSlice1.index_cursor, `${store.siteId}|img-01`, 'cursor does not advance past pending 3rd offer');
+  const pendingThird = await db.prepare('SELECT pending_since FROM catalog_offer WHERE offer_id = ?').bind(`${store.siteId}|img-02`).first();
+  assert.ok(pendingThird.pending_since !== null, '3rd offer remains pending for next slice');
+
+  // Pass 2: next slice indexes the 3rd 4 MiB offer cleanly.
+  const pass2 = await indexCatalogBudgeted(db, meaning, async () => new Response(fourMiB, { status: 200, headers: { 'content-type': 'image/jpeg' } }), 1010, {
+    sliceSize: 3,
+    imageConcurrency: 3,
+    imageBytesCap: DEFAULT_IMAGE_BYTES_CAP,
+  });
+  assert.equal(pass2.indexed, 1, 'next slice indexes the remaining 3rd offer');
+  assert.equal((await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind(store.siteId).first()).index_dirty, 0);
+
+  // Smaller configured imageBytesCap (< 4 MiB IMAGE_MAX_BYTES) rejects oversized photos without overshooting cap.
+  const dbSmallCap = await catalogDb(), meaningSmallCap = fakeMeaning();
+  const smallCapProducts = [
+    { id: 'too-big', title: 'Oversize Hat', canonicalUrl: `${ORIGIN}/products/big`, description: 'Warm hat', imageUrls: [`${ORIGIN}/media/3mb.jpg`], price: usd(1500), availability: { sellable: true } },
+    { id: 'fits', title: 'Fits Hat', canonicalUrl: `${ORIGIN}/products/fits`, description: 'Warm hat', imageUrls: [`${ORIGIN}/media/1mb.jpg`], price: usd(1600), availability: { sellable: true } },
+  ];
+  await storeFeed(dbSmallCap, store, parseAgentCatalogFeed(feedFor(ORIGIN, 'Big Photo Shop', smallCapProducts), ORIGIN), 'bp-h2', 2000);
+  const threeMiB = new Uint8Array(3 * 1024 * 1024).fill(0x42);
+  const oneMiB = new Uint8Array(1 * 1024 * 1024).fill(0x43);
+  const twoMiBCap = 2 * 1024 * 1024;
+  let embeddedWithPicture = 0;
+  let embeddedTextOnly = 0;
+  const spySmallMeaning = {
+    ...meaningSmallCap,
+    async embed(inputs) {
+      for (const inp of inputs) {
+        if (inp.picture) embeddedWithPicture += 1;
+        else embeddedTextOnly += 1;
+      }
+      return meaningSmallCap.embed(inputs);
+    },
+  };
+  const smallCapRes = await indexCatalogBudgeted(dbSmallCap, spySmallMeaning, async (address) => {
+    const body = String(address).includes('3mb') ? threeMiB : oneMiB;
+    return new Response(body, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+  }, 2010, {
+    sliceSize: 2,
+    imageConcurrency: 2,
+    imageBytesCap: twoMiBCap,
+  });
+  assert.equal(smallCapRes.indexed, 2);
+  assert.equal(embeddedTextOnly, 1, '3 MiB image exceeds 2 MiB configured cap and falls back to text-only');
+  assert.equal(embeddedWithPicture, 1, '1 MiB image fits within 2 MiB configured cap and embeds with photo');
+});
+
+test('indexing failure on Store A is contained, advances last_indexed_at, logs warning, and lets Store B index without starvation', async () => {
+  const db = await catalogDb(), baseMeaning = fakeMeaning();
+  const storeA = { siteId: 'site-a', siteOrigin: 'https://store-a.example' };
+  const storeB = { siteId: 'site-b', siteOrigin: 'https://store-b.example' };
+  const storeC = { siteId: 'site-c', siteOrigin: 'https://store-c.example' };
+  const feeds = {
+    [storeA.siteOrigin]: feedFor(storeA.siteOrigin, 'Store A', [
+      { id: 'a1', title: 'Alpha Failing Hat', canonicalUrl: `${storeA.siteOrigin}/products/a1`, description: 'Warm hat', price: usd(1500), availability: { sellable: true } },
+    ]),
+    [storeB.siteOrigin]: feedFor(storeB.siteOrigin, 'Store B', [
+      { id: 'b1', title: 'Beta Healthy Hat', canonicalUrl: `${storeB.siteOrigin}/products/b1`, description: 'Warm hat', price: usd(1600), availability: { sellable: true } },
+    ]),
+    [storeC.siteOrigin]: feedFor(storeC.siteOrigin, 'Store C', [
+      { id: 'c1', title: 'Gamma New Hat', canonicalUrl: `${storeC.siteOrigin}/products/c1`, description: 'Warm hat', price: usd(1700), availability: { sellable: true } },
+    ]),
+  };
+
+  let failStoreA = true;
+  const embedOrder = [];
+  const flakyMeaning = {
+    ...baseMeaning,
+    async embed(inputs) {
+      const joined = inputs.map(i => i.text ?? '').join(' ');
+      if (joined.includes('Alpha Failing')) {
+        embedOrder.push('site-a');
+        if (failStoreA) throw new Error('workers_ai_rejected');
+      } else if (joined.includes('Beta Healthy')) {
+        embedOrder.push('site-b');
+      } else if (joined.includes('Gamma New')) {
+        embedOrder.push('site-c');
+      }
+      return baseMeaning.embed(inputs);
+    },
+  };
+
+  // Tick 1: Store A throws during embed, Store B STILL indexes cleanly in the same cron run.
+  let summary1 = null;
+  await refreshCatalog(db, [storeA, storeB], fetcher(feeds), 1000, flakyMeaning, {
+    onSummary: s => { summary1 = s; },
+  });
+
+  assert.equal(summary1.offersIndexed, 1, 'Store B indexed cleanly despite Store A embedding failure');
+  assert.equal(summary1.indexStopReason, 'complete');
+  assert.deepEqual(summary1.indexFailedStores, [{ siteId: 'site-a', error: 'workers_ai_rejected' }]);
+  assert.equal(summary1.warnings.includes('store_index_failure'), true, 'CronRunSummary records store_index_failure warning');
+
+  const rowA1 = await db.prepare('SELECT index_dirty, last_indexed_at, index_lease_token, index_lease_until FROM catalog_store WHERE site_id = ?').bind('site-a').first();
+  const rowB1 = await db.prepare('SELECT index_dirty, last_indexed_at, index_lease_token FROM catalog_store WHERE site_id = ?').bind('site-b').first();
+  assert.equal(rowA1.index_dirty, 1, 'Store A stays dirty so failed offers retry later');
+  assert.equal(rowA1.last_indexed_at, 1000, 'Store A last_indexed_at advanced to avoid starving healthy stores');
+  assert.deepEqual([rowA1.index_lease_token, rowA1.index_lease_until], [null, 0], 'Store A lease released in finally');
+  assert.equal(rowB1.index_dirty, 0, 'Store B finished cleanly');
+  assert.equal(rowB1.index_lease_token, null);
+
+  // Tick 2: Add newly dirty Store C (last_indexed_at = 0) and edit Store B; Store C runs BEFORE failing Store A, and Store B also indexes without starvation!
+  embedOrder.length = 0;
+  feeds[storeB.siteOrigin] = feedFor(storeB.siteOrigin, 'Store B', [
+    { id: 'b1', title: 'Beta Healthy Hat v2', canonicalUrl: `${storeB.siteOrigin}/products/b1`, description: 'Warm hat', price: usd(1650), availability: { sellable: true } },
+  ]);
+  let summary2 = null;
+  await refreshCatalog(db, [storeA, storeB, storeC], fetcher(feeds), 1300, flakyMeaning, {
+    onSummary: s => { summary2 = s; },
+  });
+  assert.equal(embedOrder[0], 'site-c', 'healthy Store C (last_indexed_at=0) runs strictly before previously failing Store A (last_indexed_at=1000)');
+  assert.equal(summary2.offersIndexed, 2, 'both Store C and updated Store B indexed cleanly on next tick');
+  assert.equal((await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind('site-b').first()).index_dirty, 0);
+  assert.equal((await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind('site-c').first()).index_dirty, 0);
+
+  // Tick 3: Store A recovers and finishes indexing cleanly.
+  failStoreA = false;
+  let summary3 = null;
+  await refreshCatalog(db, [storeA, storeB, storeC], fetcher(feeds), 1600, flakyMeaning, {
+    onSummary: s => { summary3 = s; },
+  });
+  assert.equal(summary3.offersIndexed, 1, 'recovered Store A indexes cleanly');
+  assert.deepEqual(summary3.indexFailedStores, []);
+  assert.equal(summary3.warnings.includes('store_index_failure'), false);
+  assert.equal((await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind('site-a').first()).index_dirty, 0);
+});
+
+test('image phase reserves publish budget on default 90s Phase-2 deadline and publishes partial text-only fallback + cursor progress', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const ORIGIN = 'https://timeout-photos.example';
+  const store = { siteId: 'site-timeout-photos', siteOrigin: ORIGIN };
+  const products = Array.from({ length: 30 }, (_, idx) => ({
+    id: `slow-${String(idx).padStart(2, '0')}`,
+    title: `Wool Hat ${idx}`,
+    canonicalUrl: `${ORIGIN}/products/${idx}`,
+    description: 'Warm hat',
+    imageUrls: [`${ORIGIN}/media/${idx}.jpg`],
+    price: usd(1500 + idx),
+    availability: { sellable: true },
+  }));
+  await storeFeed(db, store, parseAgentCatalogFeed(feedFor(ORIGIN, 'Timeout Photo Shop', products), ORIGIN), 'tp-h1', 1000);
+
+  let fakeMs = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetchedTick1 = [];
+  const timeoutFetcher = (log) => async (address) => {
+    log.push(String(address));
+    const startedAt = fakeMs;
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise(resolve => setImmediate(resolve));
+    fakeMs = Math.max(fakeMs, startedAt + 8_000);
+    inFlight -= 1;
+    throw new DOMException('photo timed out', 'TimeoutError');
+  };
+
+  // Tick 1: production default 90s Phase-2 deadline + default 8 MiB image cap (2 concurrent 4 MiB reservations).
+  const tick1 = await indexCatalogBudgeted(db, meaning, timeoutFetcher(fetchedTick1), 1000, {
+    deadlineMs: fakeMs + DEFAULT_PHASE2_INDEX_BUDGET_MS,
+    imageBytesCap: DEFAULT_IMAGE_BYTES_CAP,
+    nowMs: () => fakeMs,
+  });
+
+  assert.ok(fakeMs < DEFAULT_PHASE2_INDEX_BUDGET_MS, `tick 1 finished before 90s deadline (elapsed=${fakeMs}ms)`);
+  assert.equal(tick1.stopReason, 'time_budget');
+  assert.ok(tick1.indexed > 0 && tick1.indexed < 30, `tick 1 published partial prefix (indexed=${tick1.indexed})`);
+  assert.ok(maxInFlight <= 2, `4 MiB reservation against 8 MiB cap allows at most 2 concurrent fetches (got ${maxInFlight})`);
+  const expectedCursor1 = `${store.siteId}|slow-${String(tick1.indexed - 1).padStart(2, '0')}`;
+  const storeAfterTick1 = await db.prepare('SELECT index_dirty, index_cursor FROM catalog_store WHERE site_id = ?').bind(store.siteId).first();
+  assert.equal(storeAfterTick1.index_dirty, 1, 'store stays dirty for remaining offers');
+  assert.equal(storeAfterTick1.index_cursor, expectedCursor1, 'index_cursor advances monotonically to published prefix');
+
+  const vecRowsTick1 = (await db.prepare(
+    `SELECT o.offer_id, o.text_hash, o.full_hash, o.pending_since, v.content_hash, v.attempted_full_hash, v.retry_count, v.next_retry_at, v.failed_image_url
+     FROM catalog_offer o
+     LEFT JOIN catalog_vector v ON v.offer_id = o.offer_id
+     WHERE o.site_id = ?
+     ORDER BY o.offer_id ASC`,
+  ).bind(store.siteId).all()).results;
+  for (let idx = 0; idx < 30; idx += 1) {
+    const row = vecRowsTick1[idx];
+    if (idx < tick1.indexed) {
+      assert.equal(row.content_hash, row.text_hash, `published offer ${idx} stored text-only fallback vector`);
+      assert.equal(row.attempted_full_hash, row.full_hash);
+      assert.equal(row.retry_count, 1);
+      assert.ok(row.next_retry_at > 1000, `published offer ${idx} scheduled image retry`);
+      assert.equal(row.failed_image_url, `${ORIGIN}/media/${idx}.jpg`);
+      assert.equal(row.pending_since, null, `published offer ${idx} cleared pending_since`);
+    } else {
+      assert.equal(row.content_hash, null, `uncollected offer ${idx} stays unindexed for next tick`);
+      assert.ok(row.pending_since !== null, `uncollected offer ${idx} stays pending`);
+    }
+  }
+
+  // Tick 2: picks up strictly after index_cursor with zero infinite repeat and finishes all remaining offers.
+  fakeMs = 0;
+  const fetchedTick2 = [];
+  const tick2 = await indexCatalogBudgeted(db, meaning, timeoutFetcher(fetchedTick2), 1090, {
+    deadlineMs: fakeMs + DEFAULT_PHASE2_INDEX_BUDGET_MS,
+    imageBytesCap: DEFAULT_IMAGE_BYTES_CAP,
+    nowMs: () => fakeMs,
+  });
+
+  assert.equal(tick2.indexed, 30 - tick1.indexed, 'tick 2 finishes the exact remaining offers');
+  assert.equal(tick2.stopReason, 'complete');
+  assert.ok(fakeMs < DEFAULT_PHASE2_INDEX_BUDGET_MS, `tick 2 finished well before 90s deadline (elapsed=${fakeMs}ms)`);
+  assert.equal(fetchedTick2.some(url => fetchedTick1.includes(url)), false, 'zero infinite repeat of offers already published in tick 1');
+  const storeAfterTick2 = await db.prepare('SELECT index_dirty, index_cursor FROM catalog_store WHERE site_id = ?').bind(store.siteId).first();
+  assert.equal(storeAfterTick2.index_dirty, 0, 'store is clean after remaining offers finish');
+  assert.equal(storeAfterTick2.index_cursor, `${store.siteId}|slow-29`);
+  const remainingPending = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ? AND pending_since IS NOT NULL').bind(store.siteId).first();
+  assert.equal(remainingPending.n, 0);
+
+  // Verify per-photo AbortSignal.timeout is bounded to remaining time before the publish reserve (real clock).
+  const dbBound = await catalogDb(), meaningBound = fakeMeaning();
+  await storeFeed(dbBound, store, parseAgentCatalogFeed(feedFor(ORIGIN, 'Timeout Photo Shop', products.slice(0, 1)), ORIGIN), 'tp-h2', 2000);
+  let abortedBySignal = false;
+  const tStart = Date.now();
+  const boundedRes = await indexCatalogBudgeted(dbBound, meaningBound, async (_address, init) => {
+    await new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => {
+        abortedBySignal = true;
+        reject(init.signal.reason ?? new DOMException('aborted', 'AbortError'));
+      }, { once: true });
+    });
+    return new Response(null, { status: 200 });
+  }, 2000, {
+    deadlineMs: Date.now() + 240,
+  });
+  const elapsedRealMs = Date.now() - tStart;
+  assert.equal(abortedBySignal, true, 'hanging photo fetch was aborted by bounded AbortSignal.timeout');
+  assert.ok(elapsedRealMs < 1500, `bounded timeout aborted far faster than 8s default (elapsed=${elapsedRealMs}ms)`);
+  assert.equal(boundedRes.indexed, 1, 'timed-out offer still published text-only fallback before deadline');
+});
+
+test('refreshStore caps streaming feed responses at FEED_MAX_BYTES, cancels early, and fast-rejects oversized Content-Length', async () => {
+  const db = await catalogDb();
+  const store = { siteId: 'site-stream-big', siteOrigin: 'https://stream-big.example' };
+  const oneMiB = new Uint8Array(1024 * 1024).fill(0x61);
+
+  // 1. Multi-chunk 20 MiB stream without Content-Length cancels immediately upon crossing 8 MiB.
+  let chunksPulled = 0;
+  let streamCancelled = false;
+  const oversizedStream = new ReadableStream({
+    pull(controller) {
+      if (chunksPulled >= 20) {
+        controller.close();
+        return;
+      }
+      chunksPulled += 1;
+      controller.enqueue(oneMiB);
+    },
+    cancel() {
+      streamCancelled = true;
+    },
+  }, { highWaterMark: 0 });
+
+  const streamRes = await refreshStore(db, store, async () => new Response(oversizedStream, { status: 200 }), 1000);
+  assert.deepEqual(streamRes, { siteId: store.siteId, outcome: 'failed', error: 'feed_too_large' });
+  assert.equal(streamCancelled, true, 'oversized feed stream was cancelled immediately');
+  assert.equal(chunksPulled, 9, 'stopped reading on the first chunk crossing 8 MiB without consuming remaining 11 chunks');
+
+  // 2. Oversized Content-Length header fast-rejects and cancels without pulling any chunks.
+  let headerChunksPulled = 0;
+  let headerStreamCancelled = false;
+  const headerStream = new ReadableStream({
+    pull(controller) {
+      headerChunksPulled += 1;
+      controller.enqueue(oneMiB);
+    },
+    cancel() {
+      headerStreamCancelled = true;
+    },
+  }, { highWaterMark: 0 });
+
+  const headerRes = await refreshStore(db, store, async () => new Response(headerStream, {
+    status: 200,
+    headers: { 'content-length': String(20 * 1024 * 1024) },
+  }), 1010);
+  assert.deepEqual(headerRes, { siteId: store.siteId, outcome: 'failed', error: 'feed_too_large' });
+  assert.equal(headerStreamCancelled, true, 'Content-Length fast-reject cancels body stream');
+  assert.equal(headerChunksPulled, 0, 'Content-Length fast-reject reads zero chunks');
+});
+
+test('stale refresh failure (seq 10) after newer refresh success (seq 11) does not reinstate backoff or skip next tick', async () => {
+  const db = await catalogDb();
+  const feed = alphaFeed();
+  await refreshStore(db, stores[0], fetcher({ [ALPHA]: feed }), 1000);
+  // Position store at seq 9 with prior backoff state so token 11 clears it and token 10 arrives stale.
+  await db.prepare('UPDATE catalog_store SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  await db.prepare('UPDATE catalog_store_seq SET refresh_seq = 9, accepted_seq = 9, generation = 0, failure_count = 2, backoff_until = 1250, last_probe_at = 1000 WHERE site_id = ?')
+    .bind('site-alpha').run();
+
+  let releaseToken10;
+  const gate10 = new Promise(resolve => { releaseToken10 = resolve; });
+  const pending10 = refreshStore(db, stores[0], async () => {
+    await gate10;
+    return new Response('boom', { status: 503 });
+  }, 1300);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await db.prepare('SELECT refresh_seq FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first()).refresh_seq, 10);
+
+  // Token 11 starts and succeeds at t=1301, clearing failure_count and backoff_until.
+  const updatedFeed = alphaFeed();
+  updatedFeed.products[0].title = 'Wool Trail Hat Fresh';
+  const res11 = await refreshStore(db, stores[0], fetcher({ [ALPHA]: updatedFeed }), 1301);
+  assert.equal(res11.outcome, 'updated');
+  const seqAfter11 = await db.prepare('SELECT accepted_seq, failure_count, backoff_until, last_probe_at FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.deepEqual(seqAfter11, { accepted_seq: 11, failure_count: 0, backoff_until: 0, last_probe_at: 0 });
+
+  // Now older token 10 fails and attempts to record failure + backoff.
+  releaseToken10();
+  const res10 = await pending10;
+  assert.equal(res10.outcome, 'failed');
+
+  const storeAfter10 = await db.prepare('SELECT accepted_seq, last_error FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seqAfter10 = await db.prepare('SELECT accepted_seq, failure_count, backoff_until, last_probe_at FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.deepEqual(storeAfter10, { accepted_seq: 11, last_error: null }, 'older failure does not overwrite catalog_store');
+  assert.deepEqual(seqAfter10, { accepted_seq: 11, failure_count: 0, backoff_until: 0, last_probe_at: 0 }, 'older failure does not reinstate backoff in catalog_store_seq');
+
+  // Also prove atomic SQL fencing when a newer refresh (seq 13) commits AFTER token 12's readSeq() and BEFORE token 12's fail db.batch().
+  let releaseRace12;
+  const gateRace12 = new Promise(resolve => { releaseRace12 = resolve; });
+  let injectedRace = false;
+  const racedDb = {
+    prepare: sql => db.prepare(sql),
+    async batch(statements) {
+      if (!injectedRace && statements.length === 2) {
+        injectedRace = true;
+        // Commit token 13 right before token 12's failure batch runs!
+        const res13 = await refreshStore(db, stores[0], fetcher({ [ALPHA]: updatedFeed }), 1310);
+        assert.equal(res13.outcome, 'unchanged');
+      }
+      return db.batch(statements);
+    },
+  };
+  const pending12 = refreshStore(racedDb, stores[0], async () => {
+    await gateRace12;
+    return new Response('boom', { status: 503 });
+  }, 1305);
+  await new Promise(resolve => setImmediate(resolve));
+  releaseRace12();
+  const res12 = await pending12;
+  assert.equal(res12.outcome, 'failed');
+  assert.equal(injectedRace, true, 'SQL-level TOCTOU race fired before failure batch');
+
+  const seqAfterRace = await db.prepare('SELECT accepted_seq, failure_count, backoff_until, last_probe_at FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.deepEqual(seqAfterRace, { accepted_seq: 13, failure_count: 0, backoff_until: 0, last_probe_at: 0 }, 'atomic SQL fence blocks stale failure backoff even under TOCTOU race');
+
+  // Next scheduled tick at t=1500 (well before 1300 + 240 = 1540) does NOT skip the store!
+  const fetchedAt1500 = [];
+  let summaryAt1500 = null;
+  const tick1500 = await refreshCatalog(db, [stores[0]], async (address) => {
+    fetchedAt1500.push(String(address));
+    return new Response(JSON.stringify(updatedFeed), { status: 200 });
+  }, 1500, undefined, { onSummary: s => { summaryAt1500 = s; } });
+  assert.equal(fetchedAt1500.length, 1, 'next scheduled tick at t=1500 fetches the healthy store without skipping');
+  assert.equal(tick1500[0]?.outcome, 'unchanged');
+  assert.equal(summaryAt1500.backedOffCount, 0);
+  assert.equal(summaryAt1500.unchangedCount, 1);
+});
+
+test('productVector skips a stale cheaper seller to pick another valid seller on the same UPID and keeps 0004->0005 null-hash fallback', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const makeAlpha = (title = 'Wool Trail Hat') => feedFor(ALPHA, 'Alpha Outfitters', [
+    {
+      id: 'hat', sku: 'HAT', title, canonicalUrl: `${ALPHA}/products/hat`,
+      description: 'A warm wool hat with cotton lining for cold trails.',
+      imageUrls: [`${ALPHA}/media/hat.jpg`], price: usd(2500),
+      availability: { status: 'in_stock', sellable: true },
+      brand: 'Northpeak', gtin: '4006381333931',
+    },
+    {
+      id: 'beanie', sku: 'BN', title: 'Trail Beanie', canonicalUrl: `${ALPHA}/products/beanie`,
+      description: 'Knit winter beanie.',
+      price: usd(1900), availability: { status: 'in_stock', sellable: true },
+    },
+  ]);
+  const makeBeta = (title = 'Northpeak Wool Hat') => feedFor(BETA, 'Beta Goods', [
+    {
+      id: 'b-hat', sku: 'BH', title, canonicalUrl: `${BETA}/products/wool-hat`,
+      description: 'Same hat, other shop.',
+      price: usd(2300), availability: { status: 'in_stock', sellable: true },
+      brand: 'Northpeak', gtin: '4006381333931',
+    },
+  ]);
+
+  await refreshCatalog(db, stores, pictureFetcher({ [ALPHA]: makeAlpha(), [BETA]: makeBeta() }), 1000, meaning);
+  clock = 1000;
+
+  const { upid: hatUpid } = await universalProductId({ brand: 'Northpeak', mpn: null, gtin: '4006381333931', siteId: 'site-alpha', storeProductId: 'hat' });
+  const alphaVecRow = await db.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+  const betaVecRow = await db.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-beta|b-hat').first();
+  const alphaValues = Array.from((await meaning.products.getByIds([alphaVecRow.vector_id]))[0].values);
+  const betaValues = Array.from((await meaning.products.getByIds([betaVecRow.vector_id]))[0].values);
+  assert.notDeepEqual(alphaValues, betaValues, 'sellers have distinct vectors so selection is observable');
+
+  // Before any edit, the cheaper seller (site-beta, 2300) is selected.
+  assert.deepEqual(await productVector(db, meaning, hatUpid, { now: 1000 }), betaValues);
+
+  // Edit the cheaper seller's title via feed refresh without running budgeted indexing yet, leaving its old vector hash stale.
+  const betaEdit = await refreshStore(db, stores[1], fetcher({ [BETA]: makeBeta('Northpeak Wool Hat v2 Edited') }), 1050);
+  assert.equal(betaEdit.outcome, 'updated');
+  const betaState = await db.prepare(
+    'SELECT o.full_hash, o.text_hash, v.content_hash FROM catalog_offer o JOIN catalog_vector v ON v.offer_id = o.offer_id WHERE o.offer_id = ?',
+  ).bind('site-beta|b-hat').first();
+  assert.notEqual(betaState.content_hash, betaState.full_hash, 'cheaper seller vector is stale until re-indexed');
+  assert.notEqual(betaState.content_hash, betaState.text_hash);
+
+  // Both SQL branches (with and without `now`) must skip the stale cheaper seller and return the more expensive valid seller's vector.
+  clock = 1050;
+  assert.deepEqual(await productVector(db, meaning, hatUpid, { now: 1050 }), alphaValues, 'freshness-filtered productVector selects valid seller');
+  assert.deepEqual(await productVector(db, meaning, hatUpid), alphaValues, 'unfiltered productVector selects valid seller');
+
+  const similar = await call(db, 'search_catalog', { like: [{ id: hatUpid }] }, meaning);
+  assert.equal(similar.messages, undefined, 'similarity search does not emit not_found when a second seller has a valid vector');
+  assert.deepEqual(similar.products.map(p => p.title), ['Trail Beanie'], 'similarity search returns related products from the valid seller vector');
+
+  // Once BOTH sellers are edited and un-reindexed, productVector returns null and similarity search reports not_found.
+  const alphaEdit = await refreshStore(db, stores[0], fetcher({ [ALPHA]: makeAlpha('Wool Trail Hat v2 Edited') }), 1060);
+  assert.equal(alphaEdit.outcome, 'updated');
+  clock = 1060;
+  assert.equal(await productVector(db, meaning, hatUpid, { now: 1060 }), null);
+  assert.equal(await productVector(db, meaning, hatUpid), null);
+  const bothStale = await call(db, 'search_catalog', { like: [{ id: hatUpid }] }, meaning);
+  assert.deepEqual(bothStale.messages, [{ type: 'info', code: 'not_found', content: hatUpid }]);
+  assert.deepEqual(bothStale.products, []);
+
+  // Verify 0004->0005 migration fallback: rows with NULL full_hash/text_hash remain eligible before backfill,
+  // including when a cheaper seller is edited and a more expensive seller still has NULL hashes.
+  const { db: preDb, sqlite } = await catalogDbPre0005();
+  const upMeaning = fakeMeaning();
+  await refreshCatalog(preDb, stores, pictureFetcher({ [ALPHA]: makeAlpha(), [BETA]: makeBeta() }), 2000, upMeaning);
+  sqlite.exec(await readFile(new URL('../catalog/migrations/0005_decoupled_indexing.sql', import.meta.url), 'utf8'));
+  const upgradedDb = d1(sqlite);
+
+  const upAlphaVecRow = await upgradedDb.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-alpha|hat').first();
+  const upBetaVecRow = await upgradedDb.prepare('SELECT vector_id FROM catalog_vector WHERE offer_id = ?').bind('site-beta|b-hat').first();
+  const upAlphaValues = Array.from((await upMeaning.products.getByIds([upAlphaVecRow.vector_id]))[0].values);
+  const upBetaValues = Array.from((await upMeaning.products.getByIds([upBetaVecRow.vector_id]))[0].values);
+
+  clock = 2000;
+  assert.deepEqual(await productVector(upgradedDb, upMeaning, hatUpid, { now: 2000 }), upBetaValues, 'null-hash cheaper seller remains selectable right after 0005 upgrade');
+  assert.deepEqual(await productVector(upgradedDb, upMeaning, hatUpid), upBetaValues);
+
+  // Edit cheaper seller so its hashes are non-null and mismatched, while expensive seller still has NULL hashes.
+  await refreshStore(upgradedDb, stores[1], fetcher({ [BETA]: makeBeta('Northpeak Wool Hat Post-Upgrade Edit') }), 2050);
+  const upAlphaOffer = await upgradedDb.prepare('SELECT full_hash, text_hash FROM catalog_offer WHERE offer_id = ?').bind('site-alpha|hat').first();
+  assert.equal(upAlphaOffer.full_hash, null);
+  assert.equal(upAlphaOffer.text_hash, null);
+
+  clock = 2050;
+  assert.deepEqual(await productVector(upgradedDb, upMeaning, hatUpid, { now: 2050 }), upAlphaValues, 'falls through from stale cheaper seller to un-backfilled null-hash seller');
+  assert.deepEqual(await productVector(upgradedDb, upMeaning, hatUpid), upAlphaValues);
+  const upSimilar = await call(upgradedDb, 'search_catalog', { like: [{ id: hatUpid }] }, upMeaning);
+  assert.equal(upSimilar.messages, undefined);
+  assert.deepEqual(upSimilar.products.map(p => p.title), ['Trail Beanie']);
 });

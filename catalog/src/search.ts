@@ -1,4 +1,5 @@
 import { fuseRanks } from './meaning.ts';
+import { FRESH_SECONDS } from './schema.ts';
 import { toProduct, type OfferRow, type UcpProduct, type VariantFilter } from './ucp.ts';
 
 /**
@@ -29,6 +30,8 @@ export type SearchInput = {
   exclude?: string[];
   limit: number;
   offset: number;
+  /** Optional epoch seconds to enforce live row freshness independent of cron cleanup. */
+  now?: number;
 };
 export type SearchOutput = { products: UcpProduct[]; hasNextPage: boolean; nextOffset: number; totalCount: number };
 
@@ -38,11 +41,15 @@ export function matchExpression(query: string): string | null {
   return words.length ? words.map(word => `"${word}"`).join(' OR ') : null;
 }
 
-async function rowsForUpids(db: D1Database, upids: string[]): Promise<Map<string, OfferRow[]>> {
+async function rowsForUpids(db: D1Database, upids: string[], now?: number): Promise<Map<string, OfferRow[]>> {
   const grouped = new Map<string, OfferRow[]>();
   if (!upids.length) return grouped;
-  const rows = await db.prepare(`SELECT ${OFFER_COLUMNS} FROM ${OFFER_SOURCE}
-    WHERE o.upid IN (SELECT value FROM json_each(?)) ORDER BY o.price_min, o.offer_id`).bind(JSON.stringify(upids)).all<OfferRow>();
+  const freshClause = now !== undefined ? ' AND s.validated_at IS NOT NULL AND s.validated_at >= ?' : '';
+  const sql = `SELECT ${OFFER_COLUMNS} FROM ${OFFER_SOURCE}
+    WHERE o.upid IN (SELECT value FROM json_each(?))${freshClause} ORDER BY o.price_min, o.offer_id`;
+  const rows = now !== undefined
+    ? await db.prepare(sql).bind(JSON.stringify(upids), now - FRESH_SECONDS).all<OfferRow>()
+    : await db.prepare(sql).bind(JSON.stringify(upids)).all<OfferRow>();
   for (const row of rows.results ?? []) grouped.set(row.upid, [...(grouped.get(row.upid) ?? []), row]);
   return grouped;
 }
@@ -75,12 +82,13 @@ export async function searchCatalog(db: D1Database, input: SearchInput, nearest?
       OR ${CATEGORY} LIKE replace(replace(replace(c.value, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '-%' ESCAPE '\\')`);
     values.push(JSON.stringify(input.categories));
   }
+  if (input.now !== undefined) { where.push('s.validated_at IS NOT NULL AND s.validated_at >= ?'); values.push(input.now - FRESH_SECONDS); }
   const filter = where.length ? `AND ${where.join(' AND ')}` : '';
-  const source = 'catalog_offer o LEFT JOIN catalog_vector cv ON cv.offer_id = o.offer_id';
+  const source = 'catalog_offer o JOIN catalog_store s ON s.site_id = o.site_id LEFT JOIN catalog_vector cv ON cv.offer_id = o.offer_id';
   // The title counts most, then the brand, then the description.
   const byWords = `SELECT o.upid AS upid, MIN(hit.score) AS score
     FROM (SELECT offer_id, bm25(catalog_text, 0.0, 8.0, 4.0, 1.0) AS score FROM catalog_text WHERE catalog_text MATCH ? LIMIT 5000) hit
-    JOIN catalog_offer o ON o.offer_id = hit.offer_id LEFT JOIN catalog_vector cv ON cv.offer_id = o.offer_id
+    JOIN catalog_offer o ON o.offer_id = hit.offer_id JOIN catalog_store s ON s.site_id = o.site_id LEFT JOIN catalog_vector cv ON cv.offer_id = o.offer_id
     WHERE 1 = 1 ${filter} GROUP BY o.upid ORDER BY score, o.upid`;
   const newest = `SELECT o.upid AS upid, MAX(o.updated_at) AS score FROM ${source} WHERE 1 = 1 ${filter} GROUP BY o.upid ORDER BY score DESC, o.upid`;
 
@@ -104,21 +112,37 @@ export async function searchCatalog(db: D1Database, input: SearchInput, nearest?
     upids = page.slice(0, input.limit);
     more = page.length > input.limit;
   }
-  const grouped = await rowsForUpids(db, upids);
+  const grouped = await rowsForUpids(db, upids, input.now);
   const products = upids.flatMap(upid => toProduct(grouped.get(upid) ?? [], { available: input.available }) ?? []);
   const nextOffset = input.offset + input.limit;
   return { products, hasNextPage: more && nextOffset < MAX_DEPTH, nextOffset, totalCount };
 }
 
 /** The universal product id behind a product id, variant id or product page address. */
-export async function resolveUpid(db: D1Database, id: string): Promise<string | null> {
-  if (id.startsWith('dkp_')) return (await db.prepare('SELECT upid FROM catalog_offer WHERE upid = ? LIMIT 1').bind(id).first<{ upid: string }>())?.upid ?? null;
+export async function resolveUpid(db: D1Database, id: string, now?: number): Promise<string | null> {
+  const freshJoin = now !== undefined ? ' JOIN catalog_store s ON s.site_id = o.site_id' : '';
+  const freshWhere = now !== undefined ? ' AND s.validated_at IS NOT NULL AND s.validated_at >= ?' : '';
+  if (id.startsWith('dkp_')) {
+    const sql = `SELECT o.upid FROM catalog_offer o${freshJoin} WHERE o.upid = ?${freshWhere} LIMIT 1`;
+    const row = now !== undefined
+      ? await db.prepare(sql).bind(id, now - FRESH_SECONDS).first<{ upid: string }>()
+      : await db.prepare(sql).bind(id).first<{ upid: string }>();
+    return row?.upid ?? null;
+  }
   if (id.startsWith('dkv_')) {
-    return (await db.prepare('SELECT o.upid FROM catalog_variant v JOIN catalog_offer o ON o.offer_id = v.offer_id WHERE v.variant_id = ?')
-      .bind(id).first<{ upid: string }>())?.upid ?? null;
+    const sql = `SELECT o.upid FROM catalog_variant v JOIN catalog_offer o ON o.offer_id = v.offer_id${freshJoin} WHERE v.variant_id = ?${freshWhere}`;
+    const row = now !== undefined
+      ? await db.prepare(sql).bind(id, now - FRESH_SECONDS).first<{ upid: string }>()
+      : await db.prepare(sql).bind(id).first<{ upid: string }>();
+    return row?.upid ?? null;
   }
   if (/^https:\/\//.test(id)) {
-    return (await db.prepare('SELECT upid FROM catalog_offer WHERE url = ? LIMIT 1').bind(id.split(/[?#]/)[0]).first<{ upid: string }>())?.upid ?? null;
+    const cleanUrl = id.split(/[?#]/)[0];
+    const sql = `SELECT o.upid FROM catalog_offer o${freshJoin} WHERE o.url = ?${freshWhere} LIMIT 1`;
+    const row = now !== undefined
+      ? await db.prepare(sql).bind(cleanUrl, now - FRESH_SECONDS).first<{ upid: string }>()
+      : await db.prepare(sql).bind(cleanUrl).first<{ upid: string }>();
+    return row?.upid ?? null;
   }
   return null;
 }
@@ -126,17 +150,17 @@ export async function resolveUpid(db: D1Database, id: string): Promise<string | 
 export type LookupOutput = { products: UcpProduct[]; notFound: string[] };
 
 /** Products for universal product ids, variant ids, or a listed store's product page address. */
-export async function lookupCatalog(db: D1Database, ids: string[], filters: VariantFilter): Promise<LookupOutput> {
+export async function lookupCatalog(db: D1Database, ids: string[], filters: VariantFilter, now?: number): Promise<LookupOutput> {
   const wanted = new Map<string, { id: string; match: 'exact' | 'featured' }[]>(), notFound: string[] = [], order: string[] = [];
   const note = (upid: string, id: string, match: 'exact' | 'featured') => {
     if (!wanted.has(upid)) { wanted.set(upid, []); order.push(upid); }
     wanted.get(upid)!.push({ id, match });
   };
   for (const id of ids) {
-    const upid = await resolveUpid(db, id);
+    const upid = await resolveUpid(db, id, now);
     if (upid) note(upid, id, id.startsWith('dkv_') ? 'exact' : 'featured'); else notFound.push(id);
   }
-  const grouped = await rowsForUpids(db, order);
+  const grouped = await rowsForUpids(db, order, now);
   const products: UcpProduct[] = [];
   for (const upid of order) {
     const product = toProduct(grouped.get(upid) ?? [], filters);

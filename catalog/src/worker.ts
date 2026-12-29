@@ -109,6 +109,18 @@ async function categories(request: Request, url: URL, env: CatalogEnv): Promise<
 export default {
   fetch: (request: Request, env: CatalogEnv) => handleRequest(request, env),
   async scheduled(_controller: unknown, env: CatalogEnv) {
-    await refreshCatalog(env.CATALOG_DB, await listed(env), fetch, Math.floor(Date.now() / 1000), meaningFor(env));
+    await refreshCatalog(env.CATALOG_DB, await listed(env), fetch, Math.floor(Date.now() / 1000), meaningFor(env), {
+      onSummary(summary) {
+        console.log(JSON.stringify({ event: 'catalog_cron_run', ...summary }));
+        if (summary.warnings.length) {
+          console.warn(JSON.stringify({
+            event: 'catalog_cron_warning',
+            warnings: summary.warnings,
+            maxValidationAgeSec: summary.maxValidationAgeSec,
+            ...(summary.indexFailedStores.length ? { indexFailedStores: summary.indexFailedStores } : {}),
+          }));
+        }
+      },
+    });
   },
 };

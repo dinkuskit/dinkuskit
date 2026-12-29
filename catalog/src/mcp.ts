@@ -1,5 +1,6 @@
 import { nearestProducts, productVector, queryText, type Meaning, type Picture } from './meaning.ts';
 import { categoryId } from './feed.ts';
+import { probeCatalogSchema, type CatalogSchema } from './schema.ts';
 import { DEFAULT_LIMIT, MAX_DEPTH, MAX_LIMIT, MAX_LOOKUP_IDS, lookupCatalog, resolveUpid, searchCatalog } from './search.ts';
 import { expireStale } from './sync.ts';
 import { LOOKUP_CAPABILITY, SEARCH_CAPABILITY, envelope, narrowProduct } from './ucp.ts';
@@ -96,7 +97,7 @@ function readLike(catalog: Json): { id?: string; picture?: Picture } | null {
   return null;
 }
 
-async function searchTool(db: D1Database, catalog: Json, meaning?: Meaning) {
+async function searchTool(db: D1Database, catalog: Json, now: number, schema: CatalogSchema, meaning?: Meaning) {
   const filters = readFilters(catalog);
   const query = typeof catalog.query === 'string' ? catalog.query.trim().slice(0, 300) : '';
   const hasFilter = isRecord(catalog.filters) && Object.keys(catalog.filters).some(name => SUPPORTED_FILTERS.has(name));
@@ -122,15 +123,15 @@ async function searchTool(db: D1Database, catalog: Json, meaning?: Meaning) {
     try {
       let vector: number[] | null = null;
       if (like?.id) {
-        const upid = await resolveUpid(db, like.id);
-        if (upid) { vector = await productVector(db, meaning, upid); exclude = [upid]; }
+        const upid = await resolveUpid(db, like.id, now);
+        if (upid) { vector = await productVector(db, meaning, upid, { now, schema }); exclude = [upid]; }
         if (!vector) messages.push(message('info', 'not_found', like.id));
       } else if (like?.picture) {
         vector = (await meaning.embed([{ ...(query ? { text: queryText(query) } : {}), picture: like.picture }]))[0] ?? null;
       } else {
         vector = (await meaning.embed([{ text: queryText(query) }]))[0] ?? null;
       }
-      if (vector) nearest = await nearestProducts(db, meaning, vector);
+      if (vector) nearest = await nearestProducts(db, meaning, vector, 100, { now, schema });
     } catch {
       messages.push(message('warning', 'meaning_search_unavailable', 'Answered by matching words only.'));
     }
@@ -147,7 +148,7 @@ async function searchTool(db: D1Database, catalog: Json, meaning?: Meaning) {
     query: like?.picture && nearest?.length ? undefined : query || undefined,
     available: filters.available, priceMin: filters.priceMin, priceMax: filters.priceMax,
     shops: filters.shops, categories: meaning?.categories ? filters.categories : undefined, exclude,
-    limit, offset: readCursor(pagination.cursor),
+    limit, offset: readCursor(pagination.cursor), now,
   }, nearest);
   return {
     ucp: envelope(SEARCH_CAPABILITY), products: found.products,
@@ -156,25 +157,25 @@ async function searchTool(db: D1Database, catalog: Json, meaning?: Meaning) {
   };
 }
 
-async function lookupTool(db: D1Database, catalog: Json) {
+async function lookupTool(db: D1Database, catalog: Json, now: number) {
   const ids = Array.isArray(catalog.ids) ? [...new Set(catalog.ids.filter((id): id is string => typeof id === 'string' && id.length <= 2000))] : [];
   if (!ids.length || ids.length > MAX_LOOKUP_IDS) {
     return { ucp: envelope(LOOKUP_CAPABILITY, 'error'), products: [], messages: [message('error', 'invalid_request', `Send 1 to ${MAX_LOOKUP_IDS} ids in catalog.ids.`)] };
   }
   const filters = readFilters(catalog);
   // Like Shopify, only what a shopper can buy now unless the agent asks for sold-out items too.
-  const found = await lookupCatalog(db, ids, filters);
+  const found = await lookupCatalog(db, ids, filters, now);
   const messages = [...filters.messages, ...found.notFound.map(id => message('info', 'not_found', id))];
   return { ucp: envelope(LOOKUP_CAPABILITY), products: found.products, ...(messages.length ? { messages } : {}) };
 }
 
-async function productTool(db: D1Database, catalog: Json, live?: LiveCheck) {
+async function productTool(db: D1Database, catalog: Json, now: number, live?: LiveCheck) {
   const id = typeof catalog.id === 'string' ? catalog.id : '';
   // A variant id or page address stands for its whole product: every variant is loaded, so the other
   // sizes and colours can be told apart from ones that do not exist.
   const find = async () => {
-    const upid = id ? await resolveUpid(db, id) : null;
-    return upid ? (await lookupCatalog(db, [upid], { available: false })).products[0] : undefined;
+    const upid = id ? await resolveUpid(db, id, now) : null;
+    return upid ? (await lookupCatalog(db, [upid], { available: false }, now)).products[0] : undefined;
   };
   let product = await find();
   if (product && live) {
@@ -228,11 +229,14 @@ export async function handleRpc(db: D1Database, body: unknown, meaning?: Meaning
   if (!catalog) return rpcError(id, -32602, 'arguments.catalog is required');
   if (!TOOLS.some(tool => tool.name === params.name)) return rpcError(id, -32602, 'Unknown tool');
   // Nothing older than the freshness limit is ever answered, even if the timer that re-reads stores has stopped.
-  await expireStale(db, options.now ?? Math.floor(Date.now() / 1000), meaning);
+  // Tombstones stay in D1 on 0005+ schemas so MCP reads never invoke remote vector deletion.
+  const now = options.now ?? Math.floor(Date.now() / 1000);
+  const schema = await probeCatalogSchema(db);
+  await expireStale(db, now, schema.hasIndexing ? undefined : meaning, schema);
   let structured: Json;
-  if (params.name === 'search_catalog') structured = await searchTool(db, catalog, meaning);
-  else if (params.name === 'lookup_catalog') structured = await lookupTool(db, catalog);
-  else structured = await productTool(db, catalog, options.live);
+  if (params.name === 'search_catalog') structured = await searchTool(db, catalog, now, schema, meaning);
+  else if (params.name === 'lookup_catalog') structured = await lookupTool(db, catalog, now);
+  else structured = await productTool(db, catalog, now, options.live);
   return rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(structured) }], structuredContent: structured });
 }
 

@@ -255,6 +255,7 @@ try {
   check('the failed read is recorded and does not count as fresh', store, { last_error: 'feed_status_503', age_still_counts_from_last_good_read: 1 });
   check('inside ten minutes the last good products stay', sellers((await search())[0]), ['Beta Goods 1999', 'Alpha Outfitters 2500']);
   await catalogDb.prepare("UPDATE catalog_store SET validated_at = validated_at - 301 WHERE site_id = 'site-alpha'").run();
+  await catalogDb.prepare("UPDATE catalog_store_seq SET backoff_until = MAX(0, backoff_until - 301) WHERE site_id = 'site-alpha'").run();
   check('ten minutes after its last good read, with no timed read in between, search leaves it out', sellers((await search())[0]), ['Beta Goods 1999']);
   check('the Alpha variant id an agent kept', await lookup(alphaVariant), []);
   await timer();
@@ -262,6 +263,7 @@ try {
 
   console.log('\n== 7. The timer itself stops ==');
   await catalogDb.prepare('UPDATE catalog_store SET validated_at = validated_at - 601').run();
+  await catalogDb.prepare('UPDATE catalog_store_seq SET backoff_until = MAX(0, backoff_until - 601)').run();
   check('nothing older than ten minutes is answered: search', (await search()).length, 0);
   check('lookup_catalog by the product id', await lookup(productId), []);
   check('get_product by the product id', await detail(productId), 'not_found');

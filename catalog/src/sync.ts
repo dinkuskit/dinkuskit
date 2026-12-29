@@ -11,6 +11,7 @@ import {
   type IndexStopReason,
   type Meaning,
   type OfferHashes,
+  type StoreIndexFailure,
 } from './meaning.ts';
 import { FRESH_SECONDS, probeCatalogSchema, REFRESH_SECONDS, type CatalogSchema } from './schema.ts';
 
@@ -631,6 +632,7 @@ export type CronRunSummary = {
   oldestTombstoneAgeSec: number | null;
   evictions: { delisted: number; stale: number };
   indexStopReason: IndexStopReason | 'no_meaning' | 'error';
+  indexFailedStores: StoreIndexFailure[];
   warnings: string[];
 };
 
@@ -748,22 +750,16 @@ export async function refreshCatalog(
     return rotKey(a.index) - rotKey(b.index);
   });
 
-  backedOff.sort((a, b) => {
-    if (a.failureCount !== b.failureCount) return a.failureCount - b.failureCount;
-    if (a.backoffUntil !== b.backoffUntil) return a.backoffUntil - b.backoffUntil;
-    return rotKey(a.index) - rotKey(b.index);
-  });
-
   const reserve = Math.min(dueProbes.length, probeReserveCap);
   const firstHealthyCount = healthy.length > 0 ? Math.min(healthy.length, Math.max(1, feedConcurrency - reserve)) : 0;
   // Tier 0 (healthy) + bounded Tier 1 (due recovery probes) admit first; remaining
-  // Tier 1 and Tier 2 (active backoff) trail strictly behind healthy stores.
+  // Tier 0 and Tier 1 follow. Stores with active unexpired backoff (now < backoffUntil)
+  // stay excluded from admission until backoff_until expires.
   const admitted: ScheduledEntry[] = [
     ...healthy.slice(0, firstHealthyCount),
     ...dueProbes.slice(0, reserve),
     ...healthy.slice(firstHealthyCount),
     ...dueProbes.slice(reserve),
-    ...backedOff,
   ];
 
   // Single-writer mutex serializing changed-feed D1 replacements across the bounded pool.
@@ -785,17 +781,15 @@ export async function refreshCatalog(
     if (error) d1BatchErrors += 1;
   };
 
+  const feedReservationBytes = FEED_MAX_BYTES;
+  let inFlightReservedBytes = 0;
   let retainedBytes = 0;
-  let inFlightReads = 0;
   const waiters: (() => void)[] = [];
+  const hasFeedCapacity = () => inFlightReservedBytes + retainedBytes + feedReservationBytes <= retainedBytesCap;
   const notifyWaiters = () => {
-    while (waiters.length && (retainedBytes < retainedBytesCap || inFlightReads === 0)) {
+    while (waiters.length && hasFeedCapacity()) {
       waiters.shift()!();
     }
-  };
-  const onBodyBytes = (delta: number) => {
-    retainedBytes = Math.max(0, retainedBytes + delta);
-    if (delta < 0) notifyWaiters();
   };
 
   const resultsByIndex = new Map<number, RefreshResult>();
@@ -804,23 +798,52 @@ export async function refreshCatalog(
   const workers = Array.from({ length: workerCount }, async () => {
     while (cursor < admitted.length) {
       if (nowMs() - startMs >= effectiveCutoffMs) break;
-      if (retainedBytes >= retainedBytesCap && inFlightReads > 0) {
+      if (!hasFeedCapacity()) {
         await new Promise<void>(resolve => waiters.push(resolve));
         continue;
       }
       if (cursor >= admitted.length || nowMs() - startMs >= effectiveCutoffMs) break;
       const entry = admitted[cursor++]!;
-      inFlightReads += 1;
+      let storeReserved = feedReservationBytes;
+      let storeRetained = 0;
+      inFlightReservedBytes += storeReserved;
+      const settleBodyBytes = (delta: number) => {
+        if (delta > 0) {
+          if (storeReserved > 0) {
+            inFlightReservedBytes = Math.max(0, inFlightReservedBytes - storeReserved);
+            storeReserved = 0;
+          }
+          storeRetained += delta;
+          retainedBytes += delta;
+          notifyWaiters();
+        } else if (delta < 0) {
+          const release = Math.min(storeRetained, -delta);
+          storeRetained -= release;
+          retainedBytes = Math.max(0, retainedBytes - release);
+          if (storeReserved > 0) {
+            inFlightReservedBytes = Math.max(0, inFlightReservedBytes - storeReserved);
+            storeReserved = 0;
+          }
+          notifyWaiters();
+        }
+      };
       try {
         const result = await refreshStore(db, entry.store, fetcher, now, feedTimeoutMs, {
           schema,
-          onBodyBytes,
+          onBodyBytes: settleBodyBytes,
           withWritePermit,
           onBatchMetrics,
         });
         resultsByIndex.set(entry.index, result);
       } finally {
-        inFlightReads -= 1;
+        if (storeReserved > 0) {
+          inFlightReservedBytes = Math.max(0, inFlightReservedBytes - storeReserved);
+          storeReserved = 0;
+        }
+        if (storeRetained > 0) {
+          retainedBytes = Math.max(0, retainedBytes - storeRetained);
+          storeRetained = 0;
+        }
         notifyWaiters();
       }
     }
@@ -838,6 +861,7 @@ export async function refreshCatalog(
   let tombstonesDrained = 0;
   let oldestTombstoneAgeSec: number | null = null;
   let indexStopReason: CronRunSummary['indexStopReason'] = meaning ? 'complete' : 'no_meaning';
+  let indexFailedStores: StoreIndexFailure[] = [];
 
   if (meaning) {
     if (schema.hasIndexing) {
@@ -864,6 +888,7 @@ export async function refreshCatalog(
         });
         offersIndexed = indexResult.indexed;
         indexStopReason = indexResult.stopReason;
+        indexFailedStores = indexResult.failedStores;
       } catch {
         indexStopReason = 'error';
       }
@@ -912,6 +937,10 @@ export async function refreshCatalog(
       }
     }
 
+    if (indexFailedStores.length > 0 && !warnings.includes('store_index_failure')) {
+      warnings.push('store_index_failure');
+    }
+
     let offersPending = 0;
     let oldestPendingAgeSec: number | null = null;
     let pendingImageRetries = 0;
@@ -953,6 +982,7 @@ export async function refreshCatalog(
       oldestTombstoneAgeSec,
       evictions: { delisted: delistedCount, stale: staleEvicted.length },
       indexStopReason,
+      indexFailedStores,
       warnings,
     });
   }

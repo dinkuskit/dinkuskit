@@ -129,8 +129,52 @@ export function retryBackoffSeconds(retryCount: number, random: () => number = M
 
 type PictureResult = { picture: Picture; bytes: number } | { retry: boolean };
 
+async function readBodyCapped(response: Response, maxBytes: number): Promise<Uint8Array | null> {
+  if (maxBytes <= 0) {
+    await response.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader && /^\d+$/.test(contentLengthHeader.trim()) && Number(contentLengthHeader.trim()) > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return bytes.length > 0 && bytes.length <= maxBytes ? bytes : null;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (total === 0) return null;
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 /** A usable picture, or whether another scheduled read might recover it. */
-async function fetchPicture(url: string, fetcher: typeof fetch): Promise<PictureResult> {
+async function fetchPicture(url: string, fetcher: typeof fetch, maxBytes = IMAGE_MAX_BYTES): Promise<PictureResult> {
+  if (maxBytes <= 0) return { retry: false };
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password || isReservedOrPrivateHostname(parsed.hostname)) {
@@ -144,8 +188,8 @@ async function fetchPicture(url: string, fetcher: typeof fetch): Promise<Picture
     if (!response.ok) return { retry: response.status === 408 || response.status === 429 || response.status >= 500 };
     const contentType = (response.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
     if (!IMAGE_TYPES.has(contentType)) return { retry: false };
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (!bytes.length || bytes.length > IMAGE_MAX_BYTES) return { retry: false };
+    const bytes = await readBodyCapped(response, maxBytes);
+    if (!bytes) return { retry: false };
     let binary = '';
     for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
     return { picture: { contentType, base64: btoa(binary) }, bytes: bytes.length };
@@ -281,11 +325,14 @@ export type BudgetedIndexOptions = {
   random?: () => number;
 };
 
+export type StoreIndexFailure = { siteId: string; error: string };
+
 export type BudgetedIndexResult = {
   indexed: number;
   embeddingsUsed: number;
   subrequestsUsed: number;
   stopReason: IndexStopReason;
+  failedStores: StoreIndexFailure[];
 };
 
 type CandidateStoreRow = {
@@ -388,6 +435,7 @@ export async function indexCatalogBudgeted(
   let embeddingsUsed = 0;
   let subrequestsUsed = 0;
   let stopReason: IndexStopReason = 'complete';
+  const failedStores: StoreIndexFailure[] = [];
 
   while (queue.length > 0) {
     if (nowMs() >= deadlineMs) { stopReason = 'time_budget'; break; }
@@ -461,19 +509,43 @@ export async function indexCatalogBudgeted(
             AND COALESCE(s.accepted_seq, 0) = ?
         ) AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), 0) = ?`;
       const storeFenceArgsAt = (ts: number) => [siteId, leaseToken, ts, storeState.accepted_seq, siteId, storeState.generation];
-      const renewLeaseIfNeeded = async () => {
+      let leaseLost = false;
+      let renewInFlight: Promise<boolean> | null = null;
+      const renewThreshold = Math.max(1, Math.floor(leaseSeconds / 2));
+      const renewLeaseIfNeeded = async (): Promise<boolean> => {
+        if (leaseLost) return false;
         const ts = currentNow();
-        if (leaseUntil - ts > Math.floor(leaseSeconds / 3)) return;
-        const renewedUntil = ts + leaseSeconds;
-        await db.prepare(
-          `UPDATE catalog_store SET index_lease_until = ?
-           WHERE site_id = ? AND index_lease_token = ? AND index_lease_until >= ?`,
-        ).bind(renewedUntil, siteId, leaseToken, ts).run();
-        const check = await db.prepare('SELECT index_lease_token, index_lease_until FROM catalog_store WHERE site_id = ?')
-          .bind(siteId).first<{ index_lease_token: string | null; index_lease_until: number }>();
-        if (check?.index_lease_token === leaseToken && check.index_lease_until >= renewedUntil) {
-          leaseUntil = check.index_lease_until;
+        if (ts > leaseUntil) {
+          leaseLost = true;
+          return false;
         }
+        if (leaseUntil - ts > renewThreshold) return true;
+        if (renewInFlight) return renewInFlight;
+        renewInFlight = (async () => {
+          try {
+            const renewTs = currentNow();
+            if (renewTs > leaseUntil) {
+              leaseLost = true;
+              return false;
+            }
+            const renewedUntil = renewTs + leaseSeconds;
+            await db.prepare(
+              `UPDATE catalog_store SET index_lease_until = ?
+               WHERE site_id = ? AND index_lease_token = ? AND index_lease_until >= ?`,
+            ).bind(renewedUntil, siteId, leaseToken, renewTs).run();
+            const check = await db.prepare('SELECT index_lease_token, index_lease_until FROM catalog_store WHERE site_id = ?')
+              .bind(siteId).first<{ index_lease_token: string | null; index_lease_until: number }>();
+            if (check?.index_lease_token === leaseToken && check.index_lease_until >= renewedUntil) {
+              leaseUntil = check.index_lease_until;
+              return true;
+            }
+            leaseLost = true;
+            return false;
+          } finally {
+            renewInFlight = null;
+          }
+        })();
+        return renewInFlight;
       };
 
       // Handle any legacy pre-0005 rows whose hashes were null without re-embedding when already matching.
@@ -526,8 +598,25 @@ export async function indexCatalogBudgeted(
       let sliceProgress = backfillStatements.length > 0;
       if (workQueue.length > 0) {
         const maxEmbeds = Math.max(0, embeddingBudget - embeddingsUsed);
-        // Fetch images with bounded concurrency and retained-byte cap.
+        // Fetch images with bounded concurrency, pre-reserved byte cap, and in-loop lease renewal.
+        const effectiveImageBytesCap = Math.max(0, imageBytesCap);
+        const perImageMaxBytes = Math.min(IMAGE_MAX_BYTES, effectiveImageBytesCap);
+        let reservedImageBytes = 0;
         let retainedImageBytes = 0;
+        let inFlightImageFetches = 0;
+        let imageCapReached = false;
+        const imageWaiters: (() => void)[] = [];
+        const notifyImageWaiters = () => {
+          while (imageWaiters.length) imageWaiters.shift()!();
+        };
+        const isAllowedImageUrl = (url: string): boolean => {
+          try {
+            const parsed = new URL(url);
+            return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !isReservedOrPrivateHostname(parsed.hostname);
+          } catch {
+            return false;
+          }
+        };
         type FetchedWork = PreparedWork & {
           picture: Picture | null;
           embeddedHash: string;
@@ -539,41 +628,70 @@ export async function indexCatalogBudgeted(
         const fetchedItems: FetchedWork[] = [];
         let workIdx = 0;
         const imageWorkers = Array.from({ length: Math.min(imageConcurrency, workQueue.length) }, async () => {
-          while (workIdx < workQueue.length) {
+          while (true) {
+            if (leaseLost || imageCapReached) break;
             if (nowMs() >= deadlineMs) { stopReason = 'time_budget'; break; }
             if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; break; }
-            if (retainedImageBytes >= imageBytesCap) break;
+            if (workIdx >= workQueue.length) break;
+            if (!(await renewLeaseIfNeeded())) { notifyImageWaiters(); break; }
+            if (leaseLost || imageCapReached || workIdx >= workQueue.length) break;
+            if (nowMs() >= deadlineMs) { stopReason = 'time_budget'; break; }
+            if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; break; }
+
+            const peek = workQueue[workIdx]!;
+            const fetchNow = currentNow();
+            const preservedBackoff = Boolean(
+              peek.isImmediate && peek.image && peek.row.failed_image_url === peek.image
+              && peek.row.next_retry_at !== null && fetchNow < peek.row.next_retry_at,
+            );
+            const allowedHost = Boolean(peek.image && !preservedBackoff && isAllowedImageUrl(peek.image));
+
+            if (allowedHost) {
+              if (perImageMaxBytes <= 0 || retainedImageBytes + perImageMaxBytes > effectiveImageBytesCap) {
+                imageCapReached = true;
+                notifyImageWaiters();
+                break;
+              }
+              if (reservedImageBytes + retainedImageBytes + perImageMaxBytes > effectiveImageBytesCap) {
+                if (inFlightImageFetches > 0) {
+                  await new Promise<void>(resolve => imageWaiters.push(resolve));
+                  continue;
+                }
+                imageCapReached = true;
+                notifyImageWaiters();
+                break;
+              }
+            }
+
             const idx = workIdx++;
             const item = workQueue[idx]!;
-            const fetchNow = currentNow();
             const existingRetryCount = item.row.retry_count ?? 0;
             let pictureResult: PictureResult | null = null;
             if (item.image) {
-              if (item.isImmediate && item.row.failed_image_url === item.image && item.row.next_retry_at !== null && fetchNow < item.row.next_retry_at) {
+              if (preservedBackoff) {
                 pictureResult = { retry: true };
+              } else if (!allowedHost) {
+                pictureResult = { retry: false };
               } else {
-                let allowedHost = false;
+                subrequestsUsed += 1;
+                const reservation = perImageMaxBytes;
+                reservedImageBytes += reservation;
+                inFlightImageFetches += 1;
                 try {
-                  const parsed = new URL(item.image);
-                  allowedHost = parsed.protocol === 'https:' && !parsed.username && !parsed.password && !isReservedOrPrivateHostname(parsed.hostname);
-                } catch {
-                  allowedHost = false;
+                  pictureResult = await fetchPicture(item.image, fetcher, perImageMaxBytes);
+                } finally {
+                  reservedImageBytes = Math.max(0, reservedImageBytes - reservation);
+                  inFlightImageFetches -= 1;
+                  if (pictureResult && 'picture' in pictureResult) retainedImageBytes += pictureResult.bytes;
+                  notifyImageWaiters();
                 }
-                if (allowedHost) {
-                  if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; break; }
-                  subrequestsUsed += 1;
-                }
-                pictureResult = await fetchPicture(item.image, fetcher);
-                if ('picture' in pictureResult) retainedImageBytes += pictureResult.bytes;
+                if (!(await renewLeaseIfNeeded())) { notifyImageWaiters(); break; }
               }
             }
+            if (leaseLost) break;
             const picture = pictureResult && 'picture' in pictureResult ? pictureResult.picture : null;
             const transientFailure = Boolean(pictureResult && 'retry' in pictureResult && pictureResult.retry);
             const embeddedHash = picture ? item.fullHash : item.textHash;
-            const preservedBackoff = Boolean(
-              item.isImmediate && item.image && item.row.failed_image_url === item.image
-              && item.row.next_retry_at !== null && fetchNow < item.row.next_retry_at,
-            );
             let nextRetryCount = 0;
             let nextRetryAt: number | null = null;
             let failedImageUrl: string | null = null;
@@ -596,253 +714,266 @@ export async function indexCatalogBudgeted(
         });
         await Promise.all(imageWorkers);
 
-        // Order immediate items before retries, honoring embedding budget.
-        fetchedItems.sort((a, b) => Number(b.isImmediate) - Number(a.isImmediate) || a.row.offer_id.localeCompare(b.row.offer_id));
-        const retryStateUpdates: FetchedWork[] = [];
-        const toEmbed: FetchedWork[] = [];
-        for (const item of fetchedItems) {
-          if (!item.needsEmbed) {
-            retryStateUpdates.push(item);
-          } else if (toEmbed.length < maxEmbeds) {
-            toEmbed.push(item);
-          } else {
-            stopReason = 'embedding_budget';
-          }
-        }
-
-        if (retryStateUpdates.length) {
-          const ts = currentNow();
-          const fenceArgs = storeFenceArgsAt(ts);
-          const stmts: D1PreparedStatement[] = [];
-          for (const item of retryStateUpdates) {
-            stmts.push(
-              db.prepare(
-                `INSERT INTO catalog_vector_tombstone (vector_id, site_id, reason, created_at, not_before, reconcile_until)
-                 SELECT staged_vector_id, ?, 'abandoned_stage', ?, ?, ?
-                 FROM catalog_vector
-                 WHERE offer_id = ? AND staged_vector_id IS NOT NULL AND ${storeFenceWhere}
-                 ON CONFLICT(vector_id) DO UPDATE SET
-                   reconcile_until = MAX(catalog_vector_tombstone.reconcile_until, excluded.reconcile_until),
-                   first_deleted_at = NULL`,
-              ).bind(siteId, ts, ts, ts + TOMBSTONE_RECONCILE_WINDOW_S, item.row.offer_id, ...fenceArgs),
-              db.prepare(
-                `UPDATE catalog_vector
-                 SET attempted_full_hash = ?, failed_image_url = ?, retry_count = ?, next_retry_at = ?,
-                     staged_vector_id = NULL, staged_lease_token = NULL, staged_at = NULL
-                 WHERE offer_id = ? AND ${storeFenceWhere}`,
-              ).bind(item.fullHash, item.failedImageUrl, item.nextRetryCount, item.nextRetryAt, item.row.offer_id, ...fenceArgs),
-              db.prepare(`UPDATE catalog_offer SET pending_since = NULL WHERE offer_id = ? AND full_hash = ? AND ${storeFenceWhere}`)
-                .bind(item.row.offer_id, item.fullHash, ...fenceArgs),
-            );
-          }
-          await db.batch(stmts);
-          const updatedCheck = await db.prepare(
-            `SELECT offer_id, attempted_full_hash FROM catalog_vector WHERE offer_id IN (SELECT value FROM json_each(?))`,
-          ).bind(JSON.stringify(retryStateUpdates.map(item => item.row.offer_id)))
-            .all<{ offer_id: string; attempted_full_hash: string | null }>();
-          const updatedMap = new Map((updatedCheck.results ?? []).map(row => [row.offer_id, row.attempted_full_hash]));
-          for (const item of retryStateUpdates) {
-            if (updatedMap.get(item.row.offer_id) === item.fullHash) {
-              sliceProgress = true;
-              if (item.isImmediate) processedImmediateIds.add(item.row.offer_id);
+        if (!leaseLost) {
+          // Order immediate items before retries, honoring embedding budget.
+          fetchedItems.sort((a, b) => Number(b.isImmediate) - Number(a.isImmediate) || a.row.offer_id.localeCompare(b.row.offer_id));
+          const retryStateUpdates: FetchedWork[] = [];
+          const toEmbed: FetchedWork[] = [];
+          for (const item of fetchedItems) {
+            if (!item.needsEmbed) {
+              retryStateUpdates.push(item);
+            } else if (toEmbed.length < maxEmbeds) {
+              toEmbed.push(item);
+            } else {
+              stopReason = 'embedding_budget';
             }
           }
-        }
 
-        if (toEmbed.length > 0 && nowMs() < deadlineMs && subrequestsUsed < subrequestBudget) {
-          for (let start = 0; start < toEmbed.length; start += VECTOR_BATCH) {
-            if (nowMs() >= deadlineMs) { stopReason = 'time_budget'; break; }
-            if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; break; }
-            if (embeddingsUsed >= embeddingBudget) { stopReason = 'embedding_budget'; break; }
-
-            const slice = toEmbed.slice(start, start + Math.min(VECTOR_BATCH, embeddingBudget - embeddingsUsed));
-            if (!slice.length) break;
-
-            await renewLeaseIfNeeded();
-            const stageNow = currentNow();
-            const stageFenceArgs = storeFenceArgsAt(stageNow);
-            const staged = await Promise.all(slice.map(async item => ({
-              item,
-              stagedId: await stagedVectorId(siteId, item.row.offer_id, storeState.generation, storeState.accepted_seq, crypto.randomUUID()),
-            })));
-
-            // Stage in D1 before calling Workers AI or Vectorize, tombstoning any prior unpublished staged ID.
-            const stageStatements: D1PreparedStatement[] = [];
-            for (const entry of staged) {
-              const offerFence = `${storeFenceWhere} AND EXISTS (SELECT 1 FROM catalog_offer o WHERE o.offer_id = ? AND o.full_hash = ?)`;
-              const offerFenceArgs = [...stageFenceArgs, entry.item.row.offer_id, entry.item.fullHash];
-              stageStatements.push(
+          if (retryStateUpdates.length) {
+            const ts = currentNow();
+            const fenceArgs = storeFenceArgsAt(ts);
+            const stmts: D1PreparedStatement[] = [];
+            for (const item of retryStateUpdates) {
+              stmts.push(
                 db.prepare(
                   `INSERT INTO catalog_vector_tombstone (vector_id, site_id, reason, created_at, not_before, reconcile_until)
-                   SELECT staged_vector_id, ?, 'stale_stage', ?, ?, ?
+                   SELECT staged_vector_id, ?, 'abandoned_stage', ?, ?, ?
                    FROM catalog_vector
-                   WHERE offer_id = ? AND staged_vector_id IS NOT NULL AND ${offerFence}
+                   WHERE offer_id = ? AND staged_vector_id IS NOT NULL AND ${storeFenceWhere}
                    ON CONFLICT(vector_id) DO UPDATE SET
                      reconcile_until = MAX(catalog_vector_tombstone.reconcile_until, excluded.reconcile_until),
                      first_deleted_at = NULL`,
-                ).bind(siteId, stageNow, stageNow, stageNow + TOMBSTONE_RECONCILE_WINDOW_S, entry.item.row.offer_id, ...offerFenceArgs),
-                db.prepare(
-                  `INSERT INTO catalog_vector (offer_id, site_id, vector_id, content_hash, staged_vector_id, staged_lease_token, staged_at)
-                   SELECT ?, ?, ?, '', ?, ?, ? WHERE ${offerFence}
-                   ON CONFLICT(offer_id) DO UPDATE SET
-                     site_id = excluded.site_id,
-                     staged_vector_id = excluded.staged_vector_id,
-                     staged_lease_token = excluded.staged_lease_token,
-                     staged_at = excluded.staged_at
-                   WHERE ${offerFence}`,
-                ).bind(
-                  entry.item.row.offer_id, siteId, `pending:${entry.stagedId}`, entry.stagedId, leaseToken, stageNow,
-                  ...offerFenceArgs, ...offerFenceArgs,
-                ),
-              );
-            }
-            await db.batch(stageStatements);
-
-            const stagedCheck = await db.prepare(
-              `SELECT offer_id, vector_id, staged_vector_id, staged_lease_token
-               FROM catalog_vector
-               WHERE offer_id IN (SELECT value FROM json_each(?))`,
-            ).bind(JSON.stringify(staged.map(entry => entry.item.row.offer_id)))
-              .all<{ offer_id: string; vector_id: string; staged_vector_id: string | null; staged_lease_token: string | null }>();
-            const stagedMap = new Map((stagedCheck.results ?? []).map(row => [row.offer_id, row]));
-            const ready = staged.filter(entry => {
-              const current = stagedMap.get(entry.item.row.offer_id);
-              return current?.staged_vector_id === entry.stagedId && current?.staged_lease_token === leaseToken;
-            });
-            if (!ready.length) break;
-
-            const vectors = await meaning.embed(ready.map(entry => ({
-              text: entry.item.text,
-              ...(entry.item.picture ? { picture: entry.item.picture } : {}),
-            })));
-            embeddingsUsed += ready.length;
-            subrequestsUsed += 1;
-
-            const categories = await mapBounded(
-              ready.map((_, idx) => idx),
-              categoryConcurrency,
-              async idx => {
-                if (!meaning.categories || subrequestsUsed >= subrequestBudget) return null;
-                subrequestsUsed += 1;
-                const top = (await meaning.categories.query(vectors[idx]!, { topK: 1, returnMetadata: 'all' })).matches[0];
-                const name = typeof top?.metadata?.name === 'string' ? top.metadata.name : '';
-                return top && name ? { id: top.id, name } : null;
-              },
-            );
-
-            await meaning.products.upsert(ready.map((entry, idx) => ({
-              id: entry.stagedId,
-              values: vectors[idx]!,
-              metadata: { site_id: siteId, hash: entry.item.embeddedHash },
-            })));
-            subrequestsUsed += 1;
-
-            if (options.beforePublish) await options.beforePublish(siteId);
-
-            // Atomic conditional publication fenced on live lease, generation, accepted_seq, offer hash, and staged attempt.
-            const publishNow = currentNow();
-            const publishFenceArgs = storeFenceArgsAt(publishNow);
-            const publishStatements: D1PreparedStatement[] = [];
-            for (const [idx, entry] of ready.entries()) {
-              const category = categories[idx] ?? null;
-              const publishFence = `${storeFenceWhere}
-                AND EXISTS (SELECT 1 FROM catalog_offer o WHERE o.offer_id = ? AND o.full_hash = ?)
-                AND staged_vector_id = ? AND staged_lease_token = ?`;
-              const publishArgs = [...publishFenceArgs, entry.item.row.offer_id, entry.item.fullHash, entry.stagedId, leaseToken];
-
-              publishStatements.push(
-                db.prepare(
-                  `INSERT INTO catalog_vector_tombstone (vector_id, site_id, reason, created_at, not_before, reconcile_until)
-                   SELECT vector_id, ?, 'superseded', ?, ?, ?
-                   FROM catalog_vector
-                   WHERE offer_id = ? AND vector_id != ? AND vector_id NOT LIKE 'pending:%' AND ${publishFence}
-                   ON CONFLICT(vector_id) DO UPDATE SET
-                     reconcile_until = MAX(catalog_vector_tombstone.reconcile_until, excluded.reconcile_until),
-                     first_deleted_at = NULL`,
-                ).bind(siteId, publishNow, publishNow, publishNow, entry.item.row.offer_id, entry.stagedId, ...publishArgs),
+                ).bind(siteId, ts, ts, ts + TOMBSTONE_RECONCILE_WINDOW_S, item.row.offer_id, ...fenceArgs),
                 db.prepare(
                   `UPDATE catalog_vector
-                   SET site_id = ?, vector_id = ?, content_hash = ?,
-                       category_id = ?, category_name = ?,
-                       staged_vector_id = NULL, staged_lease_token = NULL, staged_at = NULL,
-                       attempted_full_hash = ?, failed_image_url = ?, retry_count = ?, next_retry_at = ?
-                   WHERE offer_id = ? AND ${publishFence}`,
-                ).bind(
-                  siteId, entry.stagedId, entry.item.embeddedHash,
-                  category?.id ?? null, category?.name ?? null,
-                  entry.item.fullHash, entry.item.failedImageUrl, entry.item.nextRetryCount, entry.item.nextRetryAt,
-                  entry.item.row.offer_id, ...publishArgs,
-                ),
-                db.prepare(
-                  `UPDATE catalog_offer SET pending_since = NULL
-                   WHERE offer_id = ? AND full_hash = ?
-                     AND EXISTS (SELECT 1 FROM catalog_vector v WHERE v.offer_id = ? AND v.vector_id = ?)
-                     AND ${storeFenceWhere}`,
-                ).bind(entry.item.row.offer_id, entry.item.fullHash, entry.item.row.offer_id, entry.stagedId, ...publishFenceArgs),
+                   SET attempted_full_hash = ?, failed_image_url = ?, retry_count = ?, next_retry_at = ?,
+                       staged_vector_id = NULL, staged_lease_token = NULL, staged_at = NULL
+                   WHERE offer_id = ? AND ${storeFenceWhere}`,
+                ).bind(item.fullHash, item.failedImageUrl, item.nextRetryCount, item.nextRetryAt, item.row.offer_id, ...fenceArgs),
+                db.prepare(`UPDATE catalog_offer SET pending_since = NULL WHERE offer_id = ? AND full_hash = ? AND ${storeFenceWhere}`)
+                  .bind(item.row.offer_id, item.fullHash, ...fenceArgs),
               );
             }
-            await db.batch(publishStatements);
-
-            // Verify publication; tombstone any staged IDs fenced out by a concurrent revision, expired lease, or takeover.
-            const publishedCheck = await db.prepare(
-              'SELECT offer_id, vector_id FROM catalog_vector WHERE offer_id IN (SELECT value FROM json_each(?))',
-            ).bind(JSON.stringify(ready.map(entry => entry.item.row.offer_id)))
-              .all<{ offer_id: string; vector_id: string }>();
-            const publishedMap = new Map((publishedCheck.results ?? []).map(row => [row.offer_id, row.vector_id]));
-            const orphanedStaged: string[] = [];
-            for (const entry of ready) {
-              if (publishedMap.get(entry.item.row.offer_id) === entry.stagedId) {
-                indexed += 1;
+            await db.batch(stmts);
+            const updatedCheck = await db.prepare(
+              `SELECT offer_id, attempted_full_hash FROM catalog_vector WHERE offer_id IN (SELECT value FROM json_each(?))`,
+            ).bind(JSON.stringify(retryStateUpdates.map(item => item.row.offer_id)))
+              .all<{ offer_id: string; attempted_full_hash: string | null }>();
+            const updatedMap = new Map((updatedCheck.results ?? []).map(row => [row.offer_id, row.attempted_full_hash]));
+            for (const item of retryStateUpdates) {
+              if (updatedMap.get(item.row.offer_id) === item.fullHash) {
                 sliceProgress = true;
-                if (entry.item.isImmediate) processedImmediateIds.add(entry.item.row.offer_id);
-              } else {
-                orphanedStaged.push(entry.stagedId);
+                if (item.isImmediate) processedImmediateIds.add(item.row.offer_id);
               }
             }
-            if (orphanedStaged.length) {
-              const tombNow = currentNow();
-              await db.batch(orphanedStaged.map(id => db.prepare(
-                `INSERT INTO catalog_vector_tombstone (vector_id, site_id, reason, created_at, not_before, reconcile_until)
-                 VALUES (?, ?, 'fenced_stage', ?, ?, ?)
-                 ON CONFLICT(vector_id) DO UPDATE SET
-                   reconcile_until = MAX(catalog_vector_tombstone.reconcile_until, excluded.reconcile_until),
-                   first_deleted_at = NULL`,
-              ).bind(id, siteId, tombNow, tombNow, tombNow + TOMBSTONE_RECONCILE_WINDOW_S)));
+          }
+
+          if (toEmbed.length > 0 && nowMs() < deadlineMs && subrequestsUsed < subrequestBudget) {
+            for (let start = 0; start < toEmbed.length; start += VECTOR_BATCH) {
+              if (nowMs() >= deadlineMs) { stopReason = 'time_budget'; break; }
+              if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; break; }
+              if (embeddingsUsed >= embeddingBudget) { stopReason = 'embedding_budget'; break; }
+
+              const slice = toEmbed.slice(start, start + Math.min(VECTOR_BATCH, embeddingBudget - embeddingsUsed));
+              if (!slice.length) break;
+
+              if (!(await renewLeaseIfNeeded())) break;
+              const stageNow = currentNow();
+              const stageFenceArgs = storeFenceArgsAt(stageNow);
+              const staged = await Promise.all(slice.map(async item => ({
+                item,
+                stagedId: await stagedVectorId(siteId, item.row.offer_id, storeState.generation, storeState.accepted_seq, crypto.randomUUID()),
+              })));
+
+              // Stage in D1 before calling Workers AI or Vectorize, tombstoning any prior unpublished staged ID.
+              const stageStatements: D1PreparedStatement[] = [];
+              for (const entry of staged) {
+                const offerFence = `${storeFenceWhere} AND EXISTS (SELECT 1 FROM catalog_offer o WHERE o.offer_id = ? AND o.full_hash = ?)`;
+                const offerFenceArgs = [...stageFenceArgs, entry.item.row.offer_id, entry.item.fullHash];
+                stageStatements.push(
+                  db.prepare(
+                    `INSERT INTO catalog_vector_tombstone (vector_id, site_id, reason, created_at, not_before, reconcile_until)
+                     SELECT staged_vector_id, ?, 'stale_stage', ?, ?, ?
+                     FROM catalog_vector
+                     WHERE offer_id = ? AND staged_vector_id IS NOT NULL AND ${offerFence}
+                     ON CONFLICT(vector_id) DO UPDATE SET
+                       reconcile_until = MAX(catalog_vector_tombstone.reconcile_until, excluded.reconcile_until),
+                       first_deleted_at = NULL`,
+                  ).bind(siteId, stageNow, stageNow, stageNow + TOMBSTONE_RECONCILE_WINDOW_S, entry.item.row.offer_id, ...offerFenceArgs),
+                  db.prepare(
+                    `INSERT INTO catalog_vector (offer_id, site_id, vector_id, content_hash, staged_vector_id, staged_lease_token, staged_at)
+                     SELECT ?, ?, ?, '', ?, ?, ? WHERE ${offerFence}
+                     ON CONFLICT(offer_id) DO UPDATE SET
+                       site_id = excluded.site_id,
+                       staged_vector_id = excluded.staged_vector_id,
+                       staged_lease_token = excluded.staged_lease_token,
+                       staged_at = excluded.staged_at
+                     WHERE ${offerFence}`,
+                  ).bind(
+                    entry.item.row.offer_id, siteId, `pending:${entry.stagedId}`, entry.stagedId, leaseToken, stageNow,
+                    ...offerFenceArgs, ...offerFenceArgs,
+                  ),
+                );
+              }
+              await db.batch(stageStatements);
+
+              const stagedCheck = await db.prepare(
+                `SELECT offer_id, vector_id, staged_vector_id, staged_lease_token
+                 FROM catalog_vector
+                 WHERE offer_id IN (SELECT value FROM json_each(?))`,
+              ).bind(JSON.stringify(staged.map(entry => entry.item.row.offer_id)))
+                .all<{ offer_id: string; vector_id: string; staged_vector_id: string | null; staged_lease_token: string | null }>();
+              const stagedMap = new Map((stagedCheck.results ?? []).map(row => [row.offer_id, row]));
+              const ready = staged.filter(entry => {
+                const current = stagedMap.get(entry.item.row.offer_id);
+                return current?.staged_vector_id === entry.stagedId && current?.staged_lease_token === leaseToken;
+              });
+              if (!ready.length) break;
+
+              subrequestsUsed += 1;
+              const vectors = await meaning.embed(ready.map(entry => ({
+                text: entry.item.text,
+                ...(entry.item.picture ? { picture: entry.item.picture } : {}),
+              })));
+              embeddingsUsed += ready.length;
+
+              const categories = await mapBounded(
+                ready.map((_, idx) => idx),
+                categoryConcurrency,
+                async idx => {
+                  if (!meaning.categories || subrequestsUsed >= subrequestBudget) return null;
+                  subrequestsUsed += 1;
+                  const top = (await meaning.categories.query(vectors[idx]!, { topK: 1, returnMetadata: 'all' })).matches[0];
+                  const name = typeof top?.metadata?.name === 'string' ? top.metadata.name : '';
+                  return top && name ? { id: top.id, name } : null;
+                },
+              );
+
+              subrequestsUsed += 1;
+              await meaning.products.upsert(ready.map((entry, idx) => ({
+                id: entry.stagedId,
+                values: vectors[idx]!,
+                metadata: { site_id: siteId, hash: entry.item.embeddedHash },
+              })));
+
+              if (options.beforePublish) await options.beforePublish(siteId);
+
+              // Atomic conditional publication fenced on live lease, generation, accepted_seq, offer hash, and staged attempt.
+              const publishNow = currentNow();
+              const publishFenceArgs = storeFenceArgsAt(publishNow);
+              const publishStatements: D1PreparedStatement[] = [];
+              for (const [idx, entry] of ready.entries()) {
+                const category = categories[idx] ?? null;
+                const publishFence = `${storeFenceWhere}
+                  AND EXISTS (SELECT 1 FROM catalog_offer o WHERE o.offer_id = ? AND o.full_hash = ?)
+                  AND staged_vector_id = ? AND staged_lease_token = ?`;
+                const publishArgs = [...publishFenceArgs, entry.item.row.offer_id, entry.item.fullHash, entry.stagedId, leaseToken];
+
+                publishStatements.push(
+                  db.prepare(
+                    `INSERT INTO catalog_vector_tombstone (vector_id, site_id, reason, created_at, not_before, reconcile_until)
+                     SELECT vector_id, ?, 'superseded', ?, ?, ?
+                     FROM catalog_vector
+                     WHERE offer_id = ? AND vector_id != ? AND vector_id NOT LIKE 'pending:%' AND ${publishFence}
+                     ON CONFLICT(vector_id) DO UPDATE SET
+                       reconcile_until = MAX(catalog_vector_tombstone.reconcile_until, excluded.reconcile_until),
+                       first_deleted_at = NULL`,
+                  ).bind(siteId, publishNow, publishNow, publishNow, entry.item.row.offer_id, entry.stagedId, ...publishArgs),
+                  db.prepare(
+                    `UPDATE catalog_vector
+                     SET site_id = ?, vector_id = ?, content_hash = ?,
+                         category_id = ?, category_name = ?,
+                         staged_vector_id = NULL, staged_lease_token = NULL, staged_at = NULL,
+                         attempted_full_hash = ?, failed_image_url = ?, retry_count = ?, next_retry_at = ?
+                     WHERE offer_id = ? AND ${publishFence}`,
+                  ).bind(
+                    siteId, entry.stagedId, entry.item.embeddedHash,
+                    category?.id ?? null, category?.name ?? null,
+                    entry.item.fullHash, entry.item.failedImageUrl, entry.item.nextRetryCount, entry.item.nextRetryAt,
+                    entry.item.row.offer_id, ...publishArgs,
+                  ),
+                  db.prepare(
+                    `UPDATE catalog_offer SET pending_since = NULL
+                     WHERE offer_id = ? AND full_hash = ?
+                       AND EXISTS (SELECT 1 FROM catalog_vector v WHERE v.offer_id = ? AND v.vector_id = ?)
+                       AND ${storeFenceWhere}`,
+                  ).bind(entry.item.row.offer_id, entry.item.fullHash, entry.item.row.offer_id, entry.stagedId, ...publishFenceArgs),
+                );
+              }
+              await db.batch(publishStatements);
+
+              // Verify publication; tombstone any staged IDs fenced out by a concurrent revision, expired lease, or takeover.
+              const publishedCheck = await db.prepare(
+                'SELECT offer_id, vector_id FROM catalog_vector WHERE offer_id IN (SELECT value FROM json_each(?))',
+              ).bind(JSON.stringify(ready.map(entry => entry.item.row.offer_id)))
+                .all<{ offer_id: string; vector_id: string }>();
+              const publishedMap = new Map((publishedCheck.results ?? []).map(row => [row.offer_id, row.vector_id]));
+              const orphanedStaged: string[] = [];
+              for (const entry of ready) {
+                if (publishedMap.get(entry.item.row.offer_id) === entry.stagedId) {
+                  indexed += 1;
+                  sliceProgress = true;
+                  if (entry.item.isImmediate) processedImmediateIds.add(entry.item.row.offer_id);
+                } else {
+                  orphanedStaged.push(entry.stagedId);
+                }
+              }
+              if (orphanedStaged.length) {
+                const tombNow = currentNow();
+                await db.batch(orphanedStaged.map(id => db.prepare(
+                  `INSERT INTO catalog_vector_tombstone (vector_id, site_id, reason, created_at, not_before, reconcile_until)
+                   VALUES (?, ?, 'fenced_stage', ?, ?, ?)
+                   ON CONFLICT(vector_id) DO UPDATE SET
+                     reconcile_until = MAX(catalog_vector_tombstone.reconcile_until, excluded.reconcile_until),
+                     first_deleted_at = NULL`,
+                ).bind(id, siteId, tombNow, tombNow, tombNow + TOMBSTONE_RECONCILE_WINDOW_S)));
+              }
             }
           }
         }
       }
 
-      // Advance the rotating cursor only up to the furthest contiguous processed immediate offer.
-      let lastImmediate = storeState.index_cursor;
-      for (const row of immediateRows) {
-        if (!processedImmediateIds.has(row.offer_id)) break;
-        lastImmediate = row.offer_id;
-      }
-      const remaining = await db.prepare(
-        `SELECT 1 AS has_more FROM catalog_offer o
-         LEFT JOIN catalog_vector v ON v.offer_id = o.offer_id
-         WHERE o.site_id = ? AND ${IMMEDIATE_PENDING_SQL}
-         LIMIT 1`,
-      ).bind(siteId).first<{ has_more: number }>();
+      if (!leaseLost) {
+        // Advance the rotating cursor only up to the furthest contiguous processed immediate offer.
+        let lastImmediate = storeState.index_cursor;
+        for (const row of immediateRows) {
+          if (!processedImmediateIds.has(row.offer_id)) break;
+          lastImmediate = row.offer_id;
+        }
+        const remaining = await db.prepare(
+          `SELECT 1 AS has_more FROM catalog_offer o
+           LEFT JOIN catalog_vector v ON v.offer_id = o.offer_id
+           WHERE o.site_id = ? AND ${IMMEDIATE_PENDING_SQL}
+           LIMIT 1`,
+        ).bind(siteId).first<{ has_more: number }>();
 
-      const clearDirty = !remaining?.has_more;
-      const finalNow = currentNow();
+        const clearDirty = !remaining?.has_more;
+        const finalNow = currentNow();
+        await db.prepare(
+          `UPDATE catalog_store
+           SET last_indexed_at = ?,
+               index_cursor = ?,
+               index_dirty = CASE WHEN ? THEN 0 ELSE index_dirty END
+           WHERE site_id = ? AND index_lease_token = ? AND index_lease_until >= ? AND COALESCE(accepted_seq, 0) = ?
+             AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), 0) = ?`,
+        ).bind(
+          finalNow, lastImmediate, clearDirty ? 1 : 0,
+          siteId, leaseToken, finalNow, storeState.accepted_seq, siteId, storeState.generation,
+        ).run();
+
+        if (!clearDirty && sliceProgress && stopReason === 'complete') {
+          queue.push({ ...candidate, last_indexed_at: finalNow, index_cursor: lastImmediate });
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      failedStores.push({ siteId, error: message });
+      const failNow = currentNow();
       await db.prepare(
         `UPDATE catalog_store
-         SET last_indexed_at = ?,
-             index_cursor = ?,
-             index_dirty = CASE WHEN ? THEN 0 ELSE index_dirty END
-         WHERE site_id = ? AND index_lease_token = ? AND index_lease_until >= ? AND COALESCE(accepted_seq, 0) = ?
-           AND COALESCE((SELECT generation FROM catalog_store_seq WHERE site_id = ?), 0) = ?`,
-      ).bind(
-        finalNow, lastImmediate, clearDirty ? 1 : 0,
-        siteId, leaseToken, finalNow, storeState.accepted_seq, siteId, storeState.generation,
-      ).run();
-
-      if (!clearDirty && sliceProgress && stopReason === 'complete') {
-        queue.push({ ...candidate, last_indexed_at: finalNow, index_cursor: lastImmediate });
-      }
+         SET last_indexed_at = ?, index_dirty = 1
+         WHERE site_id = ? AND index_lease_token = ?`,
+      ).bind(failNow, siteId, leaseToken).run().catch(() => undefined);
     } finally {
       await db.prepare(
         'UPDATE catalog_store SET index_lease_token = NULL, index_lease_until = 0 WHERE site_id = ? AND index_lease_token = ?',
@@ -850,7 +981,7 @@ export async function indexCatalogBudgeted(
     }
   }
 
-  return { indexed, embeddingsUsed, subrequestsUsed, stopReason };
+  return { indexed, embeddingsUsed, subrequestsUsed, stopReason, failedStores };
 }
 
 /**

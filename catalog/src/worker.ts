@@ -113,7 +113,12 @@ export default {
       onSummary(summary) {
         console.log(JSON.stringify({ event: 'catalog_cron_run', ...summary }));
         if (summary.warnings.length) {
-          console.warn(JSON.stringify({ event: 'catalog_cron_warning', warnings: summary.warnings, maxValidationAgeSec: summary.maxValidationAgeSec }));
+          console.warn(JSON.stringify({
+            event: 'catalog_cron_warning',
+            warnings: summary.warnings,
+            maxValidationAgeSec: summary.maxValidationAgeSec,
+            ...(summary.indexFailedStores.length ? { indexFailedStores: summary.indexFailedStores } : {}),
+          }));
         }
       },
     });

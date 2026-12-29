@@ -163,11 +163,25 @@ try {
   const columns = (await catalogDb.prepare('PRAGMA table_info(catalog_offer)').all()).results.map(column => column.name);
   check('catalog_offer gains the store category columns', ['category_id', 'category_name'].every(name => columns.includes(name)), true);
   const storeColumns = (await catalogDb.prepare('PRAGMA table_info(catalog_store)').all()).results.map(column => column.name);
-  check('catalog_store gains the refresh-order columns', ['refresh_seq', 'accepted_seq'].every(name => storeColumns.includes(name)), true);
-  const seqTables = (await catalogDb.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_store_seq'`).all()).results.map(row => row.name);
-  check('the durable ordering table exists after the upgrade', seqTables, ['catalog_store_seq']);
-  const seeded = (await catalogDb.prepare('SELECT site_id, refresh_seq, accepted_seq, generation FROM catalog_store_seq ORDER BY site_id').all()).results;
-  check('migration 0004 seeds durable ordering from the filled rows', seeded, seeded.map(row => ({ site_id: row.site_id, refresh_seq: 0, accepted_seq: 0, generation: 0 })));
+  check('catalog_store gains the refresh-order and decoupled-indexing columns',
+    ['refresh_seq', 'accepted_seq', 'index_dirty', 'last_indexed_at', 'index_cursor', 'index_lease_token', 'index_lease_until'].every(name => storeColumns.includes(name)), true);
+  check('catalog_offer gains the decoupled-indexing hash and pending columns',
+    ['full_hash', 'text_hash', 'pending_since'].every(name => columns.includes(name)), true);
+  const vectorColumns = (await catalogDb.prepare('PRAGMA table_info(catalog_vector)').all()).results.map(column => column.name);
+  check('catalog_vector gains the staging and retry-backoff columns',
+    ['site_id', 'staged_vector_id', 'staged_lease_token', 'staged_at', 'attempted_full_hash', 'failed_image_url', 'retry_count', 'next_retry_at'].every(name => vectorColumns.includes(name)), true);
+  const seqTables = (await catalogDb.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('catalog_store_seq', 'catalog_vector_tombstone') ORDER BY name`).all()).results.map(row => row.name);
+  check('the durable ordering and vector tombstone tables exist after the upgrade', seqTables, ['catalog_store_seq', 'catalog_vector_tombstone']);
+  const seqColumns = (await catalogDb.prepare('PRAGMA table_info(catalog_store_seq)').all()).results.map(column => column.name);
+  check('catalog_store_seq gains the feed failure backoff columns',
+    ['failure_count', 'backoff_until', 'last_probe_at'].every(name => seqColumns.includes(name)), true);
+  const seeded = (await catalogDb.prepare('SELECT site_id, refresh_seq, accepted_seq, generation, failure_count, backoff_until FROM catalog_store_seq ORDER BY site_id').all()).results;
+  check('migrations 0004-0005 seed durable ordering and backoff defaults from the filled rows', seeded, seeded.map(row => ({ site_id: row.site_id, refresh_seq: 0, accepted_seq: 0, generation: 0, failure_count: 0, backoff_until: 0 })));
+  check('migration 0005 backfills site_id on every stored vector row and marks populated stores dirty once',
+    {
+      vectors: (await catalogDb.prepare('SELECT count(*) AS n FROM catalog_vector WHERE site_id IS NOT NULL').first()).n,
+      dirtyStores: (await catalogDb.prepare('SELECT count(*) AS n FROM catalog_store WHERE index_dirty = 1').first()).n,
+    }, { vectors: 3, dirtyStores: 2 });
   check('every stored product is still there, with no store pick yet',
     (await catalogDb.prepare('SELECT count(*) AS offers, count(category_id) AS picked FROM catalog_offer').first()), { offers: 3, picked: 0 });
 
@@ -204,6 +218,17 @@ try {
   check('the hats, with no store pick, keep the catalog\'s guess marked inferred', category(hatAfter), { ...HATS, inferred: true });
   check('and keep the same product id and sellers', { id: hatAfter.id, sellers: sellers(hatAfter) }, { id: hatId, sellers: ['Beta Goods 2300', 'Alpha Outfitters 2500'] });
   check('the agent-facing category list carries the store\'s pick', teeAfter.categories, [{ value: TEES.id, taxonomy: 'shopify' }]);
+
+  // Subsequent cron tick keeps all stored offers, vectors, and ordering intact with zero data loss.
+  await after.scheduled({ cron: '*/5 * * * *' });
+  const afterSecondRead = (await catalogDb.prepare('SELECT site_id, refresh_seq, accepted_seq, generation FROM catalog_store_seq ORDER BY site_id').all()).results;
+  check('subsequent cron tick advances durable ordering cleanly with zero data loss',
+    {
+      ordering: afterSecondRead.map(row => [row.refresh_seq, row.accepted_seq, row.generation]),
+      offers: (await catalogDb.prepare('SELECT count(*) AS n FROM catalog_offer').first()).n,
+      vectors: (await catalogDb.prepare('SELECT count(*) AS n FROM catalog_vector').first()).n,
+    },
+    { ordering: [[2, 2, 0], [2, 2, 0]], offers: 3, vectors: 3 });
 
   console.log('\n== 5. The category door on the built Worker ==');
   const door = async (query, init) => { const answer = await after.fetch(`https://catalog.dinkuskit.com/api/categories${query}`, init); return { status: answer.status, body: await answer.json() }; };

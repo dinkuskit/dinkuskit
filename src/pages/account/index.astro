@@ -1,5 +1,6 @@
 ---
 import Site from '../../layouts/Site.astro';
+import { loadSiteShell } from '../../lib/site-shell.ts';
 import { submitAccountPost } from '../../account/actions.ts';
 import { seeOther } from '../../account/config.ts';
 import { MerchantUnavailableError, unavailableResponse } from '../../account/config.ts';
@@ -22,6 +23,7 @@ try {
   if (error instanceof MerchantUnavailableError) return unavailableResponse();
   throw error;
 }
+const shellPromise = loadSiteShell(Astro.locals);
 const organizations = await listMemberships(env.MERCHANT_DB, login.userId);
 const admissionStatuses = await listMerchantAdmissionStatuses(env.MERCHANT_DB, login.userId);
 const selected = organizations.find(org => org.organizationId === merchant?.organizationId) ?? null;
@@ -80,7 +82,7 @@ const staffError = STAFF_ERROR[Astro.url.searchParams.get('staff_error') ?? ''];
 const error = ERROR[Astro.url.searchParams.get('error') ?? ''];
 const named = Astro.url.searchParams.get('named') === '1';
 ---
-<Site title="Account" description="Your DinkusKit account.">
+<Site shell={await shellPromise} title="Account" description="Your DinkusKit account.">
   <div class="account-panel">
     <p class="eyebrow">Signed in as {login.email}</p>
     <div class="account-top">

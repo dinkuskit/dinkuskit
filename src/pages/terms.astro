@@ -1,6 +1,6 @@
 ---
 import ContentPage from '../components/ContentPage.astro';
-import { loadContentPage } from '../lib/load-page.ts';
-const loaded = await loadContentPage('terms', Astro.response);
+import { loadContentPageWithShell } from '../lib/load-page.ts';
+const { loaded, shell } = await loadContentPageWithShell('terms', Astro.response, Astro.locals);
 ---
-<ContentPage slug="terms" loaded={loaded} />
+<ContentPage slug="terms" loaded={loaded} shell={shell} />

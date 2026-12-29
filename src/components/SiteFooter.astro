@@ -1,8 +1,7 @@
 ---
-import { getMenu, getSiteSettings } from 'emdash';
 import { PLUGIN_LOGOS } from './plugin-logos.ts';
 import SocialLinks from './SocialLinks.astro';
-import { SOCIAL_MENU, isSocialLink, socialLinks } from './social-links.ts';
+import type { SiteShellFooterData } from '../lib/site-shell.ts';
 
 // Footer (Stitch round 8, pick 3B): the site title set large with the tagline,
 // the wash's dither as a strip, then one link column per footer menu. Editors
@@ -10,15 +9,11 @@ import { SOCIAL_MENU, isSocialLink, socialLinks } from './social-links.ts';
 // missing or empty is left out. Plugin links show their plugin's logo. The
 // Discord and GitHub links show as logos beside the tagline, as in the header,
 // instead of in their column.
-const MENUS = ['footer-get-started', 'footer-plugins', SOCIAL_MENU];
-const [settings, ...menus] = await Promise.all([getSiteSettings(), ...MENUS.map(name => getMenu(name))]);
-const social = socialLinks(menus[MENUS.indexOf(SOCIAL_MENU)]?.items ?? []);
-const columns = menus
-  .filter((menu): menu is NonNullable<typeof menu> => Boolean(menu))
-  .map(menu => ({ ...menu, items: menu.items.filter(item => !isSocialLink(item)) }))
-  .filter(menu => menu.items.length > 0);
-const title = settings.title?.trim() || 'DinkusKit';
-const tagline = settings.tagline?.trim();
+interface Props {
+  footer: SiteShellFooterData;
+}
+
+const { title, tagline, social, columns } = Astro.props.footer;
 ---
 <footer class="site-footer">
   <div class="site-footer-head">

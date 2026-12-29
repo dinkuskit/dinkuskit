@@ -1,11 +1,11 @@
 ---
 import { markdownPath } from '../../docs/catalog.ts';
-import { getVisibleDocs } from '../../docs/content.ts';
 import { docsSite } from '../../docs/site.ts';
 import DocsArticle from '../../docs/components/DocsArticle.astro';
 import Site from '../../layouts/Site.astro';
+import { loadDocsPageWithShell } from '../../lib/site-shell.ts';
 import { docsArticleJsonLd } from '../../seo.ts';
-const entries = await getVisibleDocs();
+const { entries, shell } = await loadDocsPageWithShell(Astro.locals);
 const entry = entries.find(item => item.id === Astro.params.slug);
 if (!entry) Astro.response.status = 404;
 if (entry?.draft) {
@@ -17,6 +17,7 @@ if (entry?.draft) {
 ---
 {entry ? (
   <Site
+    shell={shell}
     title={entry.title}
     description={entry.summary}
     wide
@@ -26,5 +27,5 @@ if (entry?.draft) {
     markdownUrl={entry.draft ? undefined : markdownPath(entry.id)}
   ><DocsArticle site={docsSite} entry={entry} entries={entries} /></Site>
 ) : (
-  <Site title="Page not found" description="This documentation page is not available." noindex><div class="intro"><h1>Page not found.</h1><p>This documentation page is not available.</p><a href="/getting-started">How it works</a></div></Site>
+  <Site shell={shell} title="Page not found" description="This documentation page is not available." noindex><div class="intro"><h1>Page not found.</h1><p>This documentation page is not available.</p><a href="/getting-started">How it works</a></div></Site>
 )}

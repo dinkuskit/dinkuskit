@@ -1,9 +1,7 @@
 ---
-import { getVisibleDocs } from '../../docs/content.ts';
-import { docsPath } from '../../docs/catalog.ts';
 import Site from '../../layouts/Site.astro';
-const entries = await getVisibleDocs();
-if (entries.length) return Astro.redirect(docsPath(entries[0].id), 302);
-Astro.response.status = 404;
+import { loadDocsIndex } from '../../lib/site-shell.ts';
+const index = await loadDocsIndex(Astro.locals, Astro.response);
+if (index.redirectTo) return Astro.redirect(index.redirectTo, 302);
 ---
-<Site title="Page not found" description="This page is not available."><div class="intro"><h1>Page not found.</h1><a href="/getting-started">How it works</a></div></Site>
+<Site shell={index.shell} title="Page not found" description="This page is not available."><div class="intro"><h1>Page not found.</h1><a href="/getting-started">How it works</a></div></Site>

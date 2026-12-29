@@ -1,8 +1,6 @@
 ---
 import { OPERATOR_APPROVALS_PATH } from '../operator-admin/paths.ts';
-import { getVisibleDocs } from '../docs/content.ts';
-import { getMenu } from 'emdash';
-import { SOCIAL_MENU, socialLinks } from '../components/social-links.ts';
+import { loadSiteShell, type SiteShellData } from '../lib/site-shell.ts';
 import {
   DEFAULT_SOCIAL_IMAGE,
   DEFAULT_SOCIAL_IMAGE_ALT,
@@ -22,10 +20,11 @@ interface Props {
   ogType?: 'website' | 'article';
   structured?: Record<string, unknown> | null;
   markdownUrl?: string;
+  shell?: SiteShellData;
 }
 const { title, description, wide = false, noindex = false, ogType = 'website', structured, markdownUrl } = Astro.props;
-const hasDocs = (await getVisibleDocs()).length > 0;
-const social = socialLinks((await getMenu(SOCIAL_MENU))?.items ?? []);
+const shell = Astro.props.shell ?? await loadSiteShell(Astro.locals);
+const { hasDocs, social, footer } = shell;
 const shouldNoIndex = noindex || isNoIndexPathname(Astro.url.pathname) || Astro.response.status === 404;
 const canonical = canonicalUrl(Astro.url.pathname, Astro.site);
 const alternateMarkdown = !shouldNoIndex && markdownUrl ? new URL(markdownUrl, Astro.site).toString() : null;
@@ -104,7 +103,7 @@ const guide = guidePilot(import.meta.env.DINKUS_GUIDE_PILOT, import.meta.env.DIN
       </nav>
     </header>
     <main id="main" class:list={{ 'docs-main': wide }}><slot /></main>
-    <SiteFooter />
+    <SiteFooter footer={footer} />
     {guide && guideAllowedPage(Astro.url.pathname) && <DinkusGuide configUrl={guide.configUrl} askUrl={guide.askUrl} />}
   </body>
 </html>

@@ -1,6 +1,6 @@
 ---
 import ContentPage from '../components/ContentPage.astro';
-import { loadContentPage } from '../lib/load-page.ts';
+import { loadStartPage } from '../lib/load-page.ts';
 import { getMerchantEnv } from '../account/bindings.ts';
 import { createMerchantRuntime } from '../account/auth.ts';
 import { resolveLogin } from '../account/session.ts';
@@ -10,15 +10,14 @@ import { resolveLogin } from '../account/session.ts';
 // the account buttons, and anything that fails shows the signed-out ones.
 export const prerender = false;
 Astro.response.headers.set('cache-control', 'private, no-store');
-const loaded = await loadContentPage('start', Astro.response);
-let signedInAs: string | null = null;
-if (Astro.request.headers.get('cookie')) {
-  try {
+const { signedInAs, loaded, shell } = await loadStartPage({
+  request: Astro.request,
+  response: Astro.response,
+  locals: Astro.locals,
+  resolveSignedInAs: async (request) => {
     const env = await getMerchantEnv();
-    signedInAs = (await resolveLogin(createMerchantRuntime(env).auth, env.MERCHANT_DB, Astro.request))?.email ?? null;
-  } catch {
-    signedInAs = null;
-  }
-}
+    return (await resolveLogin(createMerchantRuntime(env).auth, env.MERCHANT_DB, request))?.email ?? null;
+  },
+});
 ---
-<ContentPage slug="start" signedInAs={signedInAs} loaded={loaded} />
+<ContentPage slug="start" signedInAs={signedInAs} loaded={loaded} shell={shell} />

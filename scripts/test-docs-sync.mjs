@@ -4,8 +4,10 @@ import { once } from 'node:events';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
+import { markdownToPortableText } from '../src/docs/portable-text.ts';
 import { exportHash, parseUpdate, renderUpdate, updateHash } from '../src/docs/updates.ts';
 import { docsSite } from '../src/docs/site.ts';
+import { pageShowsArticle } from './docs-sync.mjs';
 import { WORK, resetDatabase, start, unusedPort } from './lib/docs-preview.mjs';
 
 // Drives scripts/docs-sync.mjs against the docs preview fixture (a throwaway
@@ -90,6 +92,45 @@ function edit(article, change, versionScope) {
 
 const openIssue = article => issues.find(issue => issue.state === 'open' && issue.title === `Docs update stopped: ${article}`);
 
+// Unit regression: pageShowsArticle compares link destinations in order (including lists, tables,
+// entity-encoded hrefs, and multi-span formatted links), not just visible prose text.
+{
+  const makeHtml = proseHtml => `<h1 id="article-title">Guide</h1><p class="lead">Summary text.</p><p class="docs-version">Commerce 0.3.0</p><div class="docs-prose">${proseHtml}</div><nav class="docs-pagination"></nav>`;
+  const article = {
+    title: 'Guide',
+    summary: 'Summary text.',
+    versionScope: 'Commerce 0.3.0',
+    body: markdownToPortableText([
+      'Read [Setup](/docs/developers/integrate) and [**Quick** `start`](/docs/start-here?a=1&b=2).',
+      '',
+      '- See [Payments](/docs/reference/payments)',
+      '',
+      '| Step | Link |',
+      '| --- | --- |',
+      '| One | [Setup](/docs/developers/integrate) |',
+    ].join('\n')),
+  };
+  const freshHtml = makeHtml(
+    '<p>Read <a href="/docs/developers/integrate">Setup</a> and <a data-astro-cid-x href="/docs/start-here?a=1&amp;b=2"><strong>Quick</strong> <code>start</code></a>.</p>'
+    + '<ul><li>See <a href="/docs/reference/payments">Payments</a></li></ul>'
+    + '<div class="emdash-table-wrapper"><table><thead><tr><th><p>Step</p></th><th><p>Link</p></th></tr></thead>'
+    + '<tbody><tr><td><p>One</p></td><td><p><a href="/docs/developers/integrate">Setup</a></p></td></tr></tbody></table></div>',
+  );
+  assert.equal(pageShowsArticle(freshHtml, article), true, 'matching prose and ordered link hrefs pass');
+
+  // Stale HTML page with identical link text ("Setup") but an outdated href must fail.
+  const staleHrefHtml = freshHtml.replace('href="/docs/developers/integrate">Setup</a>', 'href="/docs/store-owners/setup">Setup</a>');
+  assert.equal(pageShowsArticle(staleHrefHtml, article), false, 'stale inline link href with identical link text returns false');
+
+  // Stale table-cell link href with identical link text must also fail.
+  const staleTableHrefHtml = freshHtml.replace(
+    '<td><p><a href="/docs/developers/integrate">Setup</a></p></td>',
+    '<td><p><a href="/docs/store-owners/setup">Setup</a></p></td>',
+  );
+  assert.equal(pageShowsArticle(staleTableHrefHtml, article), false, 'stale table link href with identical link text returns false');
+  console.log('PASS pageShowsArticle: link destination drift with identical link text is caught across prose, lists, and tables');
+}
+
 await resetDatabase();
 let token;
 const development = start('development', await unusedPort());
@@ -113,13 +154,14 @@ let proxy;
 try {
   await production.ready();
   // The publisher talks to the site through this proxy, which can fail or delay chosen requests.
-  const faults = { publishFailures: 0, beforePut: null, staleSearch: null, dropLlms: false, putStatuses: [] };
+  const faults = { publishFailures: 0, beforePut: null, staleSearch: null, stalePage: null, dropLlms: false, putStatuses: [] };
   proxy = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     const path = new URL(request.url, 'http://x').pathname;
     if (faults.dropLlms && path === '/llms.txt') return request.socket.destroy();
     if (faults.staleSearch && path === '/docs/search.json') { response.writeHead(200, { 'content-type': 'application/json' }); return response.end(faults.staleSearch); }
+    if (faults.stalePage && path === faults.stalePage.path) { response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return response.end(faults.stalePage.html); }
     if (request.method === 'POST' && /^\/_emdash\/api\/content\/docs\/[^/]+\/publish$/.test(path) && faults.publishFailures) {
       faults.publishFailures--;
       response.writeHead(503, { 'content-type': 'application/json' });
@@ -194,6 +236,42 @@ try {
   assert.match(run.output, /^LIVE store-owners\/test-order/m);
   assert.equal(openIssue(testOrder), undefined);
   console.log('PASS stale surface: search.json with old content is a problem until it matches, then the issue closes');
+
+  // A stale HTML page with lingering deleted prose or drifted table-cell text is caught too.
+  const liveTestOrderHtml = await (await production.request(`/docs/${testOrder}`)).text();
+  const staleDeletedProseHtml = liveTestOrderHtml.replace('<div class="docs-prose">', '<div class="docs-prose"><p>Deleted stale paragraph.</p>');
+  assert.notEqual(staleDeletedProseHtml, liveTestOrderHtml);
+  faults.stalePage = { path: `/docs/${testOrder}`, html: staleDeletedProseHtml };
+  run = await sync(base, token, 'publish', '--report');
+  assert.equal(run.code, 0, run.output);
+  assert.match(run.output, /^PROBLEM store-owners\/test-order: Live in the admin, but the article page shows different content\./m);
+  assert.ok(openIssue(testOrder));
+
+  const staleTableCellHtml = liveTestOrderHtml.replace(/(<td\b[^>]*>[\s\S]*?)recorded([\s\S]*?<\/td>)/, '$1stale-status$2');
+  assert.notEqual(staleTableCellHtml, liveTestOrderHtml);
+  faults.stalePage = { path: `/docs/${testOrder}`, html: staleTableCellHtml };
+  run = await sync(base, token, 'publish', '--report');
+  assert.equal(run.code, 0, run.output);
+  assert.match(run.output, /^PROBLEM store-owners\/test-order: Live in the admin, but the article page shows different content\./m);
+  assert.ok(openIssue(testOrder));
+
+  const staleLinkHrefHtml = liveTestOrderHtml.replace(
+    /(<div class="docs-prose">[\s\S]*?)href="\/docs\/store-owners\/setup"([\s\S]*?<nav class="docs-pagination")/,
+    '$1href="/docs/developers/integrate"$2',
+  );
+  assert.notEqual(staleLinkHrefHtml, liveTestOrderHtml);
+  faults.stalePage = { path: `/docs/${testOrder}`, html: staleLinkHrefHtml };
+  run = await sync(base, token, 'publish', '--report');
+  assert.equal(run.code, 0, run.output);
+  assert.match(run.output, /^PROBLEM store-owners\/test-order: Live in the admin, but the article page shows different content\./m);
+  assert.ok(openIssue(testOrder));
+
+  faults.stalePage = null;
+  run = await sync(base, token, 'publish', '--report');
+  assert.equal(run.code, 0, run.output);
+  assert.match(run.output, /^LIVE store-owners\/test-order/m);
+  assert.equal(openIssue(testOrder), undefined);
+  console.log('PASS stale HTML page: lingering deleted prose, table-cell drift, and stale link hrefs are caught until the page matches');
 
   // Admin edits: a waiting draft stops the update; a published admin edit made before the merge stops it too.
   const setup = 'store-owners/setup';

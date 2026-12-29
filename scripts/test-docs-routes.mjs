@@ -64,6 +64,8 @@ async function assertDocsMcp(server, published) {
 async function publicCorpus(server) {
   const search = await page(server, '/docs/search.json');
   assert.equal(search.status, 200);
+  assert.match(search.headers.get('content-type') ?? '', /^application\/json\b/i);
+  assert.equal(search.headers.get('x-content-type-options'), 'nosniff');
   const llms = await page(server, '/llms.txt');
   const llmsFull = await page(server, '/llms-full.txt');
   return { search: JSON.parse(search.body).map(item => item.id), llms, llmsFull };
@@ -105,9 +107,11 @@ async function checkDraftPage(server, id, draft) {
   assert.match(response.body, /<h2 id="[a-z0-9-]+">/, `${id}: heading anchors`);
   assert.ok(response.body.includes(`data-copy-markdown="/docs/markdown/${id}.md"`));
   assert.ok(response.body.includes(`href="/docs/markdown/${id}.md">View as Markdown</a>`));
-  const embedded = response.body.match(/id="docs-search-data"[^>]*>([\s\S]*?)<\/script>/);
-  assert.ok(embedded, `${id}: local search data`);
-  assert.equal(JSON.parse(embedded[1]).length, ARTICLES.length);
+  const inlineMatch = response.body.match(/<script id="docs-search-data" type="application\/json">([\s\S]*?)<\/script>/);
+  assert.ok(inlineMatch, `${id}: development preview includes inline DEV search data`);
+  const inlineRecords = JSON.parse(inlineMatch[1]);
+  assert.equal(inlineRecords.length, ARTICLES.length, `${id}: development inline search includes all visible articles`);
+  assert.ok(inlineRecords.some(item => item.id === id), `${id}: development inline search includes current article`);
   const markdown = await page(server, `/docs/markdown/${id}.md`);
   assert.equal(markdown.status, 200, `development Markdown: ${id}`);
   assert.equal(markdown.headers.get('content-type'), 'text/markdown; charset=utf-8');
@@ -143,6 +147,28 @@ async function assertHeaderTouchTargets(browser, server, viewport) {
   }
 }
 
+async function assertDevDraftSearchBrowser(server) {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(10_000);
+    let searchFetches = 0;
+    page.on('request', req => {
+      if (new URL(req.url()).pathname === '/docs/search.json') searchFetches++;
+    });
+    assert.equal((await page.goto(`${server.base}/docs/start-here`)).status(), 200);
+    const search = page.getByRole('searchbox', { name: 'Search documentation' });
+    await search.click();
+    await search.fill('test order');
+    const result = page.locator('#docs-search-results').getByRole('link', { name: 'Complete and verify a test order' });
+    await result.waitFor();
+    assert.equal(searchFetches, 0, 'development draft search uses inline DEV corpus without fetching /docs/search.json');
+    console.log('PASS development browser: draft-aware search finds unpublished drafts without fetching /docs/search.json');
+  } finally {
+    await browser.close();
+  }
+}
+
 async function assertDocsBrowser(server) {
   const browser = await chromium.launch();
   try {
@@ -173,7 +199,12 @@ async function assertDocsBrowser(server) {
       await page.keyboard.press('Tab');
       await assertFocused(search, 'Tab reaches search');
     };
+    let searchFetches = 0;
+    page.on('request', req => {
+      if (new URL(req.url()).pathname === '/docs/search.json') searchFetches++;
+    });
     assert.equal((await page.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
+    assert.equal(searchFetches, 0, 'page load does not fetch /docs/search.json');
     await open();
     await page.keyboard.type('test');
     await resizeWide();
@@ -181,6 +212,8 @@ async function assertDocsBrowser(server) {
     await page.keyboard.type(' order');
     assert.equal(await search.inputValue(), 'test order');
     const result = page.locator('#docs-search-results').getByRole('link', { name: 'Complete and verify a test order' });
+    await result.waitFor();
+    assert.equal(searchFetches, 1, 'docs search fetches /docs/search.json once and caches it');
     await page.keyboard.press('Tab');
     await assertFocused(result, 'Tab moves to the result');
     await page.setViewportSize(narrow);
@@ -198,11 +231,73 @@ async function assertDocsBrowser(server) {
     await page.keyboard.press('Escape');
     await waitForClose();
     await assertFocused(menu, 'Escape returns to Browse docs');
+    assert.equal(searchFetches, 1, 'reopening drawer and continuing search reuses cached index');
+
+    // Keyboard shortcuts ('/' on desktop, Ctrl+K on narrow drawer) lazy-load on demand.
+    const shortcutPage = await browser.newPage({ viewport: wide });
+    shortcutPage.setDefaultTimeout(10_000);
+    let shortcutFetches = 0;
+    shortcutPage.on('request', req => {
+      if (new URL(req.url()).pathname === '/docs/search.json') shortcutFetches++;
+    });
+    assert.equal((await shortcutPage.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
+    assert.equal(shortcutFetches, 0);
+    await shortcutPage.keyboard.press('/');
+    const shortcutSearch = shortcutPage.getByRole('searchbox', { name: 'Search documentation' });
+    assert.equal(await shortcutSearch.evaluate(el => document.activeElement === el), true, '/ focuses search');
+    await shortcutPage.keyboard.type('test order');
+    await shortcutPage.locator('#docs-search-results').getByRole('link', { name: 'Complete and verify a test order' }).waitFor();
+    assert.equal(shortcutFetches, 1);
+    await shortcutPage.close();
+
+    const narrowShortcutPage = await browser.newPage({ viewport: narrow });
+    narrowShortcutPage.setDefaultTimeout(10_000);
+    let narrowFetches = 0;
+    narrowShortcutPage.on('request', req => {
+      if (new URL(req.url()).pathname === '/docs/search.json') narrowFetches++;
+    });
+    assert.equal((await narrowShortcutPage.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
+    assert.equal(narrowFetches, 0);
+    await narrowShortcutPage.keyboard.press('Control+k');
+    await narrowShortcutPage.getByRole('dialog', { name: 'Documentation' }).waitFor();
+    const narrowSearch = narrowShortcutPage.getByRole('searchbox', { name: 'Search documentation' });
+    assert.equal(await narrowSearch.evaluate(el => document.activeElement === el), true, 'Ctrl+K opens drawer and focuses search');
+    assert.equal(narrowFetches, 1);
+    await narrowShortcutPage.close();
+
+    // Transient fetch failure shows accessible status without breaking the page and retries cleanly.
+    const retryPage = await browser.newPage({ viewport: wide });
+    retryPage.setDefaultTimeout(10_000);
+    let attempts = 0;
+    await retryPage.route('**/docs/search.json', async route => {
+      attempts++;
+      if (attempts === 1) {
+        await route.fulfill({ status: 503, contentType: 'text/plain', body: 'unavailable' });
+        return;
+      }
+      await delay(50);
+      await route.continue();
+    });
+    assert.equal((await retryPage.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
+    const retryInput = retryPage.getByRole('searchbox', { name: 'Search documentation' });
+    const retryStatus = retryPage.locator('.docs-search-status');
+    await retryInput.click();
+    await retryPage.waitForFunction(() => document.querySelector('.docs-search-status')?.textContent?.includes('temporarily unavailable'));
+    assert.equal(attempts, 1);
+    await retryPage.getByRole('navigation', { name: 'Documentation' }).waitFor({ state: 'attached' });
+    // Trigger concurrent retry (input + Ctrl+K while in flight) and verify deduplicated recovery.
+    await retryInput.fill('test order');
+    await retryPage.keyboard.press('Control+k');
+    await retryPage.locator('#docs-search-results').getByRole('link', { name: 'Complete and verify a test order' }).waitFor();
+    assert.equal(attempts, 2, 'transient error clears rejected promise and retries once');
+    assert.match(await retryStatus.textContent(), /1 article found/);
+    await retryPage.close();
+
     const noScript = await browser.newPage({ viewport: narrow, javaScriptEnabled: false });
     assert.equal((await noScript.goto(`${server.base}/docs/${PUBLISHED}`)).status(), 200);
     assert.equal(await noScript.getByRole('button', { name: 'Browse docs' }).count(), 0);
     await noScript.getByRole('complementary', { name: 'Browse documentation' }).getByRole('navigation').waitFor();
-    console.log('PASS docs browser: resizing preserves keyboard search context; Escape still returns to Browse docs');
+    console.log('PASS docs browser: lazy-loads search.json once, recovers from transient errors, preserves keyboard search context and shortcuts');
   } finally {
     await browser.close();
   }
@@ -225,6 +320,7 @@ try {
   assert.equal(corpus.llms.status, 404, 'llms.txt waits for a published article');
   assert.equal(corpus.llmsFull.status, 404, 'llms-full.txt waits for a published article');
   await assertDocsMcp(development, false);
+  await assertDevDraftSearchBrowser(development);
   console.log('PASS development: the seed loads 13 drafts, previewed with noindex/no-store and kept out of search, llms.txt and the docs MCP');
 
   // The one-time import: remove the collection, then rebuild it and the drafts through the EmDash API.
@@ -280,15 +376,15 @@ try {
       const column = response.body.match(/<h2>DinkusKit<\/h2>\s*<ul>([\s\S]*?)<\/ul>/)?.[1] ?? '';
       assert.match(column, /href="https:\/\/github\.com\/dinkuskit\/dinkuskit"[^>]*>\s*Website source/, 'Website source stays in its column');
       assert.doesNotMatch(column, /href="https:\/\/github\.com\/dinkuskit"/, 'the GitHub link is out of its column');
-      const embedded = JSON.parse(response.body.match(/id="docs-search-data"[^>]*>([\s\S]*?)<\/script>/)[1]);
-      assert.deepEqual(embedded.map(item => item.id), [PUBLISHED], 'the page embeds only published articles');
+      assert.equal(response.body.includes('docs-search-data'), false, 'no inline search data script');
+      assert.equal(response.body.includes('"canonicalUrl"'), false, 'no inline search corpus');
       assert.equal(markdown.status, 200);
       assert.ok(markdown.body.startsWith('# Complete and verify a test order\n'));
       assert.ok(markdown.body.includes('| `recorded` | Commerce acknowledged the checkout; independently verify the corresponding Orders entry. |'));
     } else {
       assert.equal(response.status, 404, `production draft: ${id}`);
       assert.ok(!response.body.includes('Draft for review.'), 'no draft body');
-      assert.ok(!response.body.includes('id="docs-search-data"'), 'no draft index');
+      assert.ok(!response.body.includes('docs-search-data'), 'no draft index');
       assert.equal(markdown.status, 404, `production draft Markdown: ${id}`);
     }
   }

@@ -16,6 +16,7 @@ export const TAXONOMY_VERSION = '2026-11';
 export const CATEGORY_MATCHES = 8;
 
 const IMAGE_MAX_BYTES = 4 * 1024 * 1024, IMAGE_TIMEOUT_MS = 8000, VECTOR_BATCH = 50;
+const PUBLISH_RESERVE_MS = 15_000;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/avif']);
 
 export const DEFAULT_INDEX_SLICE = 30;
@@ -173,7 +174,7 @@ async function readBodyCapped(response: Response, maxBytes: number): Promise<Uin
 }
 
 /** A usable picture, or whether another scheduled read might recover it. */
-async function fetchPicture(url: string, fetcher: typeof fetch, maxBytes = IMAGE_MAX_BYTES): Promise<PictureResult> {
+async function fetchPicture(url: string, fetcher: typeof fetch, maxBytes = IMAGE_MAX_BYTES, timeoutMs = IMAGE_TIMEOUT_MS): Promise<PictureResult> {
   if (maxBytes <= 0) return { retry: false };
   try {
     const parsed = new URL(url);
@@ -183,8 +184,9 @@ async function fetchPicture(url: string, fetcher: typeof fetch, maxBytes = IMAGE
   } catch {
     return { retry: false };
   }
+  const effectiveTimeoutMs = Math.max(1, Math.min(IMAGE_TIMEOUT_MS, Math.floor(timeoutMs)));
   try {
-    const response = await fetcher(url, { redirect: 'manual', signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS) });
+    const response = await fetcher(url, { redirect: 'manual', signal: AbortSignal.timeout(effectiveTimeoutMs) });
     if (!response.ok) return { retry: response.status === 408 || response.status === 429 || response.status >= 500 };
     const contentType = (response.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
     if (!IMAGE_TYPES.has(contentType)) return { retry: false };
@@ -397,6 +399,11 @@ export async function indexCatalogBudgeted(
   const deadlineMs = options.deadlineMs ?? Infinity;
   const nowMs = options.nowMs ?? Date.now;
   const startMs = nowMs();
+  const totalBudgetMs = Number.isFinite(deadlineMs) ? Math.max(0, deadlineMs - startMs) : Infinity;
+  const publishReserveMs = Number.isFinite(deadlineMs)
+    ? Math.min(PUBLISH_RESERVE_MS, Math.floor(totalBudgetMs / 4))
+    : 0;
+  const imageDeadlineMs = Number.isFinite(deadlineMs) ? deadlineMs - publishReserveMs : Infinity;
   const currentNow = () => now + Math.floor(Math.max(0, nowMs() - startMs) / 1000);
   const random = options.random ?? Math.random;
 
@@ -438,7 +445,7 @@ export async function indexCatalogBudgeted(
   const failedStores: StoreIndexFailure[] = [];
 
   while (queue.length > 0) {
-    if (nowMs() >= deadlineMs) { stopReason = 'time_budget'; break; }
+    if (nowMs() >= imageDeadlineMs || stopReason === 'time_budget') { stopReason = 'time_budget'; break; }
     if (embeddingsUsed >= embeddingBudget) { stopReason = 'embedding_budget'; break; }
     if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; break; }
 
@@ -618,6 +625,7 @@ export async function indexCatalogBudgeted(
           }
         };
         type FetchedWork = PreparedWork & {
+          queueIndex: number;
           picture: Picture | null;
           embeddedHash: string;
           nextRetryCount: number;
@@ -630,13 +638,13 @@ export async function indexCatalogBudgeted(
         const imageWorkers = Array.from({ length: Math.min(imageConcurrency, workQueue.length) }, async () => {
           while (true) {
             if (leaseLost || imageCapReached) break;
-            if (nowMs() >= deadlineMs) { stopReason = 'time_budget'; break; }
-            if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; break; }
+            if (nowMs() >= imageDeadlineMs) { stopReason = 'time_budget'; notifyImageWaiters(); break; }
+            if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; notifyImageWaiters(); break; }
             if (workIdx >= workQueue.length) break;
             if (!(await renewLeaseIfNeeded())) { notifyImageWaiters(); break; }
             if (leaseLost || imageCapReached || workIdx >= workQueue.length) break;
-            if (nowMs() >= deadlineMs) { stopReason = 'time_budget'; break; }
-            if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; break; }
+            if (nowMs() >= imageDeadlineMs) { stopReason = 'time_budget'; notifyImageWaiters(); break; }
+            if (subrequestsUsed >= subrequestBudget) { stopReason = 'subrequest_budget'; notifyImageWaiters(); break; }
 
             const peek = workQueue[workIdx]!;
             const fetchNow = currentNow();
@@ -645,8 +653,14 @@ export async function indexCatalogBudgeted(
               && peek.row.next_retry_at !== null && fetchNow < peek.row.next_retry_at,
             );
             const allowedHost = Boolean(peek.image && !preservedBackoff && isAllowedImageUrl(peek.image));
+            const remainingImageMs = Number.isFinite(imageDeadlineMs) ? imageDeadlineMs - nowMs() : IMAGE_TIMEOUT_MS;
 
             if (allowedHost) {
+              if (remainingImageMs <= 0) {
+                stopReason = 'time_budget';
+                notifyImageWaiters();
+                break;
+              }
               if (perImageMaxBytes <= 0 || retainedImageBytes + perImageMaxBytes > effectiveImageBytesCap) {
                 imageCapReached = true;
                 notifyImageWaiters();
@@ -677,8 +691,9 @@ export async function indexCatalogBudgeted(
                 const reservation = perImageMaxBytes;
                 reservedImageBytes += reservation;
                 inFlightImageFetches += 1;
+                const photoTimeoutMs = Math.max(1, Math.min(IMAGE_TIMEOUT_MS, Math.floor(remainingImageMs)));
                 try {
-                  pictureResult = await fetchPicture(item.image, fetcher, perImageMaxBytes);
+                  pictureResult = await fetchPicture(item.image, fetcher, perImageMaxBytes, photoTimeoutMs);
                 } finally {
                   reservedImageBytes = Math.max(0, reservedImageBytes - reservation);
                   inFlightImageFetches -= 1;
@@ -708,15 +723,15 @@ export async function indexCatalogBudgeted(
             }
             const needsEmbed = embeddedHash !== item.row.content_hash;
             fetchedItems.push({
-              ...item, picture, embeddedHash, nextRetryCount, nextRetryAt, failedImageUrl, needsEmbed,
+              ...item, queueIndex: idx, picture, embeddedHash, nextRetryCount, nextRetryAt, failedImageUrl, needsEmbed,
             });
           }
         });
         await Promise.all(imageWorkers);
 
         if (!leaseLost) {
-          // Order immediate items before retries, honoring embedding budget.
-          fetchedItems.sort((a, b) => Number(b.isImmediate) - Number(a.isImmediate) || a.row.offer_id.localeCompare(b.row.offer_id));
+          // Preserve workQueue order (contiguous immediate prefix before retries), honoring embedding budget.
+          fetchedItems.sort((a, b) => a.queueIndex - b.queueIndex);
           const retryStateUpdates: FetchedWork[] = [];
           const toEmbed: FetchedWork[] = [];
           for (const item of fetchedItems) {

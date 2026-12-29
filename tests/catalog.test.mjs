@@ -19,6 +19,7 @@ import {
 } from '../catalog/src/meaning.ts';
 import { matchExpression, searchCatalog } from '../catalog/src/search.ts';
 import {
+  DEFAULT_PHASE2_INDEX_BUDGET_MS,
   DEFAULT_RECOVERY_PROBE_RESERVE,
   DEFAULT_RETAINED_BYTES_CAP,
   FEED_MAX_BYTES,
@@ -2950,4 +2951,240 @@ test('indexing failure on Store A is contained, advances last_indexed_at, logs w
   assert.deepEqual(summary3.indexFailedStores, []);
   assert.equal(summary3.warnings.includes('store_index_failure'), false);
   assert.equal((await db.prepare('SELECT index_dirty FROM catalog_store WHERE site_id = ?').bind('site-a').first()).index_dirty, 0);
+});
+
+test('image phase reserves publish budget on default 90s Phase-2 deadline and publishes partial text-only fallback + cursor progress', async () => {
+  const db = await catalogDb(), meaning = fakeMeaning();
+  const ORIGIN = 'https://timeout-photos.example';
+  const store = { siteId: 'site-timeout-photos', siteOrigin: ORIGIN };
+  const products = Array.from({ length: 30 }, (_, idx) => ({
+    id: `slow-${String(idx).padStart(2, '0')}`,
+    title: `Wool Hat ${idx}`,
+    canonicalUrl: `${ORIGIN}/products/${idx}`,
+    description: 'Warm hat',
+    imageUrls: [`${ORIGIN}/media/${idx}.jpg`],
+    price: usd(1500 + idx),
+    availability: { sellable: true },
+  }));
+  await storeFeed(db, store, parseAgentCatalogFeed(feedFor(ORIGIN, 'Timeout Photo Shop', products), ORIGIN), 'tp-h1', 1000);
+
+  let fakeMs = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetchedTick1 = [];
+  const timeoutFetcher = (log) => async (address) => {
+    log.push(String(address));
+    const startedAt = fakeMs;
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise(resolve => setImmediate(resolve));
+    fakeMs = Math.max(fakeMs, startedAt + 8_000);
+    inFlight -= 1;
+    throw new DOMException('photo timed out', 'TimeoutError');
+  };
+
+  // Tick 1: production default 90s Phase-2 deadline + default 8 MiB image cap (2 concurrent 4 MiB reservations).
+  const tick1 = await indexCatalogBudgeted(db, meaning, timeoutFetcher(fetchedTick1), 1000, {
+    deadlineMs: fakeMs + DEFAULT_PHASE2_INDEX_BUDGET_MS,
+    imageBytesCap: DEFAULT_IMAGE_BYTES_CAP,
+    nowMs: () => fakeMs,
+  });
+
+  assert.ok(fakeMs < DEFAULT_PHASE2_INDEX_BUDGET_MS, `tick 1 finished before 90s deadline (elapsed=${fakeMs}ms)`);
+  assert.equal(tick1.stopReason, 'time_budget');
+  assert.ok(tick1.indexed > 0 && tick1.indexed < 30, `tick 1 published partial prefix (indexed=${tick1.indexed})`);
+  assert.ok(maxInFlight <= 2, `4 MiB reservation against 8 MiB cap allows at most 2 concurrent fetches (got ${maxInFlight})`);
+  const expectedCursor1 = `${store.siteId}|slow-${String(tick1.indexed - 1).padStart(2, '0')}`;
+  const storeAfterTick1 = await db.prepare('SELECT index_dirty, index_cursor FROM catalog_store WHERE site_id = ?').bind(store.siteId).first();
+  assert.equal(storeAfterTick1.index_dirty, 1, 'store stays dirty for remaining offers');
+  assert.equal(storeAfterTick1.index_cursor, expectedCursor1, 'index_cursor advances monotonically to published prefix');
+
+  const vecRowsTick1 = (await db.prepare(
+    `SELECT o.offer_id, o.text_hash, o.full_hash, o.pending_since, v.content_hash, v.attempted_full_hash, v.retry_count, v.next_retry_at, v.failed_image_url
+     FROM catalog_offer o
+     LEFT JOIN catalog_vector v ON v.offer_id = o.offer_id
+     WHERE o.site_id = ?
+     ORDER BY o.offer_id ASC`,
+  ).bind(store.siteId).all()).results;
+  for (let idx = 0; idx < 30; idx += 1) {
+    const row = vecRowsTick1[idx];
+    if (idx < tick1.indexed) {
+      assert.equal(row.content_hash, row.text_hash, `published offer ${idx} stored text-only fallback vector`);
+      assert.equal(row.attempted_full_hash, row.full_hash);
+      assert.equal(row.retry_count, 1);
+      assert.ok(row.next_retry_at > 1000, `published offer ${idx} scheduled image retry`);
+      assert.equal(row.failed_image_url, `${ORIGIN}/media/${idx}.jpg`);
+      assert.equal(row.pending_since, null, `published offer ${idx} cleared pending_since`);
+    } else {
+      assert.equal(row.content_hash, null, `uncollected offer ${idx} stays unindexed for next tick`);
+      assert.ok(row.pending_since !== null, `uncollected offer ${idx} stays pending`);
+    }
+  }
+
+  // Tick 2: picks up strictly after index_cursor with zero infinite repeat and finishes all remaining offers.
+  fakeMs = 0;
+  const fetchedTick2 = [];
+  const tick2 = await indexCatalogBudgeted(db, meaning, timeoutFetcher(fetchedTick2), 1090, {
+    deadlineMs: fakeMs + DEFAULT_PHASE2_INDEX_BUDGET_MS,
+    imageBytesCap: DEFAULT_IMAGE_BYTES_CAP,
+    nowMs: () => fakeMs,
+  });
+
+  assert.equal(tick2.indexed, 30 - tick1.indexed, 'tick 2 finishes the exact remaining offers');
+  assert.equal(tick2.stopReason, 'complete');
+  assert.ok(fakeMs < DEFAULT_PHASE2_INDEX_BUDGET_MS, `tick 2 finished well before 90s deadline (elapsed=${fakeMs}ms)`);
+  assert.equal(fetchedTick2.some(url => fetchedTick1.includes(url)), false, 'zero infinite repeat of offers already published in tick 1');
+  const storeAfterTick2 = await db.prepare('SELECT index_dirty, index_cursor FROM catalog_store WHERE site_id = ?').bind(store.siteId).first();
+  assert.equal(storeAfterTick2.index_dirty, 0, 'store is clean after remaining offers finish');
+  assert.equal(storeAfterTick2.index_cursor, `${store.siteId}|slow-29`);
+  const remainingPending = await db.prepare('SELECT COUNT(*) AS n FROM catalog_offer WHERE site_id = ? AND pending_since IS NOT NULL').bind(store.siteId).first();
+  assert.equal(remainingPending.n, 0);
+
+  // Verify per-photo AbortSignal.timeout is bounded to remaining time before the publish reserve (real clock).
+  const dbBound = await catalogDb(), meaningBound = fakeMeaning();
+  await storeFeed(dbBound, store, parseAgentCatalogFeed(feedFor(ORIGIN, 'Timeout Photo Shop', products.slice(0, 1)), ORIGIN), 'tp-h2', 2000);
+  let abortedBySignal = false;
+  const tStart = Date.now();
+  const boundedRes = await indexCatalogBudgeted(dbBound, meaningBound, async (_address, init) => {
+    await new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => {
+        abortedBySignal = true;
+        reject(init.signal.reason ?? new DOMException('aborted', 'AbortError'));
+      }, { once: true });
+    });
+    return new Response(null, { status: 200 });
+  }, 2000, {
+    deadlineMs: Date.now() + 240,
+  });
+  const elapsedRealMs = Date.now() - tStart;
+  assert.equal(abortedBySignal, true, 'hanging photo fetch was aborted by bounded AbortSignal.timeout');
+  assert.ok(elapsedRealMs < 1500, `bounded timeout aborted far faster than 8s default (elapsed=${elapsedRealMs}ms)`);
+  assert.equal(boundedRes.indexed, 1, 'timed-out offer still published text-only fallback before deadline');
+});
+
+test('refreshStore caps streaming feed responses at FEED_MAX_BYTES, cancels early, and fast-rejects oversized Content-Length', async () => {
+  const db = await catalogDb();
+  const store = { siteId: 'site-stream-big', siteOrigin: 'https://stream-big.example' };
+  const oneMiB = new Uint8Array(1024 * 1024).fill(0x61);
+
+  // 1. Multi-chunk 20 MiB stream without Content-Length cancels immediately upon crossing 8 MiB.
+  let chunksPulled = 0;
+  let streamCancelled = false;
+  const oversizedStream = new ReadableStream({
+    pull(controller) {
+      if (chunksPulled >= 20) {
+        controller.close();
+        return;
+      }
+      chunksPulled += 1;
+      controller.enqueue(oneMiB);
+    },
+    cancel() {
+      streamCancelled = true;
+    },
+  }, { highWaterMark: 0 });
+
+  const streamRes = await refreshStore(db, store, async () => new Response(oversizedStream, { status: 200 }), 1000);
+  assert.deepEqual(streamRes, { siteId: store.siteId, outcome: 'failed', error: 'feed_too_large' });
+  assert.equal(streamCancelled, true, 'oversized feed stream was cancelled immediately');
+  assert.equal(chunksPulled, 9, 'stopped reading on the first chunk crossing 8 MiB without consuming remaining 11 chunks');
+
+  // 2. Oversized Content-Length header fast-rejects and cancels without pulling any chunks.
+  let headerChunksPulled = 0;
+  let headerStreamCancelled = false;
+  const headerStream = new ReadableStream({
+    pull(controller) {
+      headerChunksPulled += 1;
+      controller.enqueue(oneMiB);
+    },
+    cancel() {
+      headerStreamCancelled = true;
+    },
+  }, { highWaterMark: 0 });
+
+  const headerRes = await refreshStore(db, store, async () => new Response(headerStream, {
+    status: 200,
+    headers: { 'content-length': String(20 * 1024 * 1024) },
+  }), 1010);
+  assert.deepEqual(headerRes, { siteId: store.siteId, outcome: 'failed', error: 'feed_too_large' });
+  assert.equal(headerStreamCancelled, true, 'Content-Length fast-reject cancels body stream');
+  assert.equal(headerChunksPulled, 0, 'Content-Length fast-reject reads zero chunks');
+});
+
+test('stale refresh failure (seq 10) after newer refresh success (seq 11) does not reinstate backoff or skip next tick', async () => {
+  const db = await catalogDb();
+  const feed = alphaFeed();
+  await refreshStore(db, stores[0], fetcher({ [ALPHA]: feed }), 1000);
+  // Position store at seq 9 with prior backoff state so token 11 clears it and token 10 arrives stale.
+  await db.prepare('UPDATE catalog_store SET refresh_seq = 9, accepted_seq = 9 WHERE site_id = ?').bind('site-alpha').run();
+  await db.prepare('UPDATE catalog_store_seq SET refresh_seq = 9, accepted_seq = 9, generation = 0, failure_count = 2, backoff_until = 1250, last_probe_at = 1000 WHERE site_id = ?')
+    .bind('site-alpha').run();
+
+  let releaseToken10;
+  const gate10 = new Promise(resolve => { releaseToken10 = resolve; });
+  const pending10 = refreshStore(db, stores[0], async () => {
+    await gate10;
+    return new Response('boom', { status: 503 });
+  }, 1300);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await db.prepare('SELECT refresh_seq FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first()).refresh_seq, 10);
+
+  // Token 11 starts and succeeds at t=1301, clearing failure_count and backoff_until.
+  const updatedFeed = alphaFeed();
+  updatedFeed.products[0].title = 'Wool Trail Hat Fresh';
+  const res11 = await refreshStore(db, stores[0], fetcher({ [ALPHA]: updatedFeed }), 1301);
+  assert.equal(res11.outcome, 'updated');
+  const seqAfter11 = await db.prepare('SELECT accepted_seq, failure_count, backoff_until, last_probe_at FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.deepEqual(seqAfter11, { accepted_seq: 11, failure_count: 0, backoff_until: 0, last_probe_at: 0 });
+
+  // Now older token 10 fails and attempts to record failure + backoff.
+  releaseToken10();
+  const res10 = await pending10;
+  assert.equal(res10.outcome, 'failed');
+
+  const storeAfter10 = await db.prepare('SELECT accepted_seq, last_error FROM catalog_store WHERE site_id = ?').bind('site-alpha').first();
+  const seqAfter10 = await db.prepare('SELECT accepted_seq, failure_count, backoff_until, last_probe_at FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.deepEqual(storeAfter10, { accepted_seq: 11, last_error: null }, 'older failure does not overwrite catalog_store');
+  assert.deepEqual(seqAfter10, { accepted_seq: 11, failure_count: 0, backoff_until: 0, last_probe_at: 0 }, 'older failure does not reinstate backoff in catalog_store_seq');
+
+  // Also prove atomic SQL fencing when a newer refresh (seq 13) commits AFTER token 12's readSeq() and BEFORE token 12's fail db.batch().
+  let releaseRace12;
+  const gateRace12 = new Promise(resolve => { releaseRace12 = resolve; });
+  let injectedRace = false;
+  const racedDb = {
+    prepare: sql => db.prepare(sql),
+    async batch(statements) {
+      if (!injectedRace && statements.length === 2) {
+        injectedRace = true;
+        // Commit token 13 right before token 12's failure batch runs!
+        const res13 = await refreshStore(db, stores[0], fetcher({ [ALPHA]: updatedFeed }), 1310);
+        assert.equal(res13.outcome, 'unchanged');
+      }
+      return db.batch(statements);
+    },
+  };
+  const pending12 = refreshStore(racedDb, stores[0], async () => {
+    await gateRace12;
+    return new Response('boom', { status: 503 });
+  }, 1305);
+  await new Promise(resolve => setImmediate(resolve));
+  releaseRace12();
+  const res12 = await pending12;
+  assert.equal(res12.outcome, 'failed');
+  assert.equal(injectedRace, true, 'SQL-level TOCTOU race fired before failure batch');
+
+  const seqAfterRace = await db.prepare('SELECT accepted_seq, failure_count, backoff_until, last_probe_at FROM catalog_store_seq WHERE site_id = ?').bind('site-alpha').first();
+  assert.deepEqual(seqAfterRace, { accepted_seq: 13, failure_count: 0, backoff_until: 0, last_probe_at: 0 }, 'atomic SQL fence blocks stale failure backoff even under TOCTOU race');
+
+  // Next scheduled tick at t=1500 (well before 1300 + 240 = 1540) does NOT skip the store!
+  const fetchedAt1500 = [];
+  let summaryAt1500 = null;
+  const tick1500 = await refreshCatalog(db, [stores[0]], async (address) => {
+    fetchedAt1500.push(String(address));
+    return new Response(JSON.stringify(updatedFeed), { status: 200 });
+  }, 1500, undefined, { onSummary: s => { summaryAt1500 = s; } });
+  assert.equal(fetchedAt1500.length, 1, 'next scheduled tick at t=1500 fetches the healthy store without skipping');
+  assert.equal(tick1500[0]?.outcome, 'unchanged');
+  assert.equal(summaryAt1500.backedOffCount, 0);
+  assert.equal(summaryAt1500.unchangedCount, 1);
 });

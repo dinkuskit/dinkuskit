@@ -64,6 +64,52 @@ async function sha256(text: string): Promise<string> {
   return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+type CappedFeedRead = { text: string; bytes: number } | { tooLarge: true };
+
+async function readFeedTextCapped(response: Response, maxBytes: number): Promise<CappedFeedRead> {
+  if (maxBytes <= 0) {
+    await response.body?.cancel().catch(() => undefined);
+    return { tooLarge: true };
+  }
+  const contentLengthHeader = response.headers?.get('content-length');
+  if (contentLengthHeader && /^\d+$/.test(contentLengthHeader.trim()) && Number(contentLengthHeader.trim()) > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    return { tooLarge: true };
+  }
+  if (!response.body) {
+    if (typeof response.arrayBuffer === 'function') {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength > maxBytes) return { tooLarge: true };
+      return { text: new TextDecoder('utf-8').decode(bytes), bytes: bytes.byteLength };
+    }
+    const text = await response.text();
+    const bytes = new TextEncoder().encode(text).byteLength;
+    if (bytes > maxBytes) return { tooLarge: true };
+    return { text, bytes };
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  const parts: string[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { tooLarge: true };
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  parts.push(decoder.decode());
+  return { text: parts.join(''), bytes: total };
+}
+
 async function readSeq(db: D1Database, siteId: string, hasIndexing: boolean): Promise<SeqRow | null> {
   const cols = hasIndexing
     ? 'refresh_seq, accepted_seq, generation, COALESCE(failure_count, 0) AS failure_count, COALESCE(backoff_until, 0) AS backoff_until, COALESCE(last_probe_at, 0) AS last_probe_at'
@@ -258,10 +304,14 @@ export async function storeFeed(
   if (seqPresent && startSeq !== null) {
     const resetBackoffSql = indexingPresent ? ', failure_count = 0, backoff_until = 0, last_probe_at = 0' : '';
     statements.push(useGen && startGeneration !== null
-      ? db.prepare(`UPDATE catalog_store_seq SET accepted_seq = ?${resetBackoffSql} WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ? AND generation = ?`)
-        .bind(startSeq, store.siteId, startSeq, startGeneration)
-      : db.prepare(`UPDATE catalog_store_seq SET accepted_seq = ?${resetBackoffSql} WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ?`)
-        .bind(startSeq, store.siteId, startSeq));
+      ? db.prepare(`UPDATE catalog_store_seq SET accepted_seq = ?${resetBackoffSql}
+          WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ? AND generation = ?
+            AND EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ? AND COALESCE(accepted_seq, 0) = ?)`)
+        .bind(startSeq, store.siteId, startSeq, startGeneration, store.siteId, feedHash, now, startSeq)
+      : db.prepare(`UPDATE catalog_store_seq SET accepted_seq = ?${resetBackoffSql}
+          WHERE site_id = ? AND COALESCE(accepted_seq, 0) < ?
+            AND EXISTS (SELECT 1 FROM catalog_store WHERE site_id = ? AND feed_hash = ? AND validated_at = ? AND COALESCE(accepted_seq, 0) = ?)`)
+        .bind(startSeq, store.siteId, startSeq, store.siteId, feedHash, now, startSeq));
   }
 
   // Atomically tombstone vectors of offers removed from this feed before deleting catalog_vector rows.
@@ -479,7 +529,7 @@ export async function refreshStore(
 
   const fail = async (error: string): Promise<RefreshResult> => {
     const seq = useGen && startGeneration !== null ? await readSeq(db, store.siteId, indexingPresent) : null;
-    if (useGen && startGeneration !== null && (!seq || seq.generation !== startGeneration)) {
+    if (useGen && startSeq !== null && startGeneration !== null && (!seq || seq.generation !== startGeneration || (seq.accepted_seq ?? 0) >= startSeq)) {
       return { siteId: store.siteId, outcome: 'failed', error };
     }
     if (startSeq !== null) {
@@ -493,9 +543,14 @@ export async function refreshStore(
           const nextFailures = (seq?.failure_count ?? 0) + 1;
           const backoffUntil = now + feedBackoffSeconds(nextFailures);
           statements.push(
-            db.prepare(`UPDATE catalog_store_seq SET failure_count = ?, backoff_until = ?, last_probe_at = ?
-              WHERE site_id = ? AND generation = ?`)
-              .bind(nextFailures, backoffUntil, now, store.siteId, startGeneration),
+            db.prepare(`UPDATE catalog_store_seq
+              SET failure_count = MAX(COALESCE(failure_count, 0), ?),
+                  backoff_until = MAX(COALESCE(backoff_until, 0), ?),
+                  last_probe_at = MAX(COALESCE(last_probe_at, 0), ?)
+              WHERE site_id = ? AND generation = ?
+                AND COALESCE(accepted_seq, 0) < ?
+                AND COALESCE((SELECT accepted_seq FROM catalog_store WHERE site_id = ?), 0) < ?`)
+              .bind(nextFailures, backoffUntil, now, store.siteId, startGeneration, startSeq, store.siteId, startSeq),
           );
         }
         await db.batch(statements);
@@ -529,18 +584,23 @@ export async function refreshStore(
   };
 
   try {
+    let read: CappedFeedRead;
     try {
       const response = await fetcher(`${store.siteOrigin}${FEED_PATH}`, {
         headers: { accept: 'application/json', 'user-agent': 'DinkusKitCatalog/1.0 (+https://catalog.dinkuskit.com)' },
         redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
       });
-      if (!response.ok) return fail(`feed_status_${response.status}`);
-      text = await response.text();
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return fail(`feed_status_${response.status}`);
+      }
+      read = await readFeedTextCapped(response, FEED_MAX_BYTES);
     } catch {
       return fail('feed_unreachable');
     }
-    if (text.length > FEED_MAX_BYTES) return fail('feed_too_large');
-    trackBytes(text.length);
+    if ('tooLarge' in read) return fail('feed_too_large');
+    text = read.text;
+    trackBytes(read.bytes);
 
     const feedHash = await sha256(text);
     const known = await db.prepare('SELECT feed_hash FROM catalog_store WHERE site_id = ? AND site_origin = ?')

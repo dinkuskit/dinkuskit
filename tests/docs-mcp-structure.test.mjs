@@ -190,6 +190,28 @@ test('authored ownership and deprecation qualifications travel intact with both 
   assert.deepEqual(reviewed.caveats, []);
 });
 
+test('a native multiline ownership quote keeps its full qualification on every structural page', async () => {
+  const ownership = 'Ownership: Ship buys carrier labels.\nCommerce owns checkout shipping charges.';
+  const quote = text => ({ _type: 'block', style: 'blockquote', children: [{ _type: 'span', text }] });
+  const doc = { ...article, body: [quote(ownership), ...markdownToPortableText(`## Labels\n\n${'x'.repeat(9_000)}`)] };
+  const { outline, sections } = await reconstruct(doc);
+  assert.ok(sections.some(part => part.part > 1));
+  for (const part of [...outline, ...sections]) assert.deepEqual(part.caveats, [ownership]);
+
+  const overLimit = { ...article, body: [quote(`${ownership}\n${'🚀'.repeat(1_500)}`)] };
+  await failure(overLimit, { outline: true }, 'oversized_response');
+  await failure(overLimit, { section: 'checkout' }, 'oversized_response');
+});
+
+test('explicit and lazy quote continuations stop at paragraph and block boundaries', () => {
+  const lines = ['> Ownership: Ship buys carrier labels.', '> Commerce owns checkout shipping charges.', 'Not Ship.'];
+  for (const boundary of ['', '>', '## Heading', '> ### Heading', '```js', '~~~', '- Item', '> 1. Item', '---', '| Table |']) {
+    const { callouts } = parseMarkdown([...lines, boundary, 'Unrelated text.'].join('\r\n'));
+    assert.deepEqual(callouts, ['Ownership: Ship buys carrier labels.\nCommerce owns checkout shipping charges.\nNot Ship.'], boundary);
+  }
+  assert.deepEqual(parseMarkdown('> Deprecated:\n> Use the new API.').callouts, ['Deprecated:\nUse the new API.']);
+});
+
 test('reject excessive caveats, unsplittable metadata and oversized legacy responses instead of truncating', async () => {
   await failure({ ...article, caveats: ['🚀'.repeat(1_500), 'x'] }, { outline: true }, 'oversized_response');
   await failure({ ...article, body: markdownToPortableText(`## ${'x'.repeat(10_000)}`) }, { outline: true }, 'oversized_response');

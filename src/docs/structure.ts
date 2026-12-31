@@ -1,7 +1,7 @@
 import type { DocArticle } from './catalog.ts';
 
 // Bump on changes to parsing, slugs, caveats, wire reservations or page boundaries.
-const STRUCTURE_VERSION = 1;
+const STRUCTURE_VERSION = 2;
 const PAGE_POINTS = 4_000;
 const MAX_CAVEAT_POINTS = 1_500;
 
@@ -15,6 +15,14 @@ interface Section {
   heading: Heading;
   start: number;
   end: number;
+}
+
+/** Paragraphs stop at blank lines or the start of another Markdown block. */
+function endsQuoteParagraph(line: string) {
+  const text = line.trim();
+  return !text || /^(?:`{3,}|~{3,}|>|\|)/.test(text)
+    || /^(?:#{1,6}|[-+*]|\d{1,9}[.)])(?:[ \t]|$)/.test(text)
+    || /^(?:=+|-+|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(text);
 }
 
 /** Offsets into the original string, never a Markdown re-render. A child starts a new range. */
@@ -42,14 +50,34 @@ export function parseMarkdown(source: string) {
   // Front matter, when present, is still reachable as part of the preamble.
   const frontMatter = source.match(/^---[ \t]*(?:\r\n?|\n)(?:[\s\S]*?(?:\r\n?|\n))?---[ \t]*(?=\r|\n|$)/);
   const bodyStart = frontMatter?.[0].length ?? 0;
+  const quote: string[] = [];
+  function finishQuote() {
+    if (!quote.length) return;
+    const paragraph = quote.join('\n');
+    if (/^(?:\*\*)?(?:ownership|deprecation|deprecated)(?:\*\*)?:(?:\*\*)?\s+\S/i.test(paragraph)) {
+      callouts.push(paragraph);
+    }
+    quote.length = 0;
+  }
+
   let fence = '';
-  for (const match of source.matchAll(/[^\r\n]+/g)) {
+  for (const match of source.matchAll(/([^\r\n]*)(?:\r\n?|\n|$)/g)) {
     if (match.index < bodyStart) continue;
-    const line = match[0];
+    const line = match[1];
     const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
     if (fence) {
       if (marker && marker[1].startsWith(fence) && /^[ \t]*$/.test(line.slice(marker[0].length))) fence = '';
       continue;
+    }
+    // Native blockquotes can wrap without repeating the > marker (lazy continuation).
+    const prefix = line.match(/^ {0,3}>[ \t]*/);
+    if (prefix || quote.length) {
+      const text = prefix ? line.slice(prefix[0].length) : line;
+      if (!endsQuoteParagraph(text)) {
+        quote.push(text);
+        continue;
+      }
+      finishQuote();
     }
     if (marker && (marker[1][0] === '~' || !line.slice(marker[0].length).includes('`'))) {
       fence = marker[1];
@@ -61,12 +89,8 @@ export function parseMarkdown(source: string) {
       const title = line.slice(heading[0].length).trimEnd().replace(/[ \t]#+$/, '').trim();
       add(match.index, title, heading[1].length);
     }
-    // Only explicitly labelled, single-block quotes; never infer ownership from prose.
-    const quote = line.match(/^ {0,3}>[ \t]*(.+)$/)?.[1];
-    if (quote && /^(?:\*\*)?(?:ownership|deprecation|deprecated)(?:\*\*)?:(?:\*\*)?\s+\S/i.test(quote)) {
-      callouts.push(quote);
-    }
   }
+  finishQuote();
   if (!sections.length) add(0, 'Preamble', 0);
   return { sections, callouts };
 }

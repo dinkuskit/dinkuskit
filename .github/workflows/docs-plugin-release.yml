@@ -49,6 +49,7 @@ jobs:
         with:
           node-version-file: .nvmrc
       - name: Copy, commit and open or update pull request
+        id: import
         env:
           PLUGIN: ${{ inputs.plugin }}
           TAG: ${{ inputs.tag }}
@@ -70,7 +71,7 @@ jobs:
           : > "$RUNNER_TEMP/copy.out"
           GITHUB_OUTPUT="$RUNNER_TEMP/copy.out" node --experimental-strip-types scripts/docs-sync.mjs release "$PLUGIN" "$TAG" --wait 900
           if ! grep -qx 'changed=true' "$RUNNER_TEMP/copy.out"; then
-            echo "::notice title=Docs from a plugin release::The site's update files already have $PLUGIN $TAG."
+            echo "::notice title=Docs from a plugin release::The site's update files already have $PLUGIN $TAG; retrying Docs publish on main in case an earlier run did not."
             exit 0
           fi
 
@@ -111,3 +112,14 @@ jobs:
           # so dispatch the required check workflows directly against the PR head branch.
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
           gh workflow run verify.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          echo "opened_pr=true" >> "$GITHUB_OUTPUT"
+      # Restore publication retry semantics (5778d5d0): when the files are already on main
+      # (changed=false) or the import stopped waiting for an unpublished predecessor, retry
+      # Docs publish on main. New imports wait for PR merge, and Docs publish leaves live
+      # articles alone.
+      - name: Retry Docs publish on main
+        if: ${{ !cancelled() && steps.import.outputs.opened_pr != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: gh workflow run docs-publish.yml --repo "$GITHUB_REPOSITORY" --ref main

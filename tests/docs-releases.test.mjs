@@ -151,9 +151,11 @@ test('docs-plugin-release opens or updates a PR instead of pushing to main', () 
   assert.match(workflow, /gh pr edit\b/, 'updates an existing open pull request');
   assert.match(workflow, /gh workflow run ci\.yml --repo "\$GITHUB_REPOSITORY" --ref "\$branch"/, 'dispatches ci.yml against the PR branch');
   assert.match(workflow, /gh workflow run verify\.yml --repo "\$GITHUB_REPOSITORY" --ref "\$branch"/, 'dispatches verify.yml against the PR branch');
+  assert.match(workflow, /if: \$\{\{ !cancelled\(\) && steps\.import\.outputs\.opened_pr != 'true' \}\}/, 'retries Docs publish on main when no new PR was opened or import stopped on an unpublished predecessor');
+  assert.match(workflow, /gh workflow run docs-publish\.yml --repo "\$GITHUB_REPOSITORY" --ref main/, 'dispatches Docs publish against main for recovery retries');
   assert.match(workflow, /actions\/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0/, 'keeps pinned checkout action');
   assert.match(workflow, /actions\/setup-node@v4/, 'keeps setup-node action');
-  const runBlock = workflow.slice(workflow.indexOf('\n        run: |'));
+  const runBlock = workflow.slice(workflow.indexOf('\n        run: |'), workflow.indexOf('\n      - name: Retry Docs publish on main'));
   assert.doesNotMatch(runBlock, /\$\{\{/, 'must not interpolate expressions directly inside run script');
 
   const ciWorkflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');

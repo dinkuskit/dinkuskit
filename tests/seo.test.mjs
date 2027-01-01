@@ -175,9 +175,8 @@ test('robotsTxt and social card assets match production SEO requirements', () =>
     'ecommerce inventory management',
     'small business bookkeeping software',
     'AI bookkeeping',
-    // Not ready yet, and the page says so until it ships.
-    'Live payments are not open yet',
-    'Authorize.net setup is not in a stable release yet',
+    // Qualification limits stay explicit on the homepage.
+    'not yet verified against a live Authorize.net account',
     'A self-serve store importer is not built yet',
   ]) {
     assert.ok(homeBody.includes(phrase), `missing seeded phrase: ${phrase}`);

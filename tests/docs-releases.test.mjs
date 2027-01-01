@@ -134,3 +134,19 @@ test('docs-publish checks plugin versions only after publishing finishes', () =>
   assert.match(versionsJob, /\n    needs: publish\n/, 'versions must wait for publish so release publishes cannot race it');
   assert.match(versionsJob, /\n    if: \$\{\{ !cancelled\(\) && github\.event_name != 'push' \}\}\n/, 'versions still runs after a failed publish on dispatch/schedule and stays off on push');
 });
+
+test('docs-plugin-release opens or updates a PR instead of pushing to main', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/docs-plugin-release.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /^permissions: \{\}/m, 'top-level permissions stay locked down');
+  assert.match(workflow, /\n    permissions:\n      contents: write\b/, 'job requests contents: write');
+  assert.match(workflow, /\n      pull-requests: write\b/, 'job requests pull-requests: write');
+  assert.match(workflow, /\n      issues: write\b/, 'job requests issues: write');
+  assert.doesNotMatch(workflow, /HEAD:main/, 'never direct-pushes to main');
+  assert.match(workflow, /branch="docs\/release-sync-\$\{PLUGIN\}"/, 'commits to a deterministic release-sync branch');
+  assert.match(workflow, /gh pr create\b[\s\S]*--base main/, 'opens a pull request targeting main');
+  assert.match(workflow, /gh pr edit\b/, 'updates an existing open pull request');
+  assert.match(workflow, /actions\/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0/, 'keeps pinned checkout action');
+  assert.match(workflow, /actions\/setup-node@v4/, 'keeps setup-node action');
+  const runBlock = workflow.slice(workflow.indexOf('\n        run: |'));
+  assert.doesNotMatch(runBlock, /\$\{\{/, 'must not interpolate expressions directly inside run script');
+});

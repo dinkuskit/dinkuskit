@@ -10,6 +10,8 @@ export interface DocArticle {
   audience: string;
   product: string;
   versionScope: string;
+  caveats?: string[];
+  caveatStatus?: 'reviewed' | 'unreviewed';
   section: string;
   order: number;
   draft: boolean;
@@ -130,6 +132,8 @@ export function selectArticles(site: DocsSite, entries: DocsEntry[], preview = f
       audience: text(data.audience),
       product: text(data.product),
       versionScope: text(data.version_scope),
+      ...(Array.isArray(data.caveats) && data.caveats.every(value => typeof value === 'string') ? { caveats: data.caveats } : {}),
+      ...(data.caveat_status === 'reviewed' ? { caveatStatus: 'reviewed' as const } : {}),
       section,
       order: typeof data.order === 'number' ? data.order : Number.MAX_SAFE_INTEGER,
       draft,

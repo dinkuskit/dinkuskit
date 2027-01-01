@@ -58,7 +58,7 @@
     "test:theme-switch": "node --experimental-strip-types --test tests/theme-switch.test.mjs",
     "test:a11y-contrast": "node --experimental-strip-types --test tests/a11y-contrast.test.mjs",
     "test:motion-switch": "node --experimental-strip-types --test tests/motion-switch.test.mjs",
-    "test:docs": "node --experimental-strip-types --test tests/docs.test.mjs tests/docs-updates.test.mjs tests/docs-releases.test.mjs tests/docs-mcp.test.mjs tests/seo.test.mjs",
+    "test:docs": "node --experimental-strip-types --test tests/docs.test.mjs tests/docs-updates.test.mjs tests/docs-releases.test.mjs tests/docs-mcp.test.mjs tests/docs-mcp-structure.test.mjs tests/seo.test.mjs",
     "dev:docs": "astro dev --config fixtures/docs-preview/astro.config.mjs --host 127.0.0.1",
     "build:docs-preview": "astro build --config fixtures/docs-preview/astro.config.mjs",
     "test:docs-routes": "npm run build:docs-preview && node --experimental-strip-types scripts/test-docs-routes.mjs",

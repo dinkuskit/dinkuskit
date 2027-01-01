@@ -42,7 +42,9 @@ async function assertDocsMcp(server, published) {
   assert.deepEqual(tools.tools.map(tool => tool.name), ['search_docs', 'get_docs']);
   const searched = await mcp(server, 'tools/call', { name: 'search_docs', arguments: { query: 'test order' } });
   const read = await mcp(server, 'tools/call', { name: 'get_docs', arguments: { ids: [PUBLISHED, 'start-here', 'https://example.invalid/secret', '../seed/seed.json'] } });
-  const dumped = JSON.stringify({ searched, read });
+  const structural = args => mcp(server, 'tools/call', { name: 'get_docs', arguments: { ids: [PUBLISHED], ...args } });
+  const outline = await structural({ outline: true });
+  const dumped = JSON.stringify({ searched, read, outline });
   assert.equal(dumped.includes('Choose your path and check requirements'), false, 'draft article stays out of the docs MCP');
   assert.equal(dumped.includes('example.invalid'), false);
   if (published) {
@@ -53,9 +55,15 @@ async function assertDocsMcp(server, published) {
     assert.deepEqual(read.structuredContent.documents.map(item => item.id), [PUBLISHED]);
     assert.match(read.structuredContent.documents[0].content, /What counts as success/);
     assert.match(read.content[0].text, /Canonical URL: https:\/\/dinkuskit\.com\/docs\/store-owners\/test-order/);
+    const [index] = outline.structuredContent.documents;
+    assert.ok(index.outline.some(item => item.slug === 'what-counts-as-success'));
+    const section = await structural({ section: 'what-counts-as-success', revision: index.revision });
+    assert.deepEqual(JSON.parse(section.content[0].text), section.structuredContent);
+    assert.match(section.structuredContent.documents[0].content, /^## What counts as success/);
   } else {
     assert.deepEqual(searched.structuredContent.results, []);
     assert.deepEqual(read.structuredContent.documents, []);
+    assert.deepEqual(outline.structuredContent.documents, []);
     assert.equal(dumped.includes('What counts as success'), false);
   }
   assert.equal((await server.request('/docs/mcp')).status, 405);

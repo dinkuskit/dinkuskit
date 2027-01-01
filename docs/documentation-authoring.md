@@ -82,7 +82,21 @@ Production answers 404 for an unpublished article's HTML and Markdown, and leave
 | Tool | What an assistant gets |
 | --- | --- |
 | `search_docs` | Keyword matches among published articles: title, canonical URL, version scope, and a short excerpt. |
-| `get_docs` | Full Markdown for article ids from `search_docs`, such as `store-owners/test-order`. An unknown id, a draft, a URL, or any other path comes back with no content. The tool does not request URLs. |
+| `get_docs` | Full Markdown for article ids from `search_docs`, or a paginated outline or section for one id. An unknown id, a draft, a URL, or any other path comes back with no content. The tool does not request URLs. |
+
+`get_docs` with `ids` alone accepts up to 20 ids. The full response, including both copies of the Markdown, must fit in 512 KiB. On `oversized_response`, try one id, then switch to structural reads:
+
+1. Pass `{"ids":["store-owners/test-order"],"outline":true}`. Read `structuredContent.documents[0]` or parse `content[0].text` as JSON for the same `documents` list. The outline lists `slug`, `title` and `level` in reading order; `content` is empty.
+2. Choose a slug and replace `outline` with `"section":"what-counts-as-success"`, for example. Include the outline's `revision` to pin the read. `content` now contains the exact Markdown, starting with the heading and ending before the next heading at **any** level.
+3. For either view, start at `part: 1` (the default). While `next_part` is not null, pass it as `part` and echo the same `revision` (required after part 1). On `stale_revision`, discard earlier parts and restart without a revision. Concatenate section parts without inserting separators, even inside code or tables. Reading all sections in outline order reconstructs the full Markdown.
+
+Structural responses are limited to 32 KiB of uncompressed JSON including both representations and the JSON-RPC envelope. Keep the serialized JSON-RPC id within 1,024 bytes. A section page targets 4,000 Unicode code points. Tool errors set `isError` and return `structuredContent.error.code` with recovery guidance in the text block. If a heading or mandatory metadata cannot fit, use the public Markdown export instead.
+
+To carry a qualification on **every** structural page, use a single quoted paragraph starting with `Ownership:`, `Deprecation:` or `Deprecated:`. For example:
+
+> Ownership: Commerce owns checkout shipping charges. Ship buys carrier labels.
+
+Only designated quotes and explicit article caveat metadata count, not ordinary prose or examples inside code fences. Keep their combined text within 1,500 Unicode code points; the server rejects overlong caveats rather than shortening them. Without explicit review metadata, `caveat_status` is `unreviewed`, even for an empty list.
 
 `src/docs/mcp.ts` only sees articles `getPublicDocs()` already selected, and it drops anything still marked draft. The page route is `src/pages/docs/mcp.ts`. This stays in `src/docs/` with the rest of the docs code. It is not the deferred `dinkuskit/docs` plugin, and connecting an assistant to the live site waits until this route is deployed.
 

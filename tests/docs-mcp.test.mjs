@@ -195,3 +195,57 @@ test('a multibyte body under the character cap is rejected once its bytes pass t
   assert.ok(sent > MAX_BODY_BYTES);
   assert.ok(sent < encoded.byteLength);
 });
+
+test('get_docs extends flat schemas without changing the required fields or the legacy order and text', async () => {
+  const listed = await call('tools/list', {});
+  const [, { inputSchema, outputSchema }] = listed.body.result.tools;
+  assert.equal(inputSchema.type, 'object');
+  assert.deepEqual(inputSchema.required, ['ids']);
+  assert.deepEqual(Object.keys(inputSchema.properties), ['ids', 'outline', 'section', 'part', 'revision']);
+  assert.equal(outputSchema.type, 'object');
+  assert.deepEqual(outputSchema.required, ['documents']);
+  const item = outputSchema.properties.documents.items;
+  assert.deepEqual(item.required, ['id', 'title', 'url', 'version', 'content']);
+  assert.deepEqual(item.properties.view.enum, ['outline', 'section']);
+  const articles = Array.from({ length: 20 }, (_, i) => article(`reference/${i}`));
+  const ids = articles.map(item => item.id).reverse();
+  const read = async args => (await call('tools/call', { name: 'get_docs', arguments: args }, { articles })).body.result;
+  const legacy = await read({ ids });
+  assert.deepEqual(legacy.structuredContent.documents.map(doc => doc.id), ids);
+  assert.deepEqual(Object.keys(legacy.structuredContent.documents[0]), item.required);
+  assert.equal(legacy.content[0].text, legacy.structuredContent.documents.map(doc => doc.content).join('\n'));
+  assert.deepEqual(await read({ ids, outline: false }), legacy);
+  assert.deepEqual(await read({ ids: [ids[0], ids[0]] }), await read({ ids: [ids[0]] }));
+});
+
+test('get_docs structural modes never disclose drafts, paths or unknown ids', async () => {
+  for (const id of [draft.id, 'missing', '../seed/seed.json', 'https://example.invalid/secret']) {
+    for (const mode of [{ outline: true }, { section: 'price' }]) {
+      const { body, text } = await call('tools/call', { name: 'get_docs', arguments: { ids: [id], ...mode } });
+      assert.deepEqual(body.result.structuredContent.documents, []);
+      assert.equal(body.result.content[0].text, 'No published article.');
+      assert.doesNotMatch(text, /Private draft|secret draft scope|example.invalid|seed.json/);
+    }
+  }
+});
+
+test('a large two-article legacy read is complete below the wire ceiling and rejected as a unit above it', async () => {
+  const ids = ['reference/ship', 'reference/commerce'];
+  const args = { name: 'get_docs', arguments: { ids } };
+  for (const length of [36_500, 132_000]) {
+    const articles = ids.map(id => article(id, { body: [{ _type: 'code', code: 'x'.repeat(length) }] })).reverse();
+    const { body: { result }, text } = await call('tools/call', args, { articles });
+    assert.ok(Buffer.byteLength(text) <= 524_288);
+    if (length === 36_500) {
+      assert.ok(Buffer.byteLength(text) > 146_000);
+      assert.deepEqual(result.structuredContent.documents.map(doc => doc.id), ids);
+      for (const doc of result.structuredContent.documents) assert.ok(doc.content.includes('x'.repeat(length)));
+      assert.equal(result.content[0].text, result.structuredContent.documents.map(doc => doc.content).join('\n'));
+    } else {
+      assert.equal(result.isError, true);
+      assert.equal(result.structuredContent.error.code, 'oversized_response');
+      assert.deepEqual(result.structuredContent.documents, []);
+      assert.match(result.content[0].text, /outline and section/);
+    }
+  }
+});

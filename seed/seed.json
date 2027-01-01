@@ -580,7 +580,7 @@
               "_key": "home-2",
               "plugin_logo": "Payments",
               "heading": "Your site, your data, your payment account",
-              "body": "Your storefront and pages run on your own EmDash ecommerce CMS and Astro CMS on Cloudflare Workers, so you keep your site, your content and your customer relationships. Payments is online payment processing for the rest of us: it connects your business's own Stripe ecommerce account for headless checkout and card payments, so customers pay you directly. Stripe and Authorize.net are both pluggable gateway adapters, and each store uses one. Today you can set up Stripe in test mode. Live payments are not open yet, and Authorize.net setup is not in a stable release yet. You can place test orders first before opening your store to live payments.",
+              "body": "Your storefront and pages run on your own EmDash ecommerce CMS and Astro CMS on Cloudflare Workers, so you keep your site, your content and your customer relationships. Payments is online payment processing for the rest of us: it connects your store directly to your business's own processor for headless checkout and card payments, so customers pay you directly. Stripe and Authorize.net are both standard pluggable gateway adapters, and each store uses one with merchant-owned keys saved in Store > Payment settings. Both adapters ship in Payments 0.7.0 for test-mode setup, but live payments are not open yet: no real-account payment has been verified on a deployed store with Stripe or Authorize.net (and Authorize.net is not yet verified against a live Authorize.net account). Start with test keys and place test orders first before opening your store to live payments.",
               "link_href": "https://dinkuskit.com/docs/reference/payments",
               "link_label": "Payments adapter status"
             },
@@ -588,8 +588,8 @@
               "_type": "text_section",
               "_version": 1,
               "_key": "home-3",
-              "heading": "Connect in a few clicks",
-              "body": "One operator. Real business tools. Supervised agents. Install Commerce, Payments and Ship from the EmDash Registry, then press Connect in each plugin, Commerce first, and approve the store on your DinkusKit account. There are no secret keys or checkout settings to copy and paste between screens. Open Start your store for the four-step checklist from a new site to your first test order."
+              "heading": "Set up in a few clicks",
+              "body": "One operator. Real business tools. Supervised agents. Install Commerce, Payments, and optionally Ship from the EmDash Registry, then configure your store directly in your own EmDash admin: save your Stripe or Authorize.net keys in Store > Payment settings and optional shipping credentials in Ship, with zero dinkuskit.com calls in checkout. Open Start your store for the checklist from a new site to your first test order."
             }
           ]
         }

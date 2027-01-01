@@ -39,7 +39,6 @@ jobs:
     permissions:
       contents: write # push the deterministic release-sync branch
       pull-requests: write # create or update a pull request targeting main
-      issues: write # allow PR issue-API updates and labels when needed
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
@@ -84,7 +83,7 @@ jobs:
           remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           if git ls-remote --exit-code --heads "$remote" "$branch" >/dev/null 2>&1; then
             git fetch --quiet "$remote" "refs/heads/${branch}:refs/remotes/origin/${branch}"
-            if git merge-base --is-ancestor origin/main "origin/${branch}" && git diff --quiet "origin/${branch}" HEAD -- docs/updates; then
+            if git merge-base --is-ancestor origin/main "origin/${branch}" && git diff --quiet "origin/${branch}" HEAD; then
               echo "::notice title=Docs from a plugin release::Branch $branch already matches $articles from $PLUGIN $TAG."
             else
               git push --quiet --force-with-lease="refs/heads/${branch}:$(git rev-parse "origin/${branch}")" "$remote" "HEAD:refs/heads/${branch}"
@@ -95,7 +94,7 @@ jobs:
 
           pr_title="Docs: $articles from $PLUGIN $TAG"
           pr_body=$(printf 'Copied from `dinkuskit/%s` `docs/website` at `%s` (`%s`) by the **Docs from a plugin release** workflow.\n\n- Articles: `%s`\n- Base branch: `main`' "$PLUGIN" "$TAG" "$commit" "$articles")
-          existing_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
+          existing_pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&head=${GITHUB_REPOSITORY_OWNER}:${branch}" --jq '.[0].number // empty')"
           if [ -n "$existing_pr" ]; then
             gh pr edit "$existing_pr" --repo "$GITHUB_REPOSITORY" --title "$pr_title" --body "$pr_body" >/dev/null
             pr_url=$(gh pr view "$existing_pr" --repo "$GITHUB_REPOSITORY" --json url --jq '.url')

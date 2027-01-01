@@ -140,6 +140,7 @@ test('docs-plugin-release opens or updates a PR instead of pushing to main', () 
   assert.match(workflow, /^permissions: \{\}/m, 'top-level permissions stay locked down');
   assert.match(workflow, /\n    permissions:\n      contents: write\b/, 'job requests contents: write');
   assert.match(workflow, /\n      pull-requests: write\b/, 'job requests pull-requests: write');
+  assert.match(workflow, /\n      actions: write\b/, 'job requests actions: write to dispatch required checks');
   assert.doesNotMatch(workflow, /\bissues:\s*write\b/, 'job does not request unnecessary issues: write permission');
   assert.doesNotMatch(workflow, /HEAD:main/, 'never direct-pushes to main');
   assert.match(workflow, /branch="docs\/release-sync-\$\{PLUGIN\}"/, 'commits to a deterministic release-sync branch');
@@ -148,8 +149,15 @@ test('docs-plugin-release opens or updates a PR instead of pushing to main', () 
   assert.match(workflow, /gh api "repos\/\$\{GITHUB_REPOSITORY\}\/pulls\?state=open&base=main&head=\$\{GITHUB_REPOSITORY_OWNER\}:\$\{branch\}"/, 'queries open PRs scoped to the repository owner');
   assert.match(workflow, /gh pr create\b[\s\S]*--base main/, 'opens a pull request targeting main');
   assert.match(workflow, /gh pr edit\b/, 'updates an existing open pull request');
+  assert.match(workflow, /gh workflow run ci\.yml --repo "\$GITHUB_REPOSITORY" --ref "\$branch"/, 'dispatches ci.yml against the PR branch');
+  assert.match(workflow, /gh workflow run verify\.yml --repo "\$GITHUB_REPOSITORY" --ref "\$branch"/, 'dispatches verify.yml against the PR branch');
   assert.match(workflow, /actions\/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0/, 'keeps pinned checkout action');
   assert.match(workflow, /actions\/setup-node@v4/, 'keeps setup-node action');
   const runBlock = workflow.slice(workflow.indexOf('\n        run: |'));
   assert.doesNotMatch(runBlock, /\$\{\{/, 'must not interpolate expressions directly inside run script');
+
+  const ciWorkflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const verifyWorkflow = readFileSync(new URL('../.github/workflows/verify.yml', import.meta.url), 'utf8');
+  assert.match(ciWorkflow, /\n  workflow_dispatch:\s*$/m, 'ci.yml accepts workflow_dispatch for GITHUB_TOKEN-opened PRs');
+  assert.match(verifyWorkflow, /\n  workflow_dispatch:\s*$/m, 'verify.yml accepts workflow_dispatch for GITHUB_TOKEN-opened PRs');
 });

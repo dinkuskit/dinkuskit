@@ -176,6 +176,8 @@ test('robotsTxt and social card assets match production SEO requirements', () =>
     'small business bookkeeping software',
     'AI bookkeeping',
     // Qualification limits stay explicit on the homepage.
+    'live payments are not open yet',
+    'no real-account payment has been verified on a deployed store',
     'not yet verified against a live Authorize.net account',
     'A self-serve store importer is not built yet',
   ]) {

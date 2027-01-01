@@ -39,6 +39,7 @@ jobs:
     permissions:
       contents: write # push the deterministic release-sync branch
       pull-requests: write # create or update a pull request targeting main
+      actions: write # dispatch required checks because GITHUB_TOKEN suppresses pull_request events
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
@@ -105,3 +106,8 @@ jobs:
             echo "## Docs from $PLUGIN $TAG" >> "$GITHUB_STEP_SUMMARY"
             echo "Opened $pr_url with $articles." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+          # Pushes and PRs created with GITHUB_TOKEN do not emit pull_request events,
+          # so dispatch the required check workflows directly against the PR head branch.
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          gh workflow run verify.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"

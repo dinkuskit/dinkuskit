@@ -1,11 +1,11 @@
 ---
 article: reference/payments
-base: sha256:748b90a62005d9bbe4e5e787e1b634c819c1db846e6dae755479305f739099a9
+base: sha256:5a74bf826c51d9d6b5adaf9874e1181f14d8b2a4952f1f5f93753937545de3b9
 title: "Payments"
 summary: "Connect your own Stripe or Authorize.net account, and see how payments reach Commerce."
 audience: "Store owners and developers"
 product: "DinkusKit Payments"
-version_scope: "Payments 0.7.0"
+version_scope: "Payments 0.8.0"
 ---
 
 ## What Payments owns
@@ -18,13 +18,13 @@ On Stripe's payment page each item shows its name, with the quantity when there 
 
 ## Release scope
 
-This reference describes Payments `0.7.0`, released on the EmDash Registry as `dinkus-payments` on 25 December 2026 (tag `v0.7.0`). It is built and tested on EmDash `1.8.0` and also runs on `1.5.0` and `1.6.0`. Changes merged after that release are not described here until they ship in a stable release.
+This reference describes Payments `0.8.0`, released on the EmDash Registry as `dinkus-payments` on 2 January 2027 (tag `v0.8.0`). It is built and tested on EmDash `1.8.0` and also runs on `1.5.0` and `1.6.0`. Changes merged after that release are not described here until they ship in a stable release.
 
 The Registry plugin and the hosted Payments service have separate versions. Only plugins up to `0.6.1` use the hosted service.
 
 ## Payment setup
 
-Open **Store > Payment settings** in the store admin. Paste either one Stripe key or your three Authorize.net keys; each is described below. This needs DinkusKit Commerce newer than `0.9.0` and a store whose own code supports direct payments, because a saved key does nothing at checkout without them. The current [DinkusKit store template](https://github.com/dinkuskit/template-store/blob/main/docs/self-hosting.md) has both.
+Open **Store > Payment settings** in the store admin. Paste either one Stripe key or your three Authorize.net keys; each is described below. This needs DinkusKit Commerce newer than `0.9.0` and a store whose own code supports direct payments, because a saved key does nothing at checkout without them. The current [DinkusKit store template](https://github.com/dinkuskit/template-store/blob/main/starter/docs/self-hosting.md) has both.
 
 The plugin's settings also list an encrypted **Store proof key** and **Payment provider keys**. Your store and the Payment settings page fill them in, so don't edit them there.
 
@@ -56,9 +56,11 @@ The key and signing secret are encrypted, and the page never shows them again. P
 | **This key can't read its own Stripe account** | Use your secret key, or give the restricted key that permission. Nothing was saved |
 | **This key can't read your payments** | In your Stripe Dashboard, give the restricted key the read permissions the page names, then try again, or use your secret key. Nothing was saved |
 | **Stripe stopped sending payment updates** | The webhook was turned off, changed or deleted in Stripe, and Payments couldn't make a new one. Press **Check Stripe** to try again. If that doesn't help, give the key write access to Webhook Endpoints |
-| **Some payments aren't finished** | Wait, or press **Disconnect anyway**. Saving the same account's key later picks them up again |
+| **Some payments aren't finished** | Wait, or press **Disconnect anyway**. Payments retains the outgoing account key and webhook in draining state until open payments, refunds, and records finish |
 
-Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v0.7.0/docs/direct-stripe.md) describes the private routes a store calls.
+When switching accounts, changing test/live mode, or switching between Stripe and Authorize.net while payments, refunds, or records are still open, Payments retains up to four outgoing keys in a draining list so webhooks, cancels, refunds, voids, and reconciliation finish safely while new checkouts use only the active account. Draining keys are removed automatically once open work reaches zero, or immediately with the **Remove draining key** button (danger confirmation).
+
+Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v0.8.0/docs/direct-stripe.md) describes the private routes a store calls, including `settlement/capabilities` and `settlement/cancel` (with pre-creation `not-created` cancellation tombstones).
 
 ## Use your own Authorize.net keys
 
@@ -68,7 +70,7 @@ Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/b
 
 Payments sets up the webhook for you on a public HTTPS store. Authorize.net turns a webhook off by itself after 10 failed deliveries. Payments looks once a day and turns it back on; **Check Authorize.net** does it right away. Shoppers pay on Authorize.net's own page. It shows its own receipt, then a link back to your store.
 
-A payment Authorize.net holds for review isn't paid until you approve it there. When an order is refunded in full before the payment settles, usually within a day, Payments cancels the payment instead. A partial refund waits until it settles. Payments never repeats a refund it isn't sure about: it marks it for review, and you check the Merchant Interface. If you refund an order there yourself while Payments still waits for it to settle, Payments stops its own refund for review instead of paying twice.
+A payment Authorize.net holds for review isn't paid until you approve it there. When an order is refunded in full before the payment settles, usually within a day, Payments cancels the payment instead. A partial refund waits until it settles. Payments never repeats a refund it isn't sure about: it marks it for review, and you check the Merchant Interface. If you refund an order there yourself while Payments waits for settlement or retries a payment lookup, Payments stops its own refund for review when it finds yours.
 
 | The page says | What to do |
 | --- | --- |
@@ -77,11 +79,26 @@ A payment Authorize.net holds for review isn't paid until you approve it there. 
 | **Your Authorize.net account is in Test Mode** | Turn it off under **Account > Test Mode**, then press **Check Authorize.net**. Checkout stays closed until then |
 | **Authorize.net stopped sending payment updates** | Press **Check Authorize.net** to try again |
 
-To change accounts, go from test to live, or switch to Stripe, let open checkouts finish and press **Disconnect Authorize.net** first.
+To change accounts, go from test to live, or switch to Stripe, save the new keys (or press **Disconnect Authorize.net** first); any outgoing account with open work stays retained in draining state until it finishes.
 
-Developers: the [Direct Authorize.net contract](https://github.com/dinkuskit/payments/blob/v0.7.0/docs/direct-authorize-net.md) covers the pay page your store renders.
+Authorize.net checkouts use `AcceptUI.js` (SAQ-A lightbox) with an auto-discovered public Client Key (`getMerchantDetailsRequest`), enabling immediate `0s` cancellation whenever no transaction submission is in flight, held for review, or captured. Pre-upgrade legacy Accept Hosted attempts continue to drain safely under their original expiry window without issuing replacement form tokens.
+
+Developers: the [Direct Authorize.net contract](https://github.com/dinkuskit/payments/blob/v0.8.0/docs/direct-authorize-net.md) covers `settlement/start`, `settlement/submit`, `settlement/cancel`, and legacy drain handling.
+
+## Read payment status and sales with MCP
+
+On EmDash 1.8, once the site enables the plugin’s MCP tools, Editors and Administrators can use two reads. EmDash prefixes each name with the installed plugin ID and `__`.
+
+- **`payments_status_show`** takes exactly one `paymentId` (provider payment ID) or `orderId` (store order ID). It returns the recorded status, provider, mode and USD amount in cents for each matching attempt. Cancellations before payment creation are excluded. An empty list means no matching payment. If an order has more than 20 records (including those cancellations), the tool asks you to look up a specific `paymentId`. This is not a live provider check or proof that Commerce marked an order paid.
+- **`payments_sales_summary`** takes `{}` for the store or `orderIds` for up to 50 orders. It reports `count` and `grossMinor` (USD cents) separately for live and test captures, including standalone sales. Each recorded capture counts once, even if two payments belong to one order. Refunds, voids and disputes do not reduce gross sales. If a read cannot finish within 30 pages of 100 captures, it asks you to retry with fewer `orderIds` instead of returning partial totals.
+
+Use IDs of 1–500 letters (A–Z, a–z), digits, dots, colons, underscores or hyphens. Neither tool returns IDs, customer details, tokens or keys. Neither contacts the provider, changes records or moves money.
 
 ## Alerts on Payment settings
+
+Check the mode on the notice, even if you've switched accounts or disconnected. Payments lists live orders first and shows test orders separately. No real money moved on a test order. Don't send money to a shopper for a failed test refund.
+
+For live orders:
 
 | The page says | What to do |
 | --- | --- |
@@ -95,7 +112,7 @@ Each alert names the orders it is about.
 
 A shopper returning to the site is not payment confirmation, and neither is a webhook. Both only tell Payments to look. It reads the payment from Stripe or Authorize.net, records it, and signs what it found. Your store hands that signed record to Commerce, which checks it and marks the order paid. A record Commerce hasn't confirmed is handed over again until it does.
 
-For a test order, use the provider's test cards, then open the order in Commerce and check that it is paid.
+For a test order, first check that **Payment settings** says **test mode**. Use the provider's test card, then match the paid order in Commerce to the amount at the provider. To check that later updates reach the store, refund the test payment at Stripe or void it at Authorize.net before it settles. Before disconnecting, open the same order in Commerce and check its payment status, not its fulfillment status.
 
 For legacy stores still using the retained hosted Payments Worker (plugin versions through `0.6.1`, separate from direct EmDash plugin routes), both public hosted webhook routes (`POST /v1/webhooks/stripe` and `POST /v1/webhooks/authorize-net/{siteId}`) cap request bodies at 256 KiB (`262,144` bytes) before signature verification and reject larger payloads with HTTP `413` (`{ "error": "payload_too_large" }`).
 
@@ -107,17 +124,26 @@ A shopper who leaves Stripe's payment page without trying a card can check out a
 
 If the order total is below the smallest amount Stripe will charge, Stripe refuses before it opens a payment page, and the cart is released. The shopper can change the cart and check out again.
 
+### Recovery review outcomes
+
+When bounded background recovery cannot confirm a payment or reversal on its own, Payments stops retrying and marks the record for `review` instead of guessing:
+
+| Review reason | When it happens | What to do |
+| --- | --- | --- |
+| `lookup_incomplete` | A Stripe verification or recovery continuation makes no progress across 10 consecutive attempts (for example, repeated Stripe list errors), or an Authorize.net sweep cannot confirm an open checkout went unpaid after an unreferenced missing transaction stays unresolved for 24 hours | Check the payment, refunds, and disputes in the Stripe Dashboard or Authorize.net Merchant Interface and compare them with the order in Commerce. Once the provider issue clears, retry verification or settle the order manually |
+| `capture_missing` | An Authorize.net reversal settles as a void, but the original payment's capture record is still absent from the ledger after 5 attempts (uncaptured fraud-review holds void without a capture record and do not trigger this) | Check the original transaction in the Authorize.net Merchant Interface and the order's payment record in Commerce to confirm whether funds were captured and voided. Do not fulfill an order whose payment was voided, and reconcile the ledger state manually if needed |
+
 ## Next steps
 
 Follow [Complete and verify a test order](/docs/store-owners/test-order). Developers should read the [Commerce reference](/docs/reference/commerce) for checkout authority.
 
 ## Sources
 
-This article lives in the Payments repository, is reviewed with the code it describes, and was published from the `v0.7.0` tag. No provider transaction is run for this article; source links do not establish live-payment availability.
+This article lives in the Payments repository, is reviewed with the code it describes, and was published from the `v0.8.0` tag. No provider transaction is run for this article; source links do not establish live-payment availability.
 
-- [Release notes](https://github.com/dinkuskit/payments/releases/tag/v0.7.0) and [changelog](https://github.com/dinkuskit/payments/blob/v0.7.0/CHANGELOG.md)
-- [Package identity](https://github.com/dinkuskit/payments/blob/v0.7.0/package.json) and [plugin manifest](https://github.com/dinkuskit/payments/blob/v0.7.0/emdash-plugin.jsonc)
-- [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v0.7.0/docs/direct-stripe.md) and [Direct Authorize.net contract](https://github.com/dinkuskit/payments/blob/v0.7.0/docs/direct-authorize-net.md)
-- [Settings page wording](https://github.com/dinkuskit/payments/blob/v0.7.0/src/direct/screen.ts)
-- [Charter: merchant-owned keys](https://github.com/dinkuskit/payments/blob/v0.7.0/docs/CHARTER.md)
+- [Release notes](https://github.com/dinkuskit/payments/releases/tag/v0.8.0) and [changelog](https://github.com/dinkuskit/payments/blob/v0.8.0/CHANGELOG.md)
+- [Package identity](https://github.com/dinkuskit/payments/blob/v0.8.0/package.json) and [plugin manifest](https://github.com/dinkuskit/payments/blob/v0.8.0/emdash-plugin.jsonc)
+- [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v0.8.0/docs/direct-stripe.md) and [Direct Authorize.net contract](https://github.com/dinkuskit/payments/blob/v0.8.0/docs/direct-authorize-net.md)
+- [Settings page wording](https://github.com/dinkuskit/payments/blob/v0.8.0/src/direct/screen.ts)
+- [Charter: merchant-owned keys](https://github.com/dinkuskit/payments/blob/v0.8.0/docs/CHARTER.md)
 - [Current stable Payments Registry release](https://registry.emdashcms.com/xrpc/com.emdashcms.experimental.aggregator.getLatestRelease?did=did:plc:ekk4pjmkh3k3ql2kfoex3qt4&package=dinkus-payments)
